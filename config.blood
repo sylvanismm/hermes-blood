@@ -1,12 +1,17 @@
-/// Where data lives, and the settings: `config.json`, `api_key.txt` and `HERMES_API_KEY`.
+/// Where data lives, and the settings: `config.json`, `api_keys.json` and `HERMES_API_KEY`.
 namespace hermes
 
 @derive(std.Json, Eq)
 pub struct Config {
+    /// The server, in a config from before there were several. Otherwise it follows from `provider`.
     pub base_url: str = ""
     pub model: str = ""
     /// The model's context window in tokens. Long chats are summarized at half of it.
     pub context_tokens: u64 = 128000
+    /// The current server's name in `api_keys.json`.
+    pub provider: str = ""
+    /// What to try, in order, when the current model fails.
+    @std.Json(omit_empty: true) pub fallbacks: Vec<Fallback> = []
 }
 
 /// The data folder. `HERMES_BLOOD_HOME` moves it, which the tests use.
@@ -27,12 +32,8 @@ pub fn save_config(home: str, c: Config) needs { std.sys.Fs } fails { Failed } {
     save(path_join(home, "config.json"), std.json.encode(c))?
 }
 
+/// The key of a config from before there were several servers.
 pub fn key_path(home: str) -> str { path_join(home, "api_key.txt") }
-
-pub fn load_key(home: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Failed } {
-    if std.sys.Env.var_non_empty("HERMES_API_KEY") is .Some(k) { return k.trim() }
-    read_if_exists(key_path(home))?.trim()
-}
 
 /// Why this URL and key can't be used together, or "" when they can.
 pub fn check_url(url: str, key: str) -> str {

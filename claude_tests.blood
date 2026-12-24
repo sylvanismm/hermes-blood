@@ -1,0 +1,73 @@
+namespace hermes
+
+fn fed(lines: Vec<str>) -> Reply {
+    let r = Reply.new()
+    for l in lines { let _ = r.feed("event: x"); let _ = r.feed("data: $l") }
+    r
+}
+
+test "a Claude reply builds up, and its thinking goes back in place" {
+    let r = fed([
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\",\"new_field\":7}}",
+        "{\"type\":\"ping\"}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"si+/=\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hé \"}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\\"q\\\"\"}}",
+        "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"zz\"}}",
+        "{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"f\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\":1}\"}}",
+        "{\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"g\",\"input\":{}}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}",
+        "{\"type\":\"message_stop\"}",
+    ])
+    assert r.content == "hé \"q\"" && r.finish == "tool_calls" && r.tokens == 135 && r.failure.is_empty()
+    assert r.calls.len() == 2 && r.calls[0].function.arguments == "{\"a\":1}" && r.calls[1].id == "toolu_2" && r.calls[1].function.arguments == ""
+    assert r.claude_blocks() == "[{\"type\":\"thinking\",\"thinking\":\"\",\"new_field\":7,\"signature\":\"si+/=\"},{\"type\":\"text\",\"text\":\"hé \\\"q\\\"\"},{\"type\":\"redacted_thinking\",\"data\":\"zz\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"f\",\"input\":{\"a\":1}},{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"g\",\"input\":{}}]"
+}
+
+test "without thinking nothing extra is stored" {
+    let r = fed(["{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"a\"}}"])
+    assert r.content == "a" && r.claude_blocks() == ""
+}
+
+test "errors inside a Claude stream" {
+    let busy = fed(["{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"])
+    assert busy.failure == "Overloaded" && busy.code == 529 && is_passing_status(busy.code)
+    let bad = fed(["{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no\"}}"])
+    assert bad.code == 0
+    let refused = fed(["{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":2}}"])
+    assert !refused.failure.is_empty()
+    assert fed(["{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}"]).finish == "length"
+    // Damage and unknown events are survived.
+    let odd = fed(["{\"type\":\"content_block_delta\",\"index\":9,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}", "{\"type\":\"content_block_start\"}", "{\"type\":\"new_thing\"}"])
+    assert odd.content.is_empty() && odd.failure.is_empty()
+}
+
+test "a chat turns into Claude's shape" {
+    let call = Msg { role: "assistant", content: " \n", tool_calls: [Call { id: "functions.f:0", function: CallFn { name: "f", arguments: "{\"x\":1}" } }, Call { id: "b", function: CallFn { name: "g", arguments: "{}" } }] }
+    let msgs: Vec<Msg> = [Msg.text("user", "q"), call, Msg.tool("functions.f:0", "r1"), Msg.tool("b", ""), Msg.text("user", "next")]
+    let body = claude_body(Config { base_url: "https://api.anthropic.com", model: "m", context_tokens: 200000 }, "sys", msgs, "[${CORE_TOOLS.trim()}]")
+    let doc = std.json.Doc.parse(body)?
+    let root = doc.root()
+    let .Some(tools) = root.get("tools") else { assert false; return }
+    let .Some(t) = tools.at(0) else { assert false; return }
+    assert tools.len() == 12 && t.get("input_schema") is .Some(_) && text_of(t, "name") == "read_file"
+    assert body.contains("\"max_tokens\":64000") && !body.contains("\"role\":\"tool\"") && !body.contains("\"role\":\"system\"")
+    assert body.contains("{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"functions_f_0\",\"name\":\"f\",\"input\":{\"x\":1}},{\"type\":\"tool_use\",\"id\":\"b\",\"name\":\"g\",\"input\":{}}]}")
+    assert body.contains("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"functions_f_0\",\"content\":\"r1\"},{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"content\":\"\"},{\"type\":\"text\",\"text\":\"next\",\"cache_control\":{\"type\":\"ephemeral\"}}]}")
+    assert std.text.count(body, "cache_control") == 2
+}
+
+test "stored blocks go back as they are, with their own ids" {
+    let raw = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"s\"},{\"type\":\"tool_use\",\"id\":\"a:1\",\"name\":\"f\",\"input\":{}}]"
+    let m = Msg { role: "assistant", content: "ignored", tool_calls: [Call { id: "a:1", function: CallFn { name: "f", arguments: "{}" } }], blocks: raw.clone() }
+    assert std.json.decode<Msg>(std.json.encode(m))? == m
+    let body = claude_body(Config { model: "m" }, "s", [Msg.text("user", "q"), m, Msg.tool("a:1", "r")], "")
+    assert body.contains("{\"role\":\"assistant\",\"content\":$raw}") && body.contains("\"tool_use_id\":\"a:1\"") && !body.contains("cache_control")
+}

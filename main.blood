@@ -5,12 +5,13 @@ const USAGE: str = """
 hermes                 start a chat
 hermes -q "question"   ask one question and exit
 hermes --resume ID     continue a past session
-hermes setup           set the server, model and API key
+hermes setup           add or change a provider, its model and API key
 """
 
 const HELP: str = """
 /new              start a new session
-/model [name]     show or change the model
+/model            show the model and the saved providers
+/model [PROVIDER] [MODEL]   change either or both
 /memory           show what is remembered
 /skills           list skills; /skill-name uses one
 /resume [id]      list past sessions, or continue one
@@ -44,15 +45,20 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let input = Input { buf: std.bytes.Bytes.new() }
     let cfg = load_config(home)?
-    if setup || cfg.base_url.is_empty() || cfg.model.is_empty() {
+    if setup || (cfg.base_url.is_empty() && cfg.provider.is_empty()) || cfg.model.is_empty() {
         if !tty || !question.is_empty() { fail Failed { msg: "not set up yet. Run: hermes setup" } }
         if !ask_setup(ui, home, cfg, mut input, watch)? { return 1 }
         if setup { return 0 }
         cfg = load_config(home)?
     }
     let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
+    let providers = load_providers(home, mut cfg)?
+    let .Some(now) = find_provider(providers, cfg.provider) else { fail Failed { msg: "the provider '${cfg.provider}' in config.json isn't saved. Run: hermes setup" } }
+    let secrets = env_secrets()
+    // Short ones would blank out ordinary text.
+    for p in providers { if p.key.len() >= 8 { secrets.push(p.key.clone()) } }
     let a = Agent {
-        ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty(), input,
+        ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: now.active_key(), providers, secrets, can_ask: tty && question.is_empty(), input,
         id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new()
     }
     if !question.is_empty() { return if a.turn(question, watch) { 0 } else { 1 } }
@@ -82,42 +88,74 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     0
 }
 
-/// Asks for the server, model and key. False when the user leaves.
-fn ask_setup(ui: Ui, home: str, old: Config, mut input: Input, watch: std.sys.SignalWatcher) -> bool
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
-    say("${ui.red("hermes")}  ${ui.dim("setup")}\n${ui.dim("Any OpenAI-compatible server works, for example https://openrouter.ai/api/v1 or http://localhost:1234/v1")}\n")
-    let answers: Vec<str> = []
-    for q in [("server URL", old.base_url.clone()), ("model", old.model.clone())] {
-        say("${q.0}${if q.1.is_empty() { "" } else { " ${ui.dim("[${q.1}]")}" }}: ")
-        let got = input.line(watch)
-        let .Text { s } = got else { say("\n"); return false }
-        let v = if s.is_empty() { q.1.clone() } else { s }
-        if v.is_empty() { fail Failed { msg: "${q.0} can't be empty" } }
-        answers.push(v)
-    }
-    say("context window in tokens ${ui.dim("[${old.context_tokens}]")}: ")
-    let .Text { s: size } = input.line(watch) else { say("\n"); return false }
-    let context = if size.is_empty() { old.context_tokens } else { std.text.parse_u64(size.replace(",", "")) ?? 0 }
-    if context < 4000 { fail Failed { msg: "the context window must be a number of at least 4000. Nothing saved." } }
-    let bytes = try { std.sys.Tty.prompt_no_echo("API key (hidden, empty for none): ", 4096)? } catch { e => fail Failed { msg: "couldn't read the key: ${io_text(e)}" } }
+/// Asks for the provider, key and model. False when the user leaves.
+fn ask_setup(ui: Ui, home: str, cfg: Config, mut input: Input, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
+    let now = cfg.clone()
+    let saved = load_providers(home, mut now)?
+    say("${ui.red("hermes")}  ${ui.dim("setup")}\n")
+    for i in 0..SHORT_LIST { say("  ${i + 1}. ${PROVIDERS[i].0}\n") }
+    let more = [PROVIDERS[i].0.clone() for i in SHORT_LIST..PROVIDERS.len]
+    say("${ui.dim("or the name of another: ${std.text.join(more, ", ")}\nor the URL of any OpenAI-compatible server, such as http://localhost:1234/v1. One that ends in /anthropic is used with Anthropic's API.")}\n")
+    let .Some(choice) = ask_line(ui, "provider", now.provider, mut input, watch)? else { return false }
+    let n = std.text.parse_u64(choice) ?? 0
+    let name = if n >= 1 && n <= SHORT_LIST { PROVIDERS[n - 1].0.clone() } else if choice.contains("://") { name_for(choice) } else { std.text.ascii_lower_str(choice) }
+    let old = find_provider(saved, name) ?? Provider { name: name.clone(), base_url: "" }
+    let url = if choice.contains("://") { choice } else { builtin_url(name) }
+    if url.is_empty() { url = old.base_url.clone() }
+    if url.is_empty() { fail Failed { msg: "there's no provider '$choice'. Nothing saved." } }
+    if host_of(url).contains("@") || url.contains("?") { fail Failed { msg: "leave names, passwords and '?' out of the URL. Nothing saved." } }
+    // A saved key stays with the server it was given for.
+    if host_of(old.base_url) != host_of(url) { old.key = ""; old.env_key = false }
+
+    let env_set = std.sys.Env.var_non_empty("HERMES_API_KEY") is .Some(_)
+    let empty = if !old.key.is_empty() { "empty keeps the saved one" } else if env_set { "empty uses HERMES_API_KEY" } else { "empty for none" }
+    let bytes = try { std.sys.Tty.prompt_no_echo("API key for ${clean(host_of(url))} (hidden, $empty): ", 4096)? } catch { e => fail Failed { msg: "couldn't read the key: ${io_text(e)}" } }
     say("\n")
     let key = std.text.from_utf8_lossy(bytes).trim()
     for c in key.chars() { if c <= 32 || c >= 127 { fail Failed { msg: "that key has spaces or unusual characters in it. Nothing saved." } } }
-    let why = check_url(answers[0], key)
+    let p = Provider { name, base_url: url.clone(), key: key.clone(), env_key: false, model: old.model.clone(), context_tokens: old.context_tokens }
+    if key.is_empty() { p.key = old.key.clone(); p.env_key = old.env_key || (old.key.is_empty() && env_set) }
+    let why = check_url(url, p.active_key())
     if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
-    // Emptied first, so a failure halfway never pairs a key with the wrong server.
-    save(key_path(home), "")?
-    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context })?
-    save(key_path(home), key)?
-    say("${ui.dim("saved in $home. The key is in api_key.txt there, as plain text.")}\n")
-    if std.sys.Env.var_non_empty("HERMES_API_KEY") is .Some(_) { say("${ui.dim("HERMES_API_KEY is set, and is used instead of that file.")}\n") }
+
+    let models = try { list_models(url, p.active_key(), watch)? } catch { Failed { msg } => {
+        say("${ui.dim("couldn't get the list of models: ${clean(one_line(msg, 300))}")}\n")
+        []
+    } }
+    let .Some(model) = ask_line(ui, "model", old.model, mut input, watch)? else { return false }
+    if model.contains(" ") { fail Failed { msg: "a model name has no spaces. Nothing saved." } }
+    p.model = model
+    let size = if p.model == old.model { old.context_tokens } else { 128000 }
+    let listed = false
+    for m in models { if m.0 == p.model { listed = true; if m.1 > 0 { size = m.1 } } }
+    if !listed && !models.is_empty() { say("${ui.dim("the server doesn't list that model, so check the name")}\n") }
+    let .Some(answer) = ask_line(ui, "context window in tokens", "$size", mut input, watch)? else { return false }
+    p.context_tokens = std.text.parse_u64(answer.replace(",", "")) ?? 0
+    if p.context_tokens < 4000 { fail Failed { msg: "the context window must be a number of at least 4000. Nothing saved." } }
+    save_providers(home, saved, p)?
+    say("${ui.dim("saved in $home. Keys are in api_keys.json there, as plain text.")}\n")
+    if env_set { say("${ui.dim(if p.env_key { "HERMES_API_KEY is used for this provider." } else { "HERMES_API_KEY is set, but this provider uses its saved key." })}\n") }
     true
+}
+
+/// One answer, where an empty line means `old`. None when the user leaves.
+fn ask_line(ui: Ui, what: str, old: str, mut input: Input, watch: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    say("$what${if old.is_empty() { "" } else { " ${ui.dim("[${clean(old)}]")}" }}: ")
+    let got = input.line(watch)
+    let .Text { s } = got else { say("\n"); return .None }
+    let v = if s.is_empty() { old.clone() } else { s }
+    if v.is_empty() { fail Failed { msg: "$what can't be empty" } }
+    .Some(v)
 }
 
 fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     let msgs = load_session(a.home, id)?
     // A session that stopped mid-call has calls without answers, which servers refuse.
     a.msgs = repair(msgs)
+    // The system prompt has changed since, so Anthropic would refuse the thinking that followed the old one.
+    for i in 0..a.msgs.len() { a.msgs[i].blocks = "" }
     a.saved = a.msgs.len()
     a.id = id.clone()
     a.tokens = 0
@@ -144,6 +182,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let parts = std.text.splitn(line, " ", 2)
     let rest = if parts.len() > 1 { parts[1].trim() } else { "" }
+    a.use_main()
     match parts[0] {
         "/quit" => return false
         "/exit" => return false
@@ -159,14 +198,11 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             say("${a.ui.dim("new session")}\n")
         }
         "/model" => {
-            if !rest.is_empty() {
-                a.cfg.model = rest
-                // Reasoning belongs to the model that wrote it.
-                a.drop_reasoning()
-                a.tokens = 0
-                save_config(a.home, a.cfg)?
+            if !rest.is_empty() { a.switch_model(rest)? }
+            say("${clean(a.cfg.model)} ${a.ui.dim("at ${clean(a.cfg.provider)} (${clean(a.cfg.base_url)}), ${thousands(a.cfg.context_tokens)} tokens of context")}\n")
+            if rest.is_empty() {
+                for p in a.providers { if p.name != a.cfg.provider { say("${a.ui.dim("saved: ${clean(p.name)}, last used with ${clean(p.model)}")}\n") } }
             }
-            say("${clean(a.cfg.model)} ${a.ui.dim("at ${clean(a.cfg.base_url)}")}\n")
         }
         "/memory" => {
             let any = false

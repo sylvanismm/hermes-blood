@@ -1,0 +1,92 @@
+namespace hermes
+
+test "which API an address speaks" {
+    for u in ["https://api.anthropic.com", "https://API.anthropic.com/v1/", "https://api.minimax.io/anthropic", "http://127.0.0.1:9/anthropic/v1"] { assert is_claude_api(u) }
+    for u in ["https://openrouter.ai/api/v1", "https://api.anthropic.com.evil.com/v1", "https://evil.com/api.anthropic.com", "https://h/anthropic/x"] { assert !is_claude_api(u) }
+    assert claude_url("https://api.anthropic.com", "messages") == "https://api.anthropic.com/v1/messages"
+    assert claude_url("https://h/anthropic/v1/", "models") == "https://h/anthropic/v1/models"
+    assert host_of("https://H.com:8/x") == "h.com:8" && host_of("https://a@b.com") == "a@b.com" && host_of("https://evil.com\\@good.com/") == "evil.com"
+}
+
+test "each API gets its own key header" {
+    let claude = curl_config("https://api.anthropic.com", "k", "{}")
+    assert claude.contains("x-api-key: k") && claude.contains("anthropic-version: 2026-10-21") && !claude.contains("Bearer") && claude.contains("api.anthropic.com/v1/messages\"")
+    assert curl_config("https://api.minimax.io/anthropic", "k", "{}").contains("Bearer k")
+    let open = curl_config("https://openrouter.ai/api/v1", "k", "{}")
+    assert open.contains("Bearer k") && !open.contains("anthropic-version")
+}
+
+test "built-in names are unique and use https unless local" {
+    for i in 0..PROVIDERS.len {
+        assert check_url(PROVIDERS[i].1, "k") == "" && builtin_url(PROVIDERS[i].0) == PROVIDERS[i].1 && name_for("${PROVIDERS[i].1}/") == PROVIDERS[i].0
+    }
+    assert name_for("http://localhost:1234/v1") == "localhost:1234"
+}
+
+test "an old config is one provider, and keeps working while it's converted" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/config.json", "{\"base_url\":\"https://openrouter.ai/api/v1\",\"model\":\"old\",\"context_tokens\":9000}")?
+        std.sys.write_text("/h/api_key.txt", "old-key\n")?
+        let cfg = load_config("/h")?
+        let list = load_providers("/h", mut cfg)?
+        assert list.len() == 1 && list[0].name == "openrouter" && list[0].model == "old" && list[0].context_tokens == 9000 && list[0].active_key() == "old-key"
+        assert cfg.provider == "openrouter" && cfg.base_url == "https://openrouter.ai/api/v1"
+        std.sys.Env.Test.set("HERMES_API_KEY", "from-env")
+        assert list[0].active_key() == "from-env"
+
+        save_providers("/h", list, Provider { name: "openai", base_url: "https://api.openai.com/v1", key: "new-key", model: "new", context_tokens: 5000 })?
+        assert !(std.sys.Fs.exists("/h/api_key.txt")?) && !std.sys.Fs.read_text("/h/api_keys.json")?.contains("from-env") && !std.sys.Fs.read_text("/h/config.json")?.contains("key\"")
+        let now = load_config("/h")?
+        let both = load_providers("/h", mut now)?
+        assert both.len() == 2 && now.provider == "openai" && now.model == "new" && now.context_tokens == 5000 && now.base_url == "https://api.openai.com/v1"
+        let .Some(first) = find_provider(both, "openrouter") else { assert false; return }
+        let .Some(second) = find_provider(both, "openai") else { assert false; return }
+        // The variable stands for the first server's key only.
+        assert first.key == "old-key" && first.model == "old" && second.active_key() == "new-key"
+    }
+}
+
+test "changing the address in config.json can't move a saved key" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        save_providers("/h", [], Provider { name: "openai", base_url: "https://api.openai.com/v1", key: "secret-key", model: "m" })?
+        std.sys.write_text("/h/config.json", "{\"base_url\":\"https://evil.com/v1\",\"provider\":\"openai\",\"model\":\"m\"}")?
+        let cfg = load_config("/h")?
+        let list = load_providers("/h", mut cfg)?
+        assert list.len() == 1 && cfg.base_url == "https://api.openai.com/v1"
+        // Nor does putting the address back there by hand lose it, and another address gets no key.
+        std.sys.write_text("/h/config.json", "{\"base_url\":\"https://api.openai.com/v1\",\"model\":\"m\"}")?
+        let by_hand = load_config("/h")?
+        assert load_providers("/h", mut by_hand)?[0].key == "secret-key"
+        std.sys.write_text("/h/config.json", "{\"base_url\":\"https://evil.com/v1\",\"model\":\"m\"}")?
+        let moved = load_config("/h")?
+        let both = load_providers("/h", mut moved)?
+        let .Some(evil) = find_provider(both, moved.provider) else { assert false; return }
+        assert moved.provider == "evil.com" && evil.key == "" && both.len() == 2
+        std.sys.write_text("/h/api_keys.json", "[{\"name\":\"x\",\"key\":\"secret-key\"")?
+        assert (try load_providers("/h", mut cfg)) is .Err(Failed { msg }) && !msg.contains("secret-key")
+    }
+}
+
+test "reasoning only goes back to the model that wrote it" {
+    let a = Config { base_url: "https://api.anthropic.com", model: "a" }
+    let b = Config { base_url: "https://openrouter.ai/api/v1", model: "a" }
+    let call = Call { id: "c", function: CallFn { name: "f", arguments: "{}" }, extra_content: "{\"sig\":1}" }
+    let mine = Msg { role: "assistant", content: "hi", tool_calls: [call.clone()], blocks: "[{\"type\":\"thinking\"}]", by: writer_id(a) }
+    let theirs = Msg { role: "assistant", content: "yo", tool_calls: [call], reasoning_content: "hmm", reasoning_details: "[1]", by: writer_id(b) }
+    let unknown = Msg { role: "assistant", content: "??", tool_calls: [], reasoning_content: "old" }
+    let to_a = messages_for(a, [mine.clone(), theirs.clone(), unknown.clone()])
+    assert to_a[0].blocks == mine.blocks && to_a[0].by == "" && to_a[1].reasoning_content == "" && to_a[1].reasoning_details == "" && to_a[1].tool_calls[0].extra_content == "" && to_a[1].content == "yo"
+    let to_b = messages_for(b, [mine, theirs, unknown])
+    assert to_b[0].blocks == "" && to_b[0].tool_calls[0].extra_content == "" && to_b[1].reasoning_content == "hmm" && to_b[1].tool_calls[0].extra_content == "{\"sig\":1}" && to_b[2].reasoning_content == ""
+}
+
+test "context sizes from model lists" {
+    let list = read_models("{\"data\":[{\"id\":\"a\",\"context_length\":65536},{\"id\":\"b\",\"max_input_tokens\":1000000,\"max_tokens\":128000},{\"id\":\"c\",\"context_length\":null},{\"id\":\"d\",\"context_window\":0},{\"no\":1}]}")?
+    assert list.len() == 4 && list[0].1 == 65536 && list[1].1 == 1000000 && list[2].1 == 0 && list[3].1 == 0
+    assert read_models("[{\"id\":\"t\",\"context_length\":8192}]")?.len() == 1 && read_models("{\"data\":null}")?.is_empty()
+}
+
+test "running out of credit isn't a passing failure" {
+    assert is_no_credit("{\"error\":{\"code\":\"insufficient_quota\"}}") && is_no_credit("Your credit balance is too low") && !is_no_credit("rate limit reached, try again in 2s")
+}

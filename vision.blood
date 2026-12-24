@@ -1,0 +1,50 @@
+/// `vision_analyze`: shows the model a picture from the disk.
+namespace hermes
+
+@derive(std.Json)
+pub struct VisionArgs { pub image_path: str, pub question: str }
+
+const VISION_TOOL: str = r#"{"type":"function","function":{"name":"vision_analyze","description":"Look at an image file on this computer (PNG, JPEG, GIF or WebP) and answer a question about it. Use it when the user mentions or pastes the path of an image.","parameters":{"type":"object","properties":{"image_path":{"type":"string"},"question":{"type":"string","description":"What to find out. Ask for a full description if the user wants no particular detail."}},"required":["image_path","question"]}}}"#
+
+/// Anthropic takes 10 MB of base64 at most, and curl a 10 MB line; this stays clear of both.
+const MAX_IMAGE: u64 = 5_000_000
+
+/// The image type by content, since a name can say anything. "" for everything else.
+pub fn image_type(b: [u8]) -> str {
+    if b.len < 12 { return "" }
+    if b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' && b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A { return "image/png" }
+    if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return "image/jpeg" }
+    if b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a' { return "image/gif" }
+    if b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return "image/webp" }
+    ""
+}
+
+pub fn image_body(cfg: Config, question: str, mime: str, data: str) -> str {
+    let text = "{\"type\":\"text\",\"text\":${std.json.encode(question)}}"
+    let start = "{\"model\":${std.json.encode(cfg.model)},\"stream\":true"
+    if is_claude_api(cfg.base_url) {
+        return "$start,\"max_tokens\":${max_output(cfg.context_tokens)},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"$mime\",\"data\":\"$data\"}},$text]}]}"
+    }
+    "$start,\"messages\":[{\"role\":\"user\",\"content\":[$text,{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:$mime;base64,$data\"}}]}]}"
+}
+
+pub fn Agent.look_at(mut a: Agent, x: VisionArgs, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let path = full_path(x.image_path.trim_matches("\""), a.cwd)
+    if x.question.trim().is_empty() { fail Failed { msg: "the question is empty" } }
+    if read_needs_ok(path, a.cwd, a.home) { a.approve("  send $path to the model", watch)? }
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_IMAGE)? } catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail Failed { msg: "$path isn't a file, or is over 5 MB" },
+        std.sys.IoError { kind, path: p } => fail Failed { msg: io_text(std.sys.IoError { kind, path: p }) },
+    }
+    let mime = image_type(bytes)
+    if mime.is_empty() { fail Failed { msg: "$path isn't a PNG, JPEG, GIF or WebP image" } }
+    let r = Reply.new()
+    match a.ask_aside("", x.question, mime, std.enc.base64_str(bytes, .Standard), watch, mut r) {
+        .Interrupted => { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+        .Broken { msg } => fail Failed { msg: "the model couldn't look at it: $msg" }
+        .Done => {}
+    }
+    if r.content.trim().is_empty() { fail Failed { msg: "the model said nothing about it" } }
+    r.content.clone()
+}

@@ -1,4 +1,4 @@
-/// Talks to an OpenAI-compatible server through Windows' curl.exe, which brings audited TLS.
+/// Talks to a model's server through Windows' curl.exe, which brings audited TLS.
 /// The key and the chat go in on curl's stdin, so they never show on a command line.
 namespace hermes
 
@@ -10,9 +10,18 @@ fn curl_quote(s: str) -> str {
 }
 
 pub fn curl_config(base_url: str, key: str, body: str) -> str {
-    let url = curl_quote("${base_url.trim_matches("/")}/chat/completions")
-    let auth = if key.is_empty() { "" } else { "header = \"Authorization: Bearer ${curl_quote(key)}\"\n" }
-    "url = \"$url\"\ngloboff\nproto = \"=http,https\"\nconnect-timeout = 20\nspeed-limit = 1\nspeed-time = 600\nheader = \"Content-Type: application/json\"\n${auth}write-out = \"\\n:status %{http_code} %header{retry-after}\\n\"\ndata-raw = \"${curl_quote(body)}\"\n"
+    let url = if is_claude_api(base_url) { claude_url(base_url, "messages") } else { "${base_url.trim_matches("/")}/chat/completions" }
+    "${curl_lines(url, base_url, key)}data-raw = \"${curl_quote(body)}\"\n"
+}
+
+/// A request to `url`, which must be on `base_url`'s server: the key goes with it.
+pub fn curl_lines(url: str, base_url: str, key: str) -> str {
+    let claude = is_claude_api(base_url)
+    // MiniMax copies Anthropic's API but not its key header.
+    let name = if claude && !host_of(base_url).starts_with("api.minimax") { "x-api-key: " } else { "Authorization: Bearer " }
+    let auth = if key.is_empty() { "" } else { "header = \"$name${curl_quote(key)}\"\n" }
+    if claude { auth.push("header = \"anthropic-version: 2026-10-21\"\n") }
+    "url = \"${curl_quote(url)}\"\ngloboff\nproto = \"=http,https\"\nconnect-timeout = 20\nspeed-limit = 1\nspeed-time = 600\nheader = \"Content-Type: application/json\"\n${auth}write-out = \"\\n:status %{http_code} %header{retry-after}\\n\"\n"
 }
 
 pub fn request_body(model: str, system: str, msgs: Vec<Msg>, tools: str) -> str {
@@ -31,6 +40,12 @@ const MAX_WAIT_S: u64 = 60
 /// Failures that often pass on their own: busy or restarting servers and rate limits.
 pub fn is_passing_status(code: u64) -> bool {
     code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || code == 529
+}
+
+/// Whether an error is about money. Some servers send these as a rate limit, which waiting won't cure.
+pub fn is_no_credit(text: str) -> bool {
+    let t = std.text.ascii_lower_str(text)
+    ["insufficient_quota", "insufficient credits", "insufficient balance", "credit balance", "exceeded your current quota", "payment required", "enforced_spend_limit_reached"].any({ p => t.contains(p) })
 }
 
 /// The same for curl's exit codes: name lookup, connecting, timeouts and dropped connections.
@@ -105,7 +120,7 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, ui:
             if !ok { return .Broken { msg: "couldn't reach ${cfg.base_url}: ${one_line(r.other, 300)}" } }
         }
     }
-    passing = is_passing_status(if status >= 400 { status } else { r.code })
+    passing = is_passing_status(if status >= 400 { status } else { r.code }) && !is_no_credit("${r.failure}${r.other}")
     if status >= 400 {
         let hint = if status == 401 || status == 403 { " (check your key with: hermes setup)" } else { "" }
         let body_text = if r.failure.is_empty() { error_text(r.other) } else { r.failure.clone() }

@@ -1,0 +1,18 @@
+namespace hermes
+
+test "images are known by their content" {
+    assert image_type(b"\x89PNG\r\n\x1a\n0000") == "image/png" && image_type(b"\xff\xd8\xff\xe0aaaaaaaaaa") == "image/jpeg"
+    assert image_type(b"GIF89aaaaaaaa") == "image/gif" && image_type(b"RIFF1234WEBPVP8 ") == "image/webp"
+    for s in ["", "GIF89", "hello world, plain text", "RIFF1234WAVEfmt ", "<svg xmlns=\"a\"></svg>"] { assert image_type(s) == "" }
+    assert image_type(b"\x89PNG") == "" && image_type(b"MZ\x90\x00aaaaaaaaaaaa") == ""
+}
+
+test "an image request is valid JSON for both APIs" {
+    for url in ["https://api.anthropic.com", "https://openrouter.ai/api/v1"] {
+        let doc = std.json.Doc.parse(image_body(Config { base_url: url.clone(), model: "m" }, "what \"is\" it?", "image/png", "QUJD"))?
+        let .Some(msgs) = doc.root().get("messages") else { assert false; return }
+        let .Some(m) = msgs.at(0) else { assert false; return }
+        let .Some(parts) = m.get("content") else { assert false; return }
+        assert parts.len() == 2
+    }
+}
