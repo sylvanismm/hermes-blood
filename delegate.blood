@@ -1,0 +1,118 @@
+/// delegate_task: subagents, each a hermes.exe of its own with a fresh chat, that send back only their final answer.
+namespace hermes
+
+@derive(std.Json)
+struct SubTask { goal: str, context: str = "" }
+@derive(std.Json)
+pub struct DelegateArgs { tasks: Vec<SubTask> }
+
+pub const DELEGATE_TOOLS: str = r#"
+{"type":"function","function":{"name":"delegate_task","description":"Hand work to subagents that run side by side and return only their final answers. Good for reading a lot, or for separate pieces of work; for one tool call, make it yourself. They work in the same folder, know nothing of this chat, can't ask the user, and are refused whatever needs approval, so keep that work here.","parameters":{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"goal":{"type":"string","description":"What to do and what to report back, complete in itself."},"context":{"type":"string","description":"Everything it needs to know: paths, errors, limits, the language to answer in."}},"required":["goal"]}}},"required":["tasks"]}}}
+"#
+
+const TASK_PROMPT: str = "You are a subagent: another agent gave you this task and sees only your final reply. Nobody can answer questions, and whatever needs approval is refused; if that stops you, say so. End with what you did, what you found, and what is left."
+
+/// One subagent at work.
+struct Worker {
+    n: u64
+    job: Job
+    start: u64
+    line: std.bytes.Bytes
+    /// The latest line that wasn't part of the answer: when there's no answer, it says why.
+    last: str = ""
+    has_answer: bool = false
+    answer: str = ""
+}
+
+/// Sorts new output into progress and the answer, which is everything after the mark.
+fn Worker.read(mut w: Worker, mark: str, ui: Ui) needs { std.sys.Process, std.sys.Stdio } {
+    w.job.pump()
+    let bytes = std.mem.replace(mut w.job.out, std.bytes.Bytes.new())
+    for i in 0..bytes.len() {
+        if bytes.byte(i) != '\n' { w.line.push_byte(bytes.byte(i)); continue }
+        let l = std.text.from_utf8_lossy(w.line)
+        w.line.clear()
+        if w.has_answer { w.answer.push("$l\n") }
+        else if l == mark { w.has_answer = true }
+        else {
+            if l.starts_with("• ") { say("  ${ui.dim(clean(one_line("${w.n} $l", 110)))}\n") }
+            if !l.trim().is_empty() { w.last = l }
+        }
+    }
+}
+
+pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("delegate_task", "${x.tasks.len()} task${if x.tasks.len() == 1 { "" } else { "s" }}")
+    if x.tasks.is_empty() { fail Failed { msg: "tasks is empty" } }
+    for t in x.tasks { if t.goal.trim().is_empty() { fail Failed { msg: "every task needs a goal" } } }
+    let mark = new_mark()?
+    let exe = own_exe()?
+    let results: Vec<str> = ["" for _ in x.tasks]
+    let workers = Vec.new_linear<Worker>()
+    let next: u64 = 0
+    while true {
+        let running: u64 = 0
+        for i in 0..workers.len() {
+            if !workers[i].job.is_running() { continue }
+            workers[i].read(mark, a.ui)
+            let took = (std.sys.Clock.now() - workers[i].start) / 1_000_000_000
+            if took >= a.cfg.subagent_seconds { workers[i].job.stop("stopped after ${a.cfg.subagent_seconds} seconds") }
+            if workers[i].job.is_running() { running += 1; continue }
+            let w = workers[i]
+            let good = w.job.ok && w.has_answer
+            results[w.n - 1] = if good { w.answer.trim() } else { "failed: ${w.job.end}. ${w.last}" }
+            say("  ${a.ui.dim("${w.n} ${if good { "done" } else { "failed" }}, $took s")}\n")
+        }
+        if next < x.tasks.len() && running < std.num.max(a.cfg.subagents, 1) {
+            let t = x.tasks[next]
+            next += 1
+            say("  ${a.ui.dim(clean(one_line("$next start: ${t.goal}", 110)))}\n")
+            let cmd = std.sys.command(exe)
+            cmd.args = ["--task"]
+            cmd.cwd = a.cwd.clone()
+            match try start_job("$next", t.goal, cmd) {
+                .Ok(j) => {
+                    let w = Worker { n: next, job: j, start: std.sys.Clock.now(), line: std.bytes.Bytes.new() }
+                    // On its input, since other programs can read a command line. A failed write shows as an early end.
+                    w.job.child[0].write_all("$mark\n$TASK_PROMPT\n\nTask: ${t.goal}\n\n${t.context}") ?? ()
+                    w.job.child[0].close_stdin()
+                    workers.push_linear(move w)
+                }
+                .Err(e) => results[next - 1] = "failed: ${e.msg}"
+            }
+            continue
+        }
+        if running == 0 { break }
+        if !wait_tick(watch) { a.stop = true; break }
+    }
+    Vec.drain_with(move workers) { move w =>
+        let Worker { job, .. } = move w
+        let jobs = Vec.new_linear<Job>()
+        jobs.push_linear(move job)
+        drop_jobs(move jobs)
+    }
+    if a.stop { fail Failed { msg: "interrupted by the user. The subagents were stopped." } }
+    let out: str = ""
+    for i in 0..results.len() { out.push("[task ${i + 1}]\n${squeeze(results[i], 30000)}\n\n") }
+    out.trim()
+}
+
+/// The path of the running hermes.exe. Its name alone could find another program.
+fn own_exe() -> str needs { ConsoleInput } fails { Failed } {
+    let buf: Vec<u16> = [0u16 for _ in 0..32768]
+    let n = ConsoleInput.module_file(0, mut buf)
+    let units = [buf[i] for i in 0..n.to_u64()]
+    let path = std.sys.utf16_to_utf8(units) ?? ""
+    if path.is_empty() { fail Failed { msg: "couldn't find hermes.exe" } }
+    path
+}
+
+/// What a subagent is given on its input: the mark for its answer, and the task.
+pub fn read_task() -> (str, str) needs { std.sys.Stdio } fails { Failed } {
+    let buf = std.bytes.Bytes.new()
+    try { while std.sys.Stdio.read_in(mut buf)? > 0 {} } catch { std.sys.IoError { .. } => {} }
+    let parts = std.text.splitn(std.text.from_utf8_lossy(buf), "\n", 2)
+    if parts.len() < 2 { fail Failed { msg: "no task on the input" } }
+    (parts[0].clone(), parts[1].clone())
+}

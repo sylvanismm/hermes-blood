@@ -41,10 +41,14 @@ fn is_passing_curl(code: u64) -> bool {
 
 /// Waits, or returns false as soon as Ctrl+C arrives.
 fn wait_seconds(s: u64, watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, std.sys.Clock } {
-    for _ in 0..s * 20 {
-        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { return false }
-        std.sys.Clock.sleep(std.time.millis(50))
-    }
+    for _ in 0..s * 20 { if !wait_tick(watch) { return false } }
+    true
+}
+
+/// The same for a twentieth of a second.
+pub fn wait_tick(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, std.sys.Clock } {
+    if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { return false }
+    std.sys.Clock.sleep(std.time.millis(50))
     true
 }
 

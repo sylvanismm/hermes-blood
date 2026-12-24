@@ -24,21 +24,35 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Std
     let ui = Ui.detect()
     let args = std.os.args()
     let watch = try { std.sys.Signals.open([std.sys.Signal.Int])? } catch { e => { say_error(ui, io_text(e)); return 1 } }
-    let code = try { provide { ConsoleInput } { run(ui, args, watch)? } } catch { Failed { msg } => { say_error(ui, msg); 1 } }
+    let jobs = Jobs.new()
+    let code: u8 = 1
+    provide { ConsoleInput, std.tasks.PoolTasks } {
+        scope {
+            let pump = fork { let mine = jobs.share(); mine.pump(); mine.release() }
+            code = try { run(ui, args, watch, jobs)? } catch { Failed { msg } => { say_error(ui, msg); 1 } }
+            jobs.clear(true)
+            pump.join_ok()
+        }
+    }
+    jobs.release()
     std.sys.Signals.close(move watch) ?? ()
     code
 }
 
-fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
+fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys } fails { Failed } {
     let question: str = ""
     let resume: str = ""
     let setup = false
+    // How delegate_task starts a subagent.
+    let is_child = args.len() == 1 && args[0] == "--task"
+    let mark: str = ""
+    if is_child { let (m, task) = read_task()?; mark = m; question = task }
     if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") { say("${USAGE.trim()}\n"); return 0 }
     if args.len() == 1 && args[0] == "setup" { setup = true }
     else if args.len() == 2 && args[0] == "-q" && !args[1].trim().is_empty() { question = args[1].clone() }
     else if args.len() == 2 && args[0] == "--resume" { resume = args[1].clone() }
-    else if !args.is_empty() { fail Failed { msg: "unknown arguments\n${USAGE.trim()}" } }
+    else if !args.is_empty() && !is_child { fail Failed { msg: "unknown arguments\n${USAGE.trim()}" } }
 
     let home = data_dir()
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
@@ -52,10 +66,15 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     }
     let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
     let a = Agent {
-        ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty(), input,
-        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new()
+        ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty() && !is_child, input,
+        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(),
+        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [] }, jobs, is_child
     }
-    if !question.is_empty() { return if a.turn(question, watch) { 0 } else { 1 } }
+    if !question.is_empty() {
+        let ok = a.turn(question, watch)
+        if is_child && ok { say("\n$mark\n${a.msgs[a.msgs.len() - 1].content}\n") }
+        return if ok { 0 } else { 1 }
+    }
 
     say("${ui.red("hermes")}  ${ui.dim("${clean(cfg.model)}  $cwd")}\n${ui.dim("/help for commands")}\n")
     if !resume.is_empty() { a.resume(resume)? }
@@ -107,15 +126,16 @@ fn ask_setup(ui: Ui, home: str, old: Config, mut input: Input, watch: std.sys.Si
     if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
     // Emptied first, so a failure halfway never pairs a key with the wrong server.
     save(key_path(home), "")?
-    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context })?
+    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context, ..old.clone() })?
     save(key_path(home), key)?
     say("${ui.dim("saved in $home. The key is in api_key.txt there, as plain text.")}\n")
     if std.sys.Env.var_non_empty("HERMES_API_KEY") is .Some(_) { say("${ui.dim("HERMES_API_KEY is set, and is used instead of that file.")}\n") }
     true
 }
 
-fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Failed } {
     let msgs = load_session(a.home, id)?
+    a.forget_shell()
     // A session that stopped mid-call has calls without answers, which servers refuse.
     a.msgs = repair(msgs)
     a.saved = a.msgs.len()
@@ -154,6 +174,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             a.tokens = 0
             a.todos = []
             a.seen = Map.new()
+            a.forget_shell()
             a.id = fresh_id(a.home)
             a.system = system_prompt(a.home, a.cwd)?
             say("${a.ui.dim("new session")}\n")

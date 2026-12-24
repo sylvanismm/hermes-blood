@@ -12,8 +12,6 @@ struct WriteArgs { path: str, content: str }
 @derive(std.Json)
 struct PatchArgs { path: str, old_string: str, new_string: str, replace_all: bool = false }
 @derive(std.Json)
-struct ShellArgs { command: str, timeout: u64 = 180, workdir: str = "" }
-@derive(std.Json)
 struct Question { question: str, @std.Json(omit_empty: true) choices: Vec<str>, multi_select: bool = false }
 @derive(std.Json)
 struct ClarifyArgs { questions: Vec<Question> }
@@ -29,7 +27,7 @@ const CORE_TOOLS: str = r#"
 {"type":"function","function":{"name":"write_file","description":"Create a file or replace all of it. Read an existing file first, or this refuses. Use patch for small edits.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
 {"type":"function","function":{"name":"patch","description":"Replace old_string with new_string in a file. old_string must match exactly and be unique unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
 {"type":"function","function":{"name":"search_files","description":"Search inside files with a regular expression, or find files by name with target 'files' and a glob such as *.py.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"target":{"type":"string","enum":["content","files"]},"path":{"type":"string"},"file_glob":{"type":"string","description":"Content search only: which file names to look in."},"limit":{"type":"integer"}},"required":["pattern"]}}},
-{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. Each call starts fresh in the working folder: cd and variables don't carry over. The user is asked first unless it only looks. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string"}},"required":["command"]}}},
+{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. The folder and environment variables carry over to the next call; aliases, functions and other variables don't, and the file tools stay in the working folder. The user is asked first unless it only looks or they allowed it before. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Return at once and leave it running, for servers and long jobs. Then use process_manage. It ends when hermes does."},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string","description":"A folder for this command only."}},"required":["command"]}}},
 {"type":"function","function":{"name":"todo_list","description":"Keep a task list for work with 3 or more steps. Call without todos to read it. One item in_progress at a time; mark an item completed only once it's verified.","parameters":{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]}},"required":["id","content","status"]}},"merge":{"type":"boolean","description":"true updates items by id and adds new ones; false replaces the list."}}}}},
 {"type":"function","function":{"name":"clarify","description":"Ask the user questions when a decision is really theirs. Put the recommended choice first. Leave choices out for an open question.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question"]}}},"required":["questions"]}}},
 {"type":"function","function":{"name":"memory","description":"Save facts that matter in every session. target 'user' is who the user is; 'memory' is your notes on the environment and conventions. All operations apply together and the size limit counts only for the result. Don't store secrets, task progress or things that are easy to find again; procedures belong in a skill.","parameters":{"type":"object","properties":{"target":{"type":"string","enum":["memory","user"]},"operations":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string","enum":["add","patch","remove"]},"content":{"type":"string","description":"The new entry, or what replaces old_text."},"old_text":{"type":"string","description":"For patch and remove: text from exactly one entry."}},"required":["action"]}}},"required":["target","operations"]}}},
@@ -63,11 +61,17 @@ pub struct Agent {
     pub seen: Map<str, i64>
     /// Set when the user presses Ctrl+C, so the turn ends.
     pub stop: bool = false
+    pub shell: Shell
+    pub grants: Grants
+    pub jobs: view Jobs
+    /// A subagent: it can't start others, touch memory, or save its chat.
+    pub is_child: bool = false
 }
 
 /// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
-pub fn Agent.tool_list(_a: Agent) -> str {
-    let groups: Vec<str> = [CORE_TOOLS.trim()]
+pub fn Agent.tool_list(a: Agent) -> str {
+    let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim()]
+    if !a.is_child { groups.push(DELEGATE_TOOLS.trim()) }
     "[${std.text.join(groups, ",\n")}]"
 }
 
@@ -96,7 +100,7 @@ fn without_nulls(v: std.json.Value) -> std.json.Value {
 
 /// Runs one tool call and returns what the model sees. Failures are answers too.
 pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     let out = try { a.dispatch(name, raw, watch)? } catch {
         Failed { msg } => {
             say("  ${a.ui.dim(clean(one_line(msg, 200)))}\n")
@@ -115,13 +119,19 @@ fn Agent.mark(a: Agent, name: str, detail: str) needs { std.sys.Stdio } {
 
 /// Asks for a yes. Shows all of `what`, with anything invisible made visible.
 fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let _ = a.approve_or_always(what, "", watch)?
+}
+
+/// The same, also offering to stop asking about `always` this session. True when the user takes that.
+fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "this needs the user's approval, and nobody can be asked in this mode. Not done." } }
     a.input.forget()
-    say("${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim("[y/N]")} ")
+    say("${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim(if always.is_empty() { "[y/N]" } else { "[y/N, a = always this session: ${reveal(always)}]" })} ")
     match a.input.line(watch) {
         .Text { s } => {
             let yes = std.text.ascii_lower_str(s)
-            if yes == "y" || yes == "yes" { return }
+            if yes == "y" || yes == "yes" { return false }
+            if !always.is_empty() && (yes == "a" || yes == "always") { return true }
             fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." }
         }
         _ => {
@@ -133,7 +143,10 @@ fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { 
 }
 
 fn Agent.check_read(mut a: Agent, path: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if read_needs_ok(path, a.cwd, a.home) { a.approve("  read $path (its text goes to the model)", watch)? }
+    if !read_needs_ok(path, a.cwd, a.home) { return }
+    let folder = grant_folder(path, a.home)
+    if covers(a.grants.reads, folder) { return }
+    if a.approve_or_always("  read $path (its text goes to the model)", folder, watch)? { a.grants.reads.push(folder) }
 }
 
 fn Agent.remember_file(mut a: Agent, path: str) needs { std.sys.Fs } {
@@ -141,7 +154,8 @@ fn Agent.remember_file(mut a: Agent, path: str) needs { std.sys.Fs } {
 }
 
 fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if a.is_child && (name == "delegate_task" || name == "memory") { fail Failed { msg: "a subagent can't use $name" } }
     match name {
         "read_file" => {
             let x = decode_args<ReadArgs>(raw)?
@@ -162,7 +176,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
                     fail Failed { msg: "$path exists and you haven't read its current version. Read it first, then write." }
                 }
             }
-            if write_needs_ok(path, a.cwd, a.home) { a.approve("  write $path\n${squeeze(x.content, 20000)}", watch)? }
+            if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  write $path\n${squeeze(x.content, 20000)}", watch)? }
             save(path, x.content)?
             a.remember_file(path)
             "Wrote $path (${x.content.len()} bytes)."
@@ -174,7 +188,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             a.check_read(path, watch)?
             let text = replace_text(read_text_file(path)?, x.old_string, x.new_string, x.replace_all)?
             let change = "${marked(x.old_string, "  - ")}${marked(x.new_string, "  + ")}"
-            if write_needs_ok(path, a.cwd, a.home) { a.approve("  change $path\n${squeeze(change, 20000)}", watch)? } else { say(a.ui.dim(clean(clip(change, 1200)))) }
+            if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  change $path\n${squeeze(change, 20000)}", watch)? } else { say(a.ui.dim(clean(clip(change, 1200)))) }
             save(path, text)?
             a.remember_file(path)
             "Changed $path."
@@ -187,6 +201,8 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             search_files(root, x, watch, mut a.stop)?
         }
         "terminal" => a.run_terminal(decode_args<ShellArgs>(raw)?, watch)?
+        "process_manage" => a.manage_jobs(decode_args<ProcessArgs>(raw)?, watch)?
+        "delegate_task" => a.delegate(decode_args<DelegateArgs>(raw)?, watch)?
         "todo_list" => {
             a.mark(name, "")
             let x = decode_args<TodoArgs>(raw)?
@@ -235,42 +251,6 @@ fn marked(s: str, mark: str) -> str {
     let out: str = ""
     for l in s.lines() { out.push("$mark$l\n") }
     out
-}
-
-fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if x.command.trim().is_empty() { fail Failed { msg: "the command is empty" } }
-    let dir = if x.workdir.is_empty() { a.cwd.clone() } else { full_path(x.workdir, a.cwd) }
-    a.mark("terminal", x.command)
-    let looks = is_read_only(x.command)
-    if !looks || read_needs_ok(dir, a.cwd, a.home) {
-        let place = if dir == a.cwd { "" } else { "  in $dir\n" }
-        a.approve("$place  ${x.command.replace("\n", "\n  ")}", watch)?
-    }
-    let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
-    // A folder can be made to look like a repository whose settings run a program. For commands that run
-    // unasked, only real .git folders count, and the setting that starts a file watcher is off.
-    let git = if looks { "$$env:GIT_CONFIG_COUNT='2'; $$env:GIT_CONFIG_KEY_0='safe.bareRepository'; $$env:GIT_CONFIG_VALUE_0='explicit'; $$env:GIT_CONFIG_KEY_1='core.fsmonitor'; $$env:GIT_CONFIG_VALUE_1='false'; " } else { "" }
-    // UTF-8 output, and the exit code of the last program or cmdlet.
-    cmd.args = ["-NoProfile", "-NonInteractive", "-Command",
-        "${git}[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$ProgressPreference = 'SilentlyContinue'\n${x.command}\n$$ok = $$?; if ($$LASTEXITCODE) { exit $$LASTEXITCODE }; if (-not $$ok) { exit 1 }"]
-    cmd.cwd = dir
-    let limit = if x.timeout == 0 || x.timeout > 600 { 600 } else { x.timeout }
-    let raw_out = std.bytes.Bytes.new()
-    let lost = false
-    let end = try {
-        run_child(cmd, "", limit, watch) { bytes => if raw_out.len() < 5_000_000 { raw_out.push_bytes(bytes) } else { lost = true } }?
-    } catch { e => fail Failed { msg: "couldn't run it: ${io_text(e)}" } }
-    let out = squeeze(std.text.from_utf8_lossy(raw_out).replace("\r\n", "\n").trim(), 30000)
-    if lost { out.push("\n[output past 5 MB dropped]") }
-    let last = match end {
-        .Exited { code, .. } => "exit code $code"
-        .TimedOut => "stopped after $limit seconds"
-        .Interrupted => { a.stop = true; "interrupted by the user" }
-    }
-    let lines = count_lines(out)
-    say("  ${a.ui.dim("$last, $lines line${if lines == 1 { "" } else { "s" }}")}\n")
-    if out.is_empty() { "[$last, no output]" } else { "$out\n[$last]" }
 }
 
 fn Agent.set_todos(mut a: Agent, new: Vec<Todo>, merge: bool) {

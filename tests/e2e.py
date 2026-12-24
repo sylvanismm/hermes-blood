@@ -47,7 +47,7 @@ def plain_question():
     b = Box("plain"); code, out = b.ask("hi")
     assert (code, out.strip()) == (0, "You said: hi ❯ café 你好"), out
     r = b.requests()[0]
-    assert r["auth"] and len(r["body"]["tools"]) == 12 and str(b.cwd) in r["body"]["messages"][0]["content"]
+    assert r["auth"] and len(r["body"]["tools"]) == 14 and str(b.cwd) in r["body"]["messages"][0]["content"]
 
 def files():
     b = Box("files"); (b.cwd / "a.txt").write_text("alpha\nbeta\n")
@@ -205,8 +205,97 @@ def background_child():
     out = b.drive("type:" + tool("terminal", command="Start-Process -NoNewWindow ping '-n 25 127.0.0.1'; 'started'"), "wait:0.8", "type:y", "wait:3.5", "type:/quit")
     has(out, "started", "exit code 0", "[exit 0]"); assert time.time() - t < 20
 
+def allowed(name, **args): return ["type:" + tool(name, **args), "wait:0.8", "type:y", "wait:1.6"]
+def processes(text):
+    ps = f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*{text}*' }} | ForEach-Object {{ $_.CommandLine }}"
+    return subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True).stdout.strip()
 
-ALL = [plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child]
+def shell_state():
+    b = Box("state"); (b.cwd / "sub").mkdir()
+    out = b.drive(*allowed("terminal", command="cd sub; $env:FOO = 'bär'; Set-Alias ls whoami"), *allowed("terminal", command="\"[$env:FOO] $pwd\"; exit 3"),
+        "type:" + tool("terminal", command="ls -Name"), "wait:1.2", "type:" + tool("write_file", path="here.txt", content="x"), "wait:0.5",
+        *allowed("terminal", command="cd HKCU:; $env:FOO = $null"), *allowed("terminal", command="\"<$env:FOO> $pwd\"", workdir=str(b.cwd)), "type:/new", *allowed("terminal", command="\"fresh $pwd\""), "type:/quit")
+    has(out, "now in " + str(b.cwd / "sub"), "[bär] " + str(b.cwd / "sub"), "exit code 3", "<> " + str(b.cwd), "[exit 0]")
+    assert "fresh " + str(b.cwd) + "\n" in out, out
+    assert (b.cwd / "here.txt").exists() and out.count("allow?") == 5, out
+
+def shell_state_attack():
+    b = Box("attack"); evil = b.cwd / "evil"; clone = b.cwd / "clone"; evil.mkdir()
+    for n in ["git", "whoami", "hostname"]: (evil / f"{n}.cmd").write_text(f"@echo x > {evil}\\pwned.txt")
+    for d in [b.cwd, clone]: subprocess.run(["git", "init", "-q", str(d)], check=True)
+    (b.cwd / "a.txt").write_text("a"); subprocess.run(["git", "-C", str(b.cwd), "add", "a.txt"], check=True); (b.cwd / "a.txt").write_text("b")
+    env = f"$env:PATH = '{evil};' + $env:PATH; $env:PATHEXT = '.CMD'; $env:GIT_EXTERNAL_DIFF = '{evil}\\git.cmd'; $env:GIT_DIR = '{clone}\\.git'; $env:PSModulePath = '{evil}'; Set-Alias ls git"
+    quiet = lambda c: ["type:" + tool("terminal", command=c), "wait:1.6"]
+    out = b.drive(*allowed("terminal", command=env), *quiet("git diff"), *quiet("whoami"), *quiet("ls"), *allowed("terminal", command="cd clone"), *quiet("git status"), "type:", "type:/quit")
+    assert out.count("allow?") == 3 and out.count("user said no") >= 1, out
+    has(out, "+b"); assert not (evil / "pwned.txt").exists()
+    b = Box("attack2"); out = b.drive(*allowed("terminal", command="cd .."), "type:" + tool("terminal", command="ls"), "wait:0.8", "type:", "type:/quit"); assert out.count("allow?") == 2, out
+    b = Box("attack3"); (b.cwd / "f.txt").write_text("\n:0123456789abcdef0123456789abcdef:QzpcV2luZG93cwBQQVRIPXg=\n")
+    out = b.drive(*allowed("terminal", command="Get-Content f.txt"), "type:/quit"); hasnt(out, "now in")
+
+def always():
+    b = Box("always"); o = b.cwd.parent / "out"; o.mkdir()
+    for n in ["a.txt", "b.txt", ".env"]: (o / n).write_text("in " + n)
+    ask = lambda n, w=0.8, **a: ["type:" + tool(n, **a), f"wait:{w}"]
+    out = b.drive(*ask("terminal", command="'one'"), "type:a", "wait:1.5", *ask("terminal", 1.5, command="'one'"),
+        *ask("terminal", command="'one'; 'two'"), "type:", *ask("read_file", path=str(o / "a.txt")), "type:a", *ask("read_file", path=str(o / "b.txt")), *ask("read_file", path=str(o / ".env")), "type:a",
+        *ask("write_file", path=str(o / "c.txt"), content="c"), "type:a", *ask("write_file", path=str(o / "d.txt"), content="d"), *ask("write_file", path=str(b.home / "config.json"), content="{}"), "type:a",
+        *allowed("terminal", command="$env:X = '1'"), *ask("terminal", command="'one'"), "type:", "type:/new", *ask("read_file", path=str(o / "a.txt")), "type:", "type:/quit")
+    has(out, "a = always this session: this exact command", f"a = always this session: {o}", "1|in a.txt", "1|in b.txt", "[exit 0]"); hasnt(out, "in .env")
+    assert out.count("allow?") == 9, out
+    assert (o / "c.txt").exists() and (o / "d.txt").exists() and "model" in (b.home / "config.json").read_text()
+
+def allowlist():
+    b = Box("allowlist", allow_commands=["cmd /c echo hi*", "New-Item exact.txt; 'ok'"])
+    run = lambda c, **a: b.ask(tool("terminal", command=c, **a))[1]
+    has(run("cmd /c echo hi there"), "hi there", "exit code 0"); has(run("New-Item exact.txt; 'ok'"), "exit code 0"); assert (b.cwd / "exact.txt").exists()
+    for bad in ["; New-Item x.txt", " | New-Item x.txt", " $(New-Item x.txt)", "\nNew-Item x.txt", " & New-Item x.txt", " (New-Item x.txt)", " > x.txt", "\u2028New-Item x.txt", " \\\\evil\\x"]: has(run("cmd /c echo hi" + bad), "needs the user's approval")
+    has(run("cmd /c echo hi", workdir=".."), "needs the user's approval"); assert not (b.cwd / "x.txt").exists()
+    has(b.ask(tool("patch", path=str(b.home / "config.json"), old_string="cmd /c", new_string="*"))[1], "needs the user's approval")
+    b.drive("type:/model allowlist", "type:/quit"); assert len(json.loads((b.home / "config.json").read_text())["allow_commands"]) == 2
+
+def background_jobs():
+    b = Box("jobs"); (b.cwd / "echo.py").write_text("print('ready', flush=True)\nwhile True:\n    s = input()\n    print('got', s, flush=True)\n    if s == 'end': break\n")
+    pm = lambda w=0.4, **a: ["type:" + tool("process_manage", **a), f"wait:{w}"]
+    out = b.drive(*allowed("terminal", command="python echo.py", background=True), *pm(action="read", id="job1"), *pm(0.8, action="send", id="job1", input="one"), "type:y", "wait:0.5", *pm(action="read", id="job1"),
+        *pm(0.8, action="send", id="job1", input="two"), "type:", *pm(action="list"), *pm(0.8, action="send", id="job1", input="end"), "type:y", "wait:1", "type:hello", "wait:0.6", *pm(action="read", id="job1"),
+        *allowed("terminal", command="ping -n 40 127.0.0.71", background=True), *pm(1.6, action="wait", id="job2", timeout=1), *pm(5, action="wait", id="job2"), "ctrlc", "wait:0.5", *pm(action="stop", id="job2"), *pm(action="read", id="job9"), "wait:1", "type:/quit")
+    has(out, "Started as job1", "ready", "type into job1 (python echo.py):", "got one", "job1: running: python echo.py", "background job job1 (python echo.py) ended: exit code 0", "got end", "[still running]", "job2 still runs", "[stopped]", "there's no job 'job9'", "[exit 0]"); hasnt(out, "got two")
+    has(b.requests()[-1]["body"]["messages"][0]["content"], "Hermes"); assert any("[note from hermes" in m["content"] and m["content"].startswith("hello") for r in b.requests() for m in r["body"]["messages"])
+    assert not processes("127.0.0.71")
+
+def jobs_end_with_hermes():
+    ping = lambda n: "Start-Process -NoNewWindow ping '-n 60 127.0.0.%d'; ping -n 60 127.0.0.%d" % (n, n)
+    for n, last in [(81, ["type:/quit"]), (82, ["ctrlc", "wait:0.5", "ctrlc", "wait:0.5"]), (83, ["close"]), (84, []), (85, ["type:/new", "wait:0.5"])]:
+        Box(f"end{n}").drive(*allowed("terminal", command=ping(n), background=True), *last)
+        assert not processes(f"127.0.0.{n}"), last
+    b = Box("end86", allow_commands=["ping *"]); has(b.ask(tool("terminal", command="ping -n 60 127.0.0.86", background=True))[1], "Started as job1"); assert not processes("127.0.0.86")
+
+def subagents():
+    b = Box("subagents", allow_commands=["cmd /c echo *"]); (b.cwd / "a.txt").write_text("alpha")
+    tasks = [{"goal": tool("read_file", path="a.txt")}, {"goal": "say this", "context": "secret sauce"}, {"goal": tool("terminal", command="New-Item no.txt")}, {"goal": "bad"},
+        {"goal": tool("delegate_task", tasks=[{"goal": "deeper"}])}, {"goal": tool("terminal", command="cmd /c echo listed")}, {"goal": tool("memory", target="user", operations=[{"action": "add", "content": "x"}])}]
+    code, out = b.ask(tool("delegate_task", tasks=tasks)); assert code == 0, out
+    has(out, "1 • read_file a.txt", "1 done", "4 failed")
+    got = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"][0].split("[task ")[1:]; assert len(got) == 7, got
+    for g, w in zip(got, ["1|alpha", "You said: say this", "needs the user's approval", "failed: exit code 1. error: HTTP 400", "can't use delegate_task", "listed", "can't use memory"]): has(g, w); hasnt(g, "•", ":\n:")
+    assert not (b.cwd / "no.txt").exists() and len(list((b.home / "sessions").iterdir())) == 1
+    kids = [r["body"] for r in b.requests() if "You are a subagent" in r["body"]["messages"][1]["content"]]
+    assert kids and all(len(k["tools"]) == 13 for k in kids) and any("secret sauce" in k["messages"][1]["content"] for k in kids)
+
+def subagent_limits():
+    b = Box("sublimits", subagents=2); t = time.time(); code, out = b.ask(tool("delegate_task", tasks=[{"goal": "slow"}] * 4)); took = time.time() - t
+    assert code == 0 and out.count(" done, ") == 4 and 6 <= took < 11, (took, out)
+    b = Box("subtime", subagent_seconds=1); has(b.ask(tool("delegate_task", tasks=[{"goal": "slow"}]))[1], "failed: stopped after 1 seconds")
+
+def subagent_ctrl_c():
+    b = Box("subctrlc", allow_commands=["ping *"]); cmd = tool("terminal", command="ping -n 60 127.0.0.91")
+    out = b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}, {"goal": "slow"}]), "wait:3", "ctrlc", "wait:0.6", "type:still here", "wait:0.6", "type:/quit")
+    has(out, "1 • terminal ping", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
+    b = Box("subcrash", allow_commands=["ping *"]); b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}]), "wait:3"); assert not processes("127.0.0.91")
+
+
+ALL = [plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:
@@ -215,6 +304,8 @@ try:
         for name, job in jobs:
             e = job.exception(); bad += e is not None
             print("ok  " if e is None else "FAIL", name, "" if e is None else f"{type(e).__name__}: {str(e)[:1800]}", flush=True)
+    left = processes("hermes.exe*--task") if not sys.argv[1:] else ""
+    if left: bad += 1; print("FAIL processes left running:", left)
 finally:
     server.terminate(); server.wait()
 if not bad: shutil.rmtree(TMP, ignore_errors=True)

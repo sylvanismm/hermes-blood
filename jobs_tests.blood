@@ -1,0 +1,73 @@
+namespace hermes
+
+test "a job's pipe is emptied while nobody asks, and it can be stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cmd = std.sys.command(system32("cmd.exe"))
+        cmd.args = ["/c", "for /L %i in (1,1,20000) do @echo line %i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+        let j = start_job("job1", "loop", cmd)?
+        let list = Jobs.new()
+        std.sync.Shared.with_mutex(list.raw) { mut l => l.jobs.push_linear(move j) }
+        let ended = false
+        let text: str = ""
+        scope {
+            let t = fork { let mine = list.share(); mine.pump(); mine.release() }
+            for _ in 0..200 {
+                std.sys.Clock.sleep(std.time.millis(50))
+                ended = std.sync.Shared.with_mutex(list.raw) { mut l => !l.jobs[0].is_running() }
+                if ended { break }
+            }
+            text = std.sync.Shared.with_mutex(list.raw) { mut l => l.jobs[0].take_output() }
+            list.clear(true)
+            t.join_ok()
+        }
+        list.release()
+        assert ended && text.ends_with("line 20000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") && text.starts_with("[older")
+    }
+}
+namespace hermes
+
+test "a pattern covers one command, not what is added to it" {
+    let p: Vec<str> = ["npm test*", "git commit -m \"*\"", "'a'; 'b'", "curl *", "ls"]
+    for c in ["npm test", "npm test -- --watch=no", "npm test src\\a.js", "git commit -m \"fix it\"", "'a'; 'b'", "curl https://x.com/a", "ls"] { assert is_listed(p, c) }
+    for c in ["npm test; rm x", "npm test && rm x", "npm test | rm x", "npm test\nrm x", "npm test $(rm x)", "npm test > x", "npm test `; rm", "npm test {rm x}", "npm test @x", "npm test \u{2013}x", "npm test \u{85}rm x",
+        "npm tes", "NPM test", " npm test", "git commit -m \"a\"; rm \"x\"", "'a'; 'b' ", "curl \\\\evil\\x", "curl //evil/x", "ls x", ""] { assert !is_listed(p, c) }
+    assert !is_listed([], "ls") && !is_listed([""], "ls")
+}
+
+test "the shell state comes only from the line with the mark" {
+    let state = std.enc.base64_str("C:\\x\u{0}A=1=2\n3\u{0}B=".clone(), .Standard)
+    let (text, got) = split_state("hi\n:m:$state\nlate", ":m:")
+    assert text == "hi\nlate" && got == ["C:\\x", "A=1=2\n3", "B="]
+    for out in ["hi", "hi\n:n:$state\n", ":m:$state", "x :m:$state"] {
+        let (same, none) = split_state(out, ":m:")
+        assert same == out && none.is_empty()
+    }
+    assert split_state("a\n:m:%%%\n", ":m:").1.is_empty()
+}
+
+test "long output keeps its newest part" {
+    let buf = std.bytes.Bytes.new()
+    let lost = false
+    for i in 0..100 { if push_newest(mut buf, "line $i;", 50) { lost = true } }
+    assert lost && buf.len() < 100 && std.text.from_utf8_lossy(buf).ends_with("line 98;line 99;")
+}
+
+test "an always answer covers a folder, never secrets, .git, the data folder or everything the user has" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("grants")?
+        defer t.close()?
+        let root = real_path(t.path())
+        for d in ["home", "a\\sub", "a\\.git", "ab"] { std.sys.Fs.make_dir_all("$root\\$d")? }
+        let home = "$root\\home"
+        let a = "$root\\a"
+        let ok: Vec<str> = [a.clone()]
+        assert grant_folder("$a\\x.txt", home) == a && grant_folder(a, home) == a
+        for p in ["$a\\.env", "$a\\.git\\config", "$home\\config.json", "\\\\server\\share\\x", std.sys.Env.var("USERPROFILE") ?? ""] { assert grant_folder(p, home) == "" }
+        assert covers(ok, a) && covers(ok, "$a\\sub") && !covers(ok, "$root\\ab") && !covers(ok, root) && !covers(ok, "")
+    }
+}
+
+test "the added tools are valid JSON" {
+    let doc = std.json.Doc.parse("[${JOB_TOOLS.trim()},${DELEGATE_TOOLS.trim()}]")?
+    assert doc.root().len() == 2
+}

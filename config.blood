@@ -7,6 +7,11 @@ pub struct Config {
     pub model: str = ""
     /// The model's context window in tokens. Long chats are summarized at half of it.
     pub context_tokens: u64 = 128000
+    /// Commands that run without asking, such as `npm test` or `git log *`. Only the user edits this, by hand.
+    @std.Json(omit_empty: true) pub allow_commands: Vec<str>
+    /// How many subagents run at the same time, and how long each may take.
+    pub subagents: u64 = 3
+    pub subagent_seconds: u64 = 900
 }
 
 /// The data folder. `HERMES_BLOOD_HOME` moves it, which the tests use.
@@ -19,7 +24,7 @@ pub fn data_dir() -> str needs { std.sys.Env } {
 pub fn load_config(home: str) -> Config needs { std.sys.Fs } fails { Failed } {
     let path = path_join(home, "config.json")
     let text = read_if_exists(path)?
-    if text.is_empty() { return Config {} }
+    if text.is_empty() { return Config { allow_commands: [] } }
     try { std.json.decode<Config>(text)? } catch { b => fail Failed { msg: "$path: $b" } }
 }
 

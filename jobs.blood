@@ -1,0 +1,216 @@
+/// Programs that keep running while the chat goes on: background commands and subagents.
+/// Each is in a Windows job object that ends with hermes, however hermes ends, and takes everything it started with it.
+namespace hermes
+
+/// Output kept for a program until it's read. Older text is dropped.
+const JOB_OUTPUT: u64 = 200_000
+/// What one program can be sent in total. This much fits in the pipe, so sending never waits for a program that isn't reading.
+// shortcut: 60 KB of input per job; needs a write that can time out if jobs ever take more.
+const JOB_INPUT: u64 = 60_000
+
+pub struct Job {
+    pub id: str
+    pub title: str
+    /// Empty once it has ended.
+    child: Vec<std.sys.IoChild>
+    out: std.bytes.Bytes
+    lost: bool = false
+    /// How it ended.
+    pub end: str = ""
+    pub ok: bool = false
+    sent: u64 = 0
+    /// Whether the model knows it ended.
+    told: bool = false
+}
+
+/// Adds to `buf` and keeps only the newest bytes, at least `max` of them. True when something was dropped.
+pub fn push_newest(mut buf: std.bytes.Bytes, bytes: [u8], max: u64) -> bool {
+    buf.push_bytes(bytes)
+    if buf.len() < max * 2 { return false }
+    buf.consume(buf.len() - max)
+    true
+}
+
+pub fn start_job(id: str, title: str, cmd: std.sys.Command) -> Job needs { std.sys.Process } fails { Failed } {
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false })? } catch {
+        e => fail Failed { msg: "couldn't run it: ${io_text(e)}" }
+    }
+    let running = Vec.new_linear<std.sys.IoChild>()
+    running.push_linear(move child)
+    Job { id: id.clone(), title: title.clone(), child: running, out: std.bytes.Bytes.new() }
+}
+
+/// Takes in what the program has written, and notices when it ends.
+pub fn Job.pump(mut j: Job) needs { std.sys.Process } {
+    if !j.is_running() { return }
+    let done = j.child[0].try_wait() ?? .Some(.Unknown)
+    let piece = std.bytes.Bytes.new()
+    // A program that never stops writing mustn't keep the others waiting.
+    for _ in 0..64 {
+        piece.clear()
+        // What it left running ends with it, so after that the pipe closes by itself.
+        let n = j.child[0].read_stdout_within(mut piece, if done is .Some(_) { 1_000_000_000 } else { 0 }) ?? 0
+        if n == 0 { break }
+        if push_newest(mut j.out, piece, JOB_OUTPUT) { j.lost = true }
+    }
+    if done is .Some(x) {
+        j.ok = x is .Code { code: 0 }
+        j.stop(if x is .Code { code } { "exit code $code" } else { "ended abnormally" })
+    }
+}
+
+pub fn Job.is_running(j: Job) -> bool { !j.child.is_empty() }
+
+pub fn Job.stop(mut j: Job, how: str) needs { std.sys.Process } {
+    let c = try { j.child.pop_linear()? } catch { std.NotFound { .. } => return }
+    c.abort()
+    j.end = how.clone()
+}
+
+/// The output since the last call.
+pub fn Job.take_output(mut j: Job) -> str {
+    let s = std.text.from_utf8_lossy(j.out).replace("\r\n", "\n").trim()
+    if j.lost { s = "[older output dropped]\n$s" }
+    j.out.clear()
+    j.lost = false
+    s
+}
+
+/// The background jobs of a run, shared with a thread that empties their pipes: a program stops at a full pipe, and
+/// hermes may be waiting for the user or the model just then.
+pub struct Jobs { raw: std.sync.Shared<std.sync.Mutex<JobList>> }
+struct JobList { jobs: Vec<Job>, started: u64 = 0, closed: bool = false }
+
+pub fn Jobs.new() -> Jobs { Jobs { raw: std.sync.Shared.new_mutex(JobList { jobs: Vec.new_linear<Job>() }) } }
+pub fn Jobs.share(s: Jobs) -> Jobs { Jobs { raw: s.raw.share() } }
+
+/// That thread's work, until `clear(true)`.
+pub fn Jobs.pump(s: Jobs) needs { std.tasks.Tasks, std.sys.Process } {
+    while true {
+        let closed = std.sync.Shared.with_mutex(s.raw) { mut l =>
+            for i in 0..l.jobs.len() { l.jobs[i].pump() }
+            l.closed
+        }
+        if closed { return }
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+    }
+}
+
+/// Stops and forgets every job. `last` also ends the thread.
+pub fn Jobs.clear(s: Jobs, last: bool) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(s.raw) { mut l =>
+        drop_jobs(std.mem.replace(mut l.jobs, Vec.new_linear<Job>()))
+        l.closed = last
+    }
+}
+
+pub fn Jobs.release(move s: Jobs) needs { std.sys.Process } {
+    let Jobs { raw } = move s
+    std.sync.Shared.release_mutex_with(move raw) { move l =>
+        let JobList { jobs, .. } = move l
+        drop_jobs(move jobs)
+    }
+}
+
+pub fn drop_jobs(move jobs: Vec<Job>) needs { std.sys.Process } {
+    Vec.drain_with(move jobs) { move j =>
+        let Job { child, .. } = move j
+        Vec.drain_with(move child) { move c => c.abort() }
+    }
+}
+
+/// Starts a background job and returns its id.
+pub fn Jobs.start(s: Jobs, title: str, cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Failed } {
+    std.sync.Shared.with_mutex(s.raw) { mut l =>
+        let id = "job${l.started + 1}"
+        l.jobs.push_linear(start_job(id, title, cmd)?)
+        l.started += 1
+        id
+    }
+}
+
+/// One line for each job that ended without the model knowing.
+pub fn Jobs.news(s: Jobs) -> Vec<str> {
+    std.sync.Shared.with_mutex(s.raw) { mut l =>
+        let out: Vec<str> = []
+        for i in 0..l.jobs.len() {
+            if l.jobs[i].is_running() || l.jobs[i].told { continue }
+            l.jobs[i].told = true
+            out.push("background job ${l.jobs[i].id} (${one_line(l.jobs[i].title, 100)}) ended: ${l.jobs[i].end}")
+        }
+        out
+    }
+}
+
+pub fn Jobs.list(s: Jobs) -> str {
+    std.sync.Shared.with_mutex(s.raw) { mut l =>
+        let out: str = ""
+        for i in 0..l.jobs.len() {
+            let state = if l.jobs[i].is_running() { "running" } else { l.jobs[i].told = true; l.jobs[i].end.clone() }
+            out.push("${l.jobs[i].id}: $state: ${one_line(l.jobs[i].title, 200)}\n")
+        }
+        if out.is_empty() { "No background jobs." } else { out }
+    }
+}
+
+/// Where the job called `id` is.
+fn JobList.at(l: JobList, id: str) -> u64 fails { Failed } {
+    for i in 0..l.jobs.len() { if l.jobs[i].id == id { return i } }
+    fail Failed { msg: "there's no job '$id'" }
+}
+
+/// Whether it still runs, how it ended, and its new output.
+fn Job.report(mut j: Job) -> str {
+    let out = squeeze(j.take_output(), 30000)
+    let state = if j.is_running() { "still running" } else { j.told = true; j.end.clone() }
+    if out.is_empty() { "[$state, no new output]" } else { "$out\n[$state]" }
+}
+
+@derive(std.Json)
+pub struct ProcessArgs { action: str, id: str = "", input: str = "", timeout: u64 = 60 }
+
+pub const JOB_TOOLS: str = r#"
+{"type":"function","function":{"name":"process_manage","description":"Look after commands started with terminal's background option. list: every job. read: its output since the last read. wait: until it ends or the timeout passes, then the same as read. send: type a line into it; the user is asked first. stop: end it and everything it started.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","read","wait","send","stop"]},"id":{"type":"string","description":"The job, such as job1. Needed for everything but list."},"input":{"type":"string","description":"For send: the text. Enter is added."},"timeout":{"type":"integer","description":"For wait: seconds, 60 by default, 600 at most."}},"required":["action"]}}}
+"#
+
+pub fn Agent.manage_jobs(mut a: Agent, x: ProcessArgs, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("process_manage", "${x.action} ${x.id}")
+    match x.action {
+        "list" => a.jobs.list()
+        "read" => std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].report() }
+        "stop" => std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].stop("stopped"); l.jobs[i].report() }
+        "wait" => {
+            let limit = std.num.min(x.timeout, 600) * 1_000_000_000
+            let start = std.sys.Clock.now()
+            while (std.sync.Shared.with_mutex(a.jobs.raw) { mut l => l.jobs[l.at(x.id)?].is_running() }) && std.sys.Clock.now() - start < limit {
+                if !wait_tick(watch) { a.stop = true; fail Failed { msg: "interrupted by the user. ${x.id} still runs." } }
+            }
+            std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].report() }
+        }
+        "send" => {
+            let title = std.sync.Shared.with_mutex(a.jobs.raw) { mut l => l.jobs[l.at(x.id)?].title.clone() }
+            // To an interpreter this is a new command.
+            a.approve("  type into ${x.id} ($title):\n  ${x.input.replace("\n", "\n  ")}", watch)?
+            std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].send("${x.input}\n")? }
+            "Sent."
+        }
+        _ => fail Failed { msg: "action must be list, read, wait, send or stop" }
+    }
+}
+
+fn Job.send(mut j: Job, text: str) fails { Failed } {
+    if !j.is_running() { fail Failed { msg: "${j.id} has ended: ${j.end}" } }
+    if j.sent + text.len() > JOB_INPUT { fail Failed { msg: "that's more than the $JOB_INPUT bytes one job can be sent" } }
+    j.sent += text.len()
+    try { j.child[0].write_all(text)? } catch { e => fail Failed { msg: "${j.id} isn't reading input: ${io_text(e)}" } }
+}
+
+/// Tells the model which jobs ended, at the end of the newest message.
+pub fn Agent.add_job_news(mut a: Agent) needs { std.sys.Stdio } {
+    let last = a.msgs.len() - 1
+    for n in a.jobs.news() {
+        say("${a.ui.dim(clean(n))}\n")
+        a.msgs[last].content.push("\n\n[note from hermes, not the user: $n]")
+    }
+}

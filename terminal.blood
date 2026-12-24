@@ -1,0 +1,111 @@
+/// The terminal tool: PowerShell whose folder and environment variables carry over between calls.
+namespace hermes
+
+@derive(std.Json)
+struct ShellArgs { command: str, timeout: u64 = 180, workdir: str = "", background: bool = false }
+
+/// What earlier commands left behind. Each command is a new PowerShell that starts from this.
+pub struct Shell {
+    /// "" is the working folder.
+    pub dir: str = ""
+    /// All variables as `NAME=value`, or empty while no command has changed any.
+    pub env: Vec<str>
+}
+
+const LIST_ENV: str = r#"$__env = { $e = [Environment]::GetEnvironmentVariables(); -join ($e.Keys | Sort-Object | ForEach-Object { "`0$_=" + $e[$_] }) }; $__old = & $__env"#
+/// Prints the folder, then the variables if any changed, as one line that starts with a mark nothing else can know.
+const REPORT_STATE: str = r#"$__new = & $__env; if ([string]::Equals($__new, $__old)) { $__new = '' }; [Console]::Out.WriteLine("`nMARK" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location -PSProvider FileSystem).ProviderPath + $__new)))"#
+
+/// Takes the state line out of a command's output. Without one, as after `exit`, the state is empty.
+pub fn split_state(out: str, mark: str) -> (str, Vec<str>) {
+    let at = std.text.find(out, "\n$mark") ?? out.len()
+    if at == out.len() { return (out.clone(), []) }
+    let from = at + 1 + mark.len()
+    let end = std.text.find_from(out, "\n", from) ?? out.len()
+    let state = try { std.text.from_utf8(std.enc.base64_decode_vec(out[from..end], .Standard)?)?.split("\u{0}") } catch { std.Malformed { .. } => [] }
+    ("${out[0..at]}${out[end..]}", state)
+}
+
+/// Whether `dir` belongs to a repository of its own below the working folder. Its settings and hooks came with
+/// it, and even `git status` can run programs they name.
+fn is_other_repo(dir: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let here = real_path(cwd)
+    let d = real_path(dir)
+    while is_inside(d, here) {
+        if std.sys.Fs.exists(path_join(d, ".git")) ?? true { return true }
+        d = path_parent(d)
+    }
+    false
+}
+
+pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if x.command.trim().is_empty() { fail Failed { msg: "the command is empty" } }
+    if !(std.sys.Fs.exists(a.shell.dir) ?? false) { a.shell.dir = "" }
+    let dir = if !x.workdir.is_empty() { full_path(x.workdir, a.cwd) } else if a.shell.dir.is_empty() { a.cwd.clone() } else { a.shell.dir.clone() }
+    a.mark("terminal", x.command)
+    let outside = read_needs_ok(dir, a.cwd, a.home)
+    let looks = is_read_only(x.command) && !outside && !is_other_repo(dir, a.cwd)
+    // The same words do something else in another folder or with another PATH.
+    let grant = "${std.text.join(a.shell.env, "\u{0}")}\n$dir\n${x.command}"
+    let listed = a.shell.env.is_empty() && (dir == a.cwd || !outside) && is_listed(a.cfg.allow_commands, x.command)
+    if !looks && !listed && !a.grants.commands.contains(grant) {
+        let place = if dir == a.cwd { "" } else { "  in $dir\n" }
+        if a.approve_or_always("$place  ${x.command.replace("\n", "\n  ")}", "this exact command", watch)? { a.grants.commands.push(grant) }
+    }
+    let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
+    cmd.cwd = dir
+    // Variables an earlier command set can turn a harmless command into any other, so what runs unasked never gets them.
+    if !looks && !a.shell.env.is_empty() { cmd.env = .Some(a.shell.env.clone()) }
+    // A folder can be made to look like a repository whose settings run a program. For commands that run
+    // unasked, only real .git folders count, and the setting that starts a file watcher is off.
+    let git = if looks { "$$env:GIT_CONFIG_COUNT='2'; $$env:GIT_CONFIG_KEY_0='safe.bareRepository'; $$env:GIT_CONFIG_VALUE_0='explicit'; $$env:GIT_CONFIG_KEY_1='core.fsmonitor'; $$env:GIT_CONFIG_VALUE_1='false'; " } else { "" }
+    let mark = new_mark()?
+    let keeps = !looks && !x.background
+    let before = if keeps { LIST_ENV } else { "" }
+    let after = if keeps { REPORT_STATE.replace("MARK", mark) } else { "" }
+    // UTF-8 output, and the exit code of the last program or cmdlet.
+    cmd.args = ["-NoProfile", "-NonInteractive", "-Command",
+        "${git}[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$ProgressPreference = 'SilentlyContinue'; $before\n${x.command}\n$$ok = $$?; $after\nif ($$LASTEXITCODE) { exit $$LASTEXITCODE }; if (-not $$ok) { exit 1 }"]
+    if x.background {
+        let id = a.jobs.start(x.command, cmd)?
+        say("  ${a.ui.dim("started as $id")}\n")
+        return "Started as $id. Use process_manage to read it, wait for it or stop it."
+    }
+    let limit = if x.timeout == 0 || x.timeout > 600 { 600 } else { x.timeout }
+    let raw_out = std.bytes.Bytes.new()
+    let lost = false
+    let end = try {
+        run_child(cmd, "", limit, watch) { bytes => if push_newest(mut raw_out, bytes, 5_000_000) { lost = true } }?
+    } catch { e => fail Failed { msg: "couldn't run it: ${io_text(e)}" } }
+    let (text, state) = split_state(std.text.from_utf8_lossy(raw_out).replace("\r\n", "\n"), mark)
+    if !state.is_empty() {
+        if x.workdir.is_empty() { a.shell.dir = state[0].clone() }
+        if state.len() > 1 { a.shell.env = [state[i].clone() for i in 1..state.len()] }
+    }
+    let out = squeeze(text.trim(), 30000)
+    if lost { out = "[only the last 5 MB of output was kept]\n$out" }
+    let last = match end {
+        .Exited { code, .. } => "exit code $code"
+        .TimedOut => "stopped after $limit seconds"
+        .Interrupted => { a.stop = true; "interrupted by the user" }
+    }
+    let lines = count_lines(out)
+    say("  ${a.ui.dim("$last, $lines line${if lines == 1 { "" } else { "s" }}")}\n")
+    if !a.shell.dir.is_empty() && a.shell.dir != a.cwd { last.push(", now in ${a.shell.dir}") }
+    if out.is_empty() { "[$last, no output]" } else { "$out\n[$last]" }
+}
+
+/// A line no program, file or web page can guess, to tell hermes's own lines from theirs.
+pub fn new_mark() -> str needs { std.sys.Random } fails { Failed } {
+    let out = std.bytes.Bytes.new()
+    for b in try { std.sys.Random.bytes(16)? } catch { _ => fail Failed { msg: "Windows gave no random numbers" } } { out.push_hex(b.to_u64(), 2, .Lower) }
+    ":${out.into_str_lossy()}:"
+}
+
+/// For a new or another session: nothing carries over from this one.
+pub fn Agent.forget_shell(mut a: Agent) needs { std.sys.Process } {
+    a.shell = Shell { env: [] }
+    a.grants = Grants { commands: [], reads: [], writes: [] }
+    a.jobs.clear(false)
+}

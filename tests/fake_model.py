@@ -10,6 +10,7 @@ Replies are chosen by the last user message:
 Every request body is appended to LOGFILE as one JSON line (the key only as "auth": true/false).
   "quirk KIND"     reads a.txt and b.txt the way odd servers do. KIND: index0 (both calls under index 0), reason (HTTP 400
                    unless reasoning comes back), noreason (HTTP 400 if it does), badargs (broken arguments), null ("error": null)
+  a subagent's task counts by its first line
   "overflow"       HTTP 400 about the context length until the chat is under 1200 characters
 """
 import json, sys, time
@@ -30,6 +31,7 @@ class H(BaseHTTPRequestHandler):
         msgs = body["messages"]
         last = msgs[-1]
         user = next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
+        if "\n\nTask: " in user: user = user.split("\n\nTask: ")[1].split("\n")[0]
         if user == "fail": return self.refuse(500)
         if user == "bad": return self.refuse(400)
         if user == "later": return self.refuse(429, 3600)

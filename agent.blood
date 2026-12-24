@@ -40,6 +40,7 @@ pub fn Agent.used_tokens(a: Agent) -> u64 {
 }
 
 pub fn Agent.save(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
+    if a.is_child { return }
     try {
         append_messages(a.home, a.id, a.msgs, a.saved)?
         a.saved = a.msgs.len()
@@ -72,6 +73,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     a.stop = false
     a.msgs.push(Msg.text("user", text))
+    a.add_job_news()
     let compress_ok = true
     let shrunk = false
     for step in 0..MAX_STEPS {
@@ -122,6 +124,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             let out = if a.stop { "interrupted by the user. Not run." } else { a.run_tool(c.function.name, c.function.arguments, watch) }
             a.msgs.push(Msg.tool(c.id, out))
         }
+        a.add_job_news()
         a.save()
         if a.stop { say("${a.ui.dim("interrupted")}\n"); return false }
     }

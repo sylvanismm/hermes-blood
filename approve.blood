@@ -122,7 +122,12 @@ pub fn read_needs_ok(path: str, cwd: str, home: str) -> bool needs { std.sys.Env
 /// where the key is sent), or inside `.git` (its hooks and config run programs).
 pub fn write_needs_ok(path: str, cwd: str, home: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let real = real_path(path)
-    if is_broad(cwd) || !is_inside(real, real_path(cwd)) || is_inside(real, real_path(home)) { return true }
+    is_broad(cwd) || !is_inside(real, real_path(cwd)) || is_protected(real, home)
+}
+
+/// Inside the data folder or `.git`: never covered by an "always" answer.
+pub fn is_protected(real: str, home: str) -> bool needs { std.sys.Fs } {
+    if is_inside(real, real_path(home)) { return true }
     let parts = std.text.ascii_lower_str(real).replace("\\", "/").split("/")
     parts.any({ p => p.trim_matches(". ") == "git" || p.starts_with(".git::") || p.starts_with("git~") })
 }
@@ -133,6 +138,7 @@ pub fn is_network_path(p: str) -> bool { p.replace("/", "\\").starts_with("\\\\"
 pub extern service ConsoleInput {
     fn get_std_handle(id: i32) -> u64 = "GetStdHandle";
     fn flush(handle: u64) -> i32 = "FlushConsoleInputBuffer";
+    fn module_file(module: u64, mut path: [u16]) -> u32 = "GetModuleFileNameW";
 }
 
 /// Forgets what was typed or pasted before now, so it can't answer a question nobody has seen yet.

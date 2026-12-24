@@ -1,7 +1,7 @@
 """Drive a console program through a Windows pseudo-console, the way Windows Terminal does.
 
 Usage: console_drive.py EXE [ARGS...] -- STEP...
-Steps: "wait:SECONDS", "type:TEXT" (then Enter), "key:TEXT" (no Enter), "ctrlc" (the real key).
+Steps: "wait:SECONDS", "type:TEXT" (then Enter), "key:TEXT" (no Enter), "ctrlc" (the real key), "close" (the window).
 Prints everything the program drew, with escapes shown as \\e, then "[exit CODE]" ("running" if it had to be killed).
 """
 import ctypes as C, os, re, subprocess, sys, threading, time
@@ -64,12 +64,14 @@ for step in sys.argv[cut + 1:]:
     op, _, arg = step.partition(":")
     if op == "wait": time.sleep(float(arg))
     elif op == "ctrlc": send("\x03")
+    elif op == "close": threading.Thread(target=k.ClosePseudoConsole, args=(pc,), daemon=True).start(); time.sleep(2)
     elif op == "key": send(arg)
     elif op == "type": send(arg + "\r"); time.sleep(0.4)
 code = W.DWORD(); k.WaitForSingleObject(pi.proc, 300); k.GetExitCodeProcess(pi.proc, C.byref(code))
 running = code.value == 259
 if running: k.TerminateProcess(pi.proc, 1)
-threading.Thread(target=k.ClosePseudoConsole, args=(pc,), daemon=True).start(); t.join(3)
+if "close" not in sys.argv: threading.Thread(target=k.ClosePseudoConsole, args=(pc,), daemon=True).start()
+t.join(3)
 text = b"".join(drawn).decode("utf-8", "replace")
 text = re.sub(r"\x1b\][^\x07]*\x07|\x1b\[\?\d+[hl]", "", text).replace("\r", "").replace("\x1b", "\\e")
 sys.stdout.buffer.write((text + f"\n[exit {'running' if running else code.value}]\n").encode()); sys.stdout.flush(); os._exit(0)
