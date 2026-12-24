@@ -2,7 +2,7 @@
 
 A small command-line AI agent for Windows, written in [Blood](https://github.com/anomalyco/blood). It ports the core of Hermes Agent: chat, tools, memory, skills and sessions.
 
-    hermes setup           set the server, model and API key
+    hermes setup           add or change a provider, its model and API key
     hermes                 start a chat (/help lists the commands)
     hermes -q "question"   ask one question and exit
 
@@ -21,6 +21,16 @@ Settings to add by hand in `config.json`:
 - `allow_commands`: commands that run without asking, also with `-q` and in subagents: `["npm test", "cargo build *"]`. Everything must match; `*` stands for plain arguments, never for `;`, `|`, `$`, quotes or a new line. It also matches any option of that program, so don't use it for programs that can run others. Not used while a command has changed variables.
 - `subagents`: how many run at once (3).
 - `subagent_seconds`: how long each may take (900).
+
+## Models
+
+`hermes setup` knows some thirty services by name and takes the URL of any OpenAI-compatible server. Anthropic's own API is used for Anthropic, and for any URL that ends in `/anthropic`. Run it again to add another provider; `/model PROVIDER MODEL` switches, also in the middle of a chat. Each key is kept in `api_keys.json` next to the address it was given for and only goes there. `HERMES_API_KEY` replaces the key of a provider that was set up without one.
+
+`config.json` can name models to try when the current one fails (no credit, unknown model, refused key, or still busy after three retries). The names are those `/model` shows:
+
+    "fallbacks": [{"provider": "anthropic", "model": "claude-sonnet-5-6"}]
+
+`context_tokens` there is the model's context window. Setup fills it in when the server says what it is.
 
 ## Build and test
 

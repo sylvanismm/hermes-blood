@@ -22,6 +22,20 @@ pub struct Msg {
     /// Some reasoning models refuse the next request unless their reasoning comes back.
     @std.Json(omit_empty: true) pub reasoning_content: str = ""
     @std.Json(raw: true, omit_empty: true) pub reasoning_details: str = ""
+    /// A reply from Anthropic's API with thinking in it, whole: each thinking block is only valid in place.
+    @std.Json(raw: true, omit_empty: true) pub blocks: str = ""
+    /// Whose reasoning this is (`writer_id`). It never goes to another model.
+    @std.Json(omit_empty: true) pub by: str = ""
+}
+
+/// True when there was any.
+pub fn Msg.drop_reasoning(mut m: Msg) -> bool {
+    let any = !m.reasoning_content.is_empty() || !m.reasoning_details.is_empty() || !m.blocks.is_empty()
+    m.reasoning_content = ""
+    m.reasoning_details = ""
+    m.blocks = ""
+    for k in 0..m.tool_calls.len() { m.tool_calls[k].extra_content = "" }
+    any
 }
 
 pub fn Msg.text(role: str, content: str) -> Msg { Msg { role: role.clone(), content: content.clone(), tool_calls: [] } }
@@ -55,9 +69,12 @@ pub struct Reply {
     pub details: Vec<str>
     /// The stream index each call was sent under.
     pub index: Vec<u64>
+    /// Content blocks and input tokens, from Anthropic's API.
+    pub blocks: Vec<Block>
+    pub input: u64 = 0
 }
 
-pub fn Reply.new() -> Reply { Reply { calls: [], details: [], index: [] } }
+pub fn Reply.new() -> Reply { Reply { calls: [], details: [], index: [], blocks: [] } }
 
 /// Takes one line and returns the text it added to the reply.
 pub fn Reply.feed(mut r: Reply, line: str) -> str {
@@ -86,7 +103,10 @@ fn Reply.event(mut r: Reply, data: str) -> str fails { std.json.Bad } {
     if root.get("error") is .Some(e) && !e.is_null() { 
         r.failure = error_text(data)
         if e.get("code") is .Some(c) { r.code = c.as_u64() ?? 0 }
+        if r.code == 0 { r.code = code_of_error(text_of(e, "type")) }
+        return ""
     }
+    if root.get("choices") is .None && root.get("type") is .Some(t) && t.as_str() is .Some(kind) { return r.claude_event(root, kind) }
     if root.get("usage") is .Some(u) && u.get("total_tokens") is .Some(t) { r.tokens = t.as_u64() ?? r.tokens }
     let .Some(choices) = root.get("choices") else { return "" }
     let .Some(choice) = choices.at(0) else { return "" }

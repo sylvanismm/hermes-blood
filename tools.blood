@@ -44,6 +44,11 @@ pub struct Agent {
     pub cwd: str
     pub cfg: Config
     pub key: str
+    /// The saved servers, and the chosen one's settings while a fallback stands in for it.
+    pub providers: Vec<Provider>
+    pub main: Option<(Config, str)> = .None
+    /// How many fallbacks this turn has used up.
+    pub fell: u64 = 0
     pub secrets: Vec<str>
     /// Whether someone is there to answer: approvals are refused otherwise.
     pub can_ask: bool
@@ -72,7 +77,7 @@ pub struct Agent {
 
 /// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
 pub fn Agent.tool_list(a: Agent) -> str {
-    let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim()]
+    let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL]
     if !a.is_child { groups.push(DELEGATE_TOOLS.trim()) }
     "[${std.text.join(groups, ",\n")}]"
 }
@@ -247,6 +252,11 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         }
         "web_search" => a.web_search(decode_args<WebSearchArgs>(raw)?, watch)?
         "web_extract" => a.web_extract(decode_args<ExtractArgs>(raw)?, watch)?
+        "vision_analyze" => {
+            let x = decode_args<VisionArgs>(raw)?
+            a.mark(name, x.image_path)
+            a.look_at(x, watch)?
+        }
         _ => fail Failed { msg: "there's no tool named '$name'" }
     }
 }

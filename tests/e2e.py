@@ -47,7 +47,7 @@ def plain_question():
     b = Box("plain"); code, out = b.ask("hi")
     assert (code, out.strip()) == (0, "You said: hi ❯ café 你好"), out
     r = b.requests()[0]
-    assert r["auth"] and len(r["body"]["tools"]) == 16 and str(b.cwd) in r["body"]["messages"][0]["content"]
+    assert r["auth"] and len(r["body"]["tools"]) == 17 and str(b.cwd) in r["body"]["messages"][0]["content"]
 
 def files():
     b = Box("files"); (b.cwd / "a.txt").write_text("alpha\nbeta\n")
@@ -187,8 +187,8 @@ def commands():
 
 def setup():
     b = Box("setup", None)
-    out = b.drive(f"type:http://127.0.0.1:{PORT}/v1", "type:setup", "type:32000", f"type:{KEY}", "wait:0.4", "type:hello", "wait:0.8", "type:/quit")
-    has(out, "server URL", "model", "saved in", "You said: hello"); hasnt(out, KEY)
+    out = b.drive(f"type:http://127.0.0.1:{PORT}/v1", f"type:{KEY}", "wait:0.6", "type:setup", "type:32,000", "wait:0.4", "type:hello", "wait:0.8", "type:/quit")
+    has(out, "openrouter", "nvidia", "model", "saved in", "doesn't list that model", "You said: hello"); hasnt(out, KEY)
     assert b.requests()[0]["auth"] and json.loads((b.home / "config.json").read_text())["context_tokens"] == 32000
 
 def summarizing():
@@ -282,7 +282,7 @@ def subagents():
     for g, w in zip(got, ["1|alpha", "You said: say this", "needs the user's approval", "failed: exit code 1. error: HTTP 400", "can't use delegate_task", "listed", "can't use memory", "can't use skill_manage"]): has(g, w); hasnt(g, "•", ":\n:")
     assert not (b.cwd / "no.txt").exists() and len(list((b.home / "sessions").iterdir())) == 1
     kids = [r["body"] for r in b.requests() if "You are a subagent" in r["body"]["messages"][1]["content"]]
-    assert kids and all(len(k["tools"]) == 15 for k in kids) and any("secret sauce" in k["messages"][1]["content"] for k in kids)
+    assert kids and all(len(k["tools"]) == 16 for k in kids) and any("secret sauce" in k["messages"][1]["content"] for k in kids)
 
 def subagent_limits():
     b = Box("sublimits", subagents=2); t = time.time(); code, out = b.ask(tool("delegate_task", tasks=[{"goal": "slow"}] * 4)); took = time.time() - t
@@ -360,8 +360,115 @@ def web_ctrl_c():
     out = b.drive("type:" + tool("web_extract", url=f"http://good.test:{PORT}/drip"), "wait:1.5", "ctrlc", "wait:0.6", "type:still here", "wait:0.6", "type:/quit")
     has(out, "interrupted", "You said: still here", "[exit 0]"); assert any(r.get("closed") for r in visits("/drip"))
 
+CLAUDE, LOCAL = f"http://127.0.0.1:{PORT}/anthropic", f"http://localhost:{PORT}/v1"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 100
 
-ALL = [web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c]
+def log(*models): return [r for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r["body"]["model"] in models]
+def saved(b, provider, model, fallbacks=(), **urls):
+    """Named providers, each with its own key: key-NAME."""
+    (b.home / "api_keys.json").write_text(json.dumps([{"name": n, "base_url": u, "key": f"key-{n}", "model": f"{b.name}-{n}"} for n, u in urls.items()]))
+    (b.home / "config.json").write_text(json.dumps({"provider": provider, "model": model, "fallbacks": [{"provider": p, "model": m} for p, m in fallbacks]}))
+def thinking(r): return [b for m in r["body"]["messages"] if isinstance(m["content"], list) for b in m["content"] if b["type"] == "thinking"]
+
+def claude_tools():
+    b = Box("claude", CLAUDE); (b.cwd / "a.txt").write_text("alpha"); (b.cwd / "b.txt").write_text("bravo")
+    out = b.drive("type:both", "wait:1", "type:" + tool("todo_list"), "wait:0.8", "type:bye", "wait:0.8", "type:/usage", "type:/quit")
+    has(out, "I'll read both.", "1|alpha", "1|bravo", "The list is empty.", "You said: bye", "128 of 128,000"); hasnt(out, "error:")
+    r = b.requests(); assert len(r) == 5 and all(x["key"] == KEY for x in r), r
+    # Every thinking block goes back in its place: the server checks the signatures.
+    assert [len(thinking(x)) for x in r] == [0, 2, 3, 4, 5]
+    assert "cache_control" in r[0]["body"]["system"][0] and "cache_control" in r[-1]["body"]["messages"][-1]["content"][-1]
+
+def claude_errors():
+    b = Box("clauderr", CLAUDE)
+    code, out = b.ask("busy"); assert code == 0, out; has(out, "Overloaded; trying again in", "You said: busy")
+    code, out = b.ask("refuse"); assert code == 1; has(out, "error: the model declined")
+    # Thinking the server no longer accepts is taken out, and the request sent again.
+    out = b.drive("type:one", "wait:0.8", "type:stale", "wait:1", "type:/quit"); has(out, "You said: stale"); hasnt(out, "error:")
+    assert [len(thinking(x)) for x in b.requests()[-2:]] == [1, 0]
+    code, out = Box("401-claude", CLAUDE).ask("hi"); assert code == 1; has(out, "HTTP 401", "check your key")
+
+def claude_resume():
+    # The next session has another system prompt, and thinking from the last one no longer fits.
+    b = Box("clauderesume", CLAUDE); b.ask("one"); sid = next((b.home / "sessions").iterdir()).stem
+    b.ask(tool("memory", target="user", operations=[{"action": "add", "content": "Likes tea"}]))
+    out = b.drive("type:two", "wait:0.8", "type:three", "wait:0.8", "type:/quit", args=("--resume", sid)); has(out, "You said: three"); hasnt(out, "error:")
+    assert [len(thinking(x)) for x in b.requests()[-2:]] == [0, 1]
+
+def claude_summary():
+    b = Box("claudesum", CLAUDE, context_tokens=240)
+    out = b.drive("type:one", "wait:0.8", "type:two", "wait:0.8", "type:three", "wait:1", "type:/quit")
+    has(out, "summarizing older", "You said: three"); hasnt(out, "error:")
+
+def switch_provider():
+    b = Box("switch"); (b.cwd / "a.txt").write_text("alpha"); (b.cwd / "b.txt").write_text("bravo")
+    saved(b, "claude", "switch-claude", claude=CLAUDE, open=LOCAL)
+    out = b.drive("type:both", "wait:1", "type:/model open", "type:quirk reason", "wait:1", "type:/model claude", "type:back", "wait:0.8", "type:/model", "type:/model nope x", "type:/model other", "type:/quit")
+    has(out, "switch-open at open", "You said: back", "saved: open, last used with switch-open", "no saved provider 'nope'", "other at claude"); hasnt(out, "error: HTTP")
+    first, second, third = log("switch-claude")[:2], log("switch-open"), log("switch-claude")[2:]
+    assert len(first) == 2 and len(second) == 2 and len(third) == 1
+    assert {r["key"] for r in first + third} == {"key-claude"} and {r["key"] for r in second} == {"key-open"}
+    assert {r["host"] for r in second} == {f"localhost:{PORT}"}
+    hasnt(json.dumps(second), "signature"); hasnt(json.dumps(third), "hmm")
+    assert len(thinking(third[0])) == 3, third
+    # Both models' tool calls and answers are still there.
+    results = [c for m in third[0]["body"]["messages"] for c in m["content"] if c["type"] == "tool_result"]; assert [c["content"].strip() for c in results] == ["1|alpha", "1|bravo"] * 2, results
+    assert json.loads((b.home / "config.json").read_text())["model"] == "other"
+    log_text = "".join(p.read_text("utf-8") for p in (b.home / "sessions").iterdir()); hasnt(log_text, "key-", "127.0.0.1")
+
+def fallback():
+    b = Box("fallback"); (b.cwd / "a.txt").write_text("alpha")
+    for status, why in [(402, "HTTP 402"), (404, "HTTP 404"), (401, "HTTP 401")]:
+        main, last = f"{status}-fallback", f"fallback-{status}"
+        saved(b, "open", main, [("gone", "x"), ("claude", f"{status}-fallback2"), ("claude", last)], open=LOCAL, claude=CLAUDE)
+        code, out = b.ask(tool("read_file", path="a.txt")); assert code == 0, out
+        has(out, why, f"switching to {last} at claude", "'gone' isn't a saved provider", "1|alpha"); hasnt(out, "trying again")
+        assert len(log(main)) == 1 and len(log(last)) == 2
+        assert {r["key"] for r in log(main)} == {"key-open"} and {r["key"] for r in log(last)} == {"key-claude"}
+    saved(b, "open", "503-fallback", [("claude", "fallback-503")], open=LOCAL, claude=CLAUDE)
+    code, out = b.ask("hi"); assert code == 0, out; has(out, "(3 of 3)", "switching to fallback-503", "You said: hi"); assert len(log("503-fallback")) == 4
+    saved(b, "open", "402-both", [("claude", "402-both2")], open=LOCAL, claude=CLAUDE)
+    code, out = b.ask("hi"); assert code == 1; has(out, "error: HTTP 402")
+
+def fallback_each_turn():
+    b = Box("fbturn"); saved(b, "open", "402-turn", [("claude", "turn-claude")], open=LOCAL, claude=CLAUDE)
+    out = b.drive("type:one", "wait:1", "type:two", "wait:1", "type:/model", "type:/quit"); has(out, "You said: two", "402-turn at open")
+    assert len(log("402-turn")) == 2 and [len(thinking(r)) for r in log("turn-claude")] == [0, 1]
+    assert json.loads((b.home / "config.json").read_text())["model"] == "402-turn"
+
+def keys_stay_put():
+    b = Box("keysput"); saved(b, "claude", "keysput-claude", claude=CLAUDE, open=LOCAL); b.env["HERMES_API_KEY"] = "key-from-env"
+    # A changed address in config.json has no say in where a saved key goes.
+    c = json.loads((b.home / "config.json").read_text()); (b.home / "config.json").write_text(json.dumps(c | {"base_url": LOCAL}))
+    b.ask("hi"); r, = log("keysput-claude"); assert (r["key"], r["host"]) == ("key-claude", f"127.0.0.1:{PORT}")
+    # Setup for a new server never offers or sends the others' keys.
+    out = b.drive("type:" + LOCAL.replace("/v1", "/other/v1"), "type:key-typed", "wait:0.6", "type:sized", "type:", "wait:0.4", "type:/quit", args=("setup",))
+    has(out, "[65536]", "saved in"); hasnt(out, "key-typed", "key-from-env")
+    assert {r["key"] for r in log("(list)") if "/other/" in r["path"]} == {"key-typed"}
+    (b.cwd / "k.txt").write_text("key-claude key-typed key-open"); has(b.ask(tool("read_file", path="k.txt"))[1], "1|[secret hidden]"); hasnt(b.ask(tool("read_file", path="k.txt"))[1], "key-")
+
+def old_config():
+    b = Box("oldconfig", context_tokens=9000); assert b.ask("hi")[0] == 0 and b.requests()[0]["auth"]
+    b.env["HERMES_API_KEY"] = "key-from-env"; b.ask("hi"); assert b.requests()[-1]["key"] == "key-from-env"
+    assert not (b.home / "api_keys.json").exists()
+    # Adding a second provider keeps the first one, with its key and size.
+    out = b.drive(f"type:{CLAUDE.replace('127.0.0.1', 'localhost')}", "type:key-second", "wait:0.6", "type:sized", "type:", "wait:0.4", args=("setup",)); has(out, "[222000]", "saved in")
+    del b.env["HERMES_API_KEY"]
+    assert not (b.home / "api_key.txt").exists(); hasnt((b.home / "api_keys.json").read_text(), "key-from-env")
+    out = b.drive(f"type:/model 127.0.0.1:{PORT}", "type:again", "wait:0.8", "type:/usage", "type:/quit"); has(out, "You said: again", "of 9,000 tokens"); assert b.requests()[-1]["auth"]
+
+def vision():
+    for name, url in [("visionopen", LOCAL), ("visionclaude", CLAUDE)]:
+        b = Box(name, url); (b.cwd / "shot.txt").write_bytes(PNG); (b.cwd / "fake.png").write_text("this is plain text"); (b.cwd / "big.png").write_bytes(PNG + b"\0" * 5_000_000); (b.cwd.parent / "out.png").write_bytes(PNG); (b.cwd / "4mb.png").write_bytes(PNG + b"\1" * 4_800_000)
+        has(b.ask(tool("vision_analyze", image_path="shot.txt", question="what?"))[1], "I see image/png of 108 bytes")
+        has(b.ask(tool("vision_analyze", image_path="4mb.png", question="what?"))[1], "I see image/png of 4800108 bytes")
+        for path, why in [("fake.png", "isn't a PNG"), ("big.png", "over 5 MB"), ("../out.png", "approval"), ("none.png", "none.png")]:
+            before = len(b.requests()); out = b.ask(tool("vision_analyze", image_path=path, question="what?"))[1]; has(out, why); hasnt(out, "I see")
+            assert len(b.requests()) == before + 2, path
+    out = b.drive("type:" + tool("vision_analyze", image_path="shot.txt", question="slow"), "wait:1", "ctrlc", "wait:0.5", "type:still here", "wait:0.8", "type:/quit"); has(out, "interrupted", "You said: still here"); hasnt(out, "I see")
+
+
+ALL = [web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:
