@@ -1,0 +1,121 @@
+namespace hermes
+
+test "only public addresses count as public" {
+    for ip in ["1.1.1.1", "8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.63.0.1", "100.128.0.1", "2606:4700::1111", "2a00:1450::5", "64:ff9b::ac42:93f3", "64:ff9b::808:808"] { assert is_public_ip(ip) }
+    for ip in ["127.0.0.1", "127.9.9.9", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "168.63.129.16", "100.100.100.200", "0.0.0.0", "192.0.0.192", "198.18.0.1", "224.0.0.1", "255.255.255.255",
+        "::1", "::", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::", "64:ff9b::1:808:808", "64:ff9b:1::808:808", "2002:7f00:1::", "2001:0:1::1", "2001:db8::1", "fc00::1", "fd00:ec2::254", "fe80::1", "fec0::1", "ff02::1", "", "localhost", "1.1.1"] { assert !is_public_ip(ip) }
+}
+
+test "addresses are put in one form, and tricks are refused" {
+    assert web_url("HTTPS://Example.COM:443/a b?q=é#frag")?.text.starts_with("https://example.com/a%20b?q=%C3%A9")
+    assert web_url("http://example.com\\@evil.com/")?.host == "example.com"
+    assert web_url("http://134744072/")?.host == "8.8.8.8"
+    assert site_of(web_url("https://example.com:8443/x")?) == "example.com:8443" && site_of(web_url("https://example.com/")?) == "example.com"
+    for u in ["http://127.0.0.1/", "http://2130706433/", "http://0x7f000001/", "http://0x7f.1/", "http://0177.0.0.1/", "http://127.1/", "http://0/", "http://%31%32%37.0.0.1/", "http://１２７.0.0.1/", "http://127.0.0.1./", "http://127。0。0。1/",
+        "http://169.254.169.254/latest/meta-data/", "http://[::1]/", "http://[::ffff:127.0.0.1]/", "http://[0:0:0:0:0:ffff:7f00:1]/", "http://[fd00:ec2::254]/", "http://[::]/", "http://localhost/", "http://localhost./", "http://x.localhost/", "http://router/", "http://example.com./",
+        "http://user:pw@example.com/", "http://example.com@127.0.0.1/", "http://example.com@evil.com/", "file:///c:/x", "ftp://example.com/", "gopher://example.com/", "example.com", "//example.com/", "", "http://", "http://a,b.com/", "http://a*b.com/",
+        "https://example.com/${std.text.repeat("a", 2000)}"] {
+        assert (try web_url(u)) is .Err(_)
+    }
+}
+
+test "a name that leads anywhere private is blocked" {
+    provide { std.sys.Dns.Memory, std.sys.Env.Test } {
+        std.sys.DnsTable.set("good.com", ["93.184.216.34", "2606:4700::1111"])
+        std.sys.DnsTable.set("inside.com", ["10.0.0.5"])
+        std.sys.DnsTable.set("mixed.com", ["93.184.216.34", "127.0.0.1"])
+        std.sys.DnsTable.set("six.com", ["::1"])
+        let good = public_addresses(web_url("https://good.com/")?)?
+        assert good == ["93.184.216.34", "2606:4700::1111"]
+        for u in ["http://inside.com/", "http://mixed.com/", "http://six.com/", "http://unknown.com/", "http://a.test:99/"] { assert (try public_addresses(web_url(u)?)) is .Err(_) }
+        // The way in for tests opens one port under names that can't exist, and nothing else.
+        std.sys.Env.Test.set("HERMES_BLOOD_TEST_WEB", "99")
+        assert public_addresses(web_url("http://a.test:99/")?)? == ["127.0.0.1"]
+        for u in ["http://a.test:98/", "http://a.test/", "http://inside.com:99/", "http://six.com:99/", "http://a.test.com:99/", "http://atest.com:99/"] { assert (try public_addresses(web_url(u)?)) is .Err(_) }
+        assert (try web_url("http://127.0.0.1:99/")) is .Err(_)
+        let c = page_config(web_url("https://good.com/a\"b")?, good)
+        assert c.contains("url = \"https://good.com/a%22b\"\n") && c.contains("resolve = \"*:443:93.184.216.34,[2606:4700::1111]\"\n") && c.contains("noproxy = \"*\"\n") && !c.contains("location =")
+    }
+}
+
+const PAGE: str = r#"<!DOCTYPE html><html><head><title>A &amp; B</title><style>p { color: red }</style><script>var x = "<p>no</p>";</script></head>
+<body><nav><ul><li><a href="/home">Home</a><nav>inner</nav></li></ul></nav><div role="navigation"><div>menu</div>x</div><!-- hidden <p>no</p> -->
+<h1>Big   <em>title</em></h1><p>One &lt;two&gt; caf&#233; &#x2014; <a href="../x?a=1&amp;b=2">a
+link</a>, <a href="javascript:alert(1)">bad</a>.</p>
+<ul><li>first<ul><li><a href='https://other.org/'>inner</a></li></ul></li><li><p>second</p></li></ul><ol><li>one<li>two</ol>
+<table><tr><th>h1</th><th>h2</th></tr><tr><td>1</td><td>2</td></tr></table>
+<pre><code>if a &lt; b {
+    go()
+}</code></pre><p>Use <code>x  y</code> now. 1 < 2</p><img src=x alt="A cat"><script>late()</script></body></html>"#
+
+test "pages become readable text" {
+    let r = read_html(PAGE, web_url("https://site.org/docs/page")?)
+    assert r.title == "A & B" && r.has_script
+    assert r.text == """
+# Big title
+
+One <two> café — [a link](https://site.org/x?a=1&b=2), bad.
+
+- first
+  - [inner](https://other.org/)
+
+- second
+
+1. one
+2. two
+
+h1 | h2
+1 | 2
+
+```
+if a < b {
+    go()
+}
+```
+
+Use `x y` now. 1 < 2
+
+[image: A cat]
+""".trim()
+}
+
+test "broken and hostile HTML ends quickly and loses little" {
+    let base = web_url("https://site.org/")?
+    for s in ["<", "<a", "</", "<a href", "<a href=", "<a href=\"x", "<!--", "<!", "<script>x", "&", "&#;", "&#xD800;", "&#99999999999999999999;", "</ul></li></pre></code></a>", "<pre>", "é<é>", "<a href=\"é", "<p é=\"é\">"] { let _ = read_html(s, base) }
+    assert read_html("<nav>lost<p>kept<div role=navigation>also", base).text == "lost\n\nkept\nalso"
+    assert read_html("<p>a<script>b</SCRIPT >c", base).text == "ac"
+    assert read_html("a<nav>b</nav>c", base).text == "a\nc"
+    assert read_html("<svg><title>no</title></svg>x", base).title == ""
+    assert read_html("a\u{202e}b&#x202e;c&#27;[2J", base).text == "abc[2J"
+    assert read_html(std.text.repeat("<a href=x>word</a> ", 200000), base).text.len() > 1_000_000
+    let start = "<nav><svg><template><ul><li><a href=x>"
+    assert read_html(std.text.repeat(start, 20000), base).title == ""
+}
+
+test "what comes back is text, or says why not" {
+    let u = web_url("https://site.org/")?
+    assert page_text(b"{\"a\":1}", "application/json", false, u)? == "{\"a\":1}"
+    assert page_text(b"# Hi <b>", "text/markdown; charset=utf-8", false, u)? == "# Hi <b>"
+    assert page_text(b"<!DOCTYPE HTML><p>hi", "", false, u)? == "hi"
+    assert page_text(b"<p>caf\xe9", "text/html; charset=iso-8859-1", false, u)? == "café" && page_text(b"<meta charset=\"windows-1252\"><p>\x93x\x94", "text/html", false, u)? == "“x”"
+    for (body, kind, why) in [("%PDF", "application/pdf", "isn't text"), ("a\u{0}b", "text/plain", "isn't text"), ("", "text/html", "empty"), ("<div id=root></div><script src=a.js></script>", "text/html", "without JavaScript")] {
+        let got = try page_text(std.bytes.of_str(body), kind, false, u)
+        assert got is .Err(e) && e.msg.contains(why)
+    }
+    assert page_text(b"<p>Turn it on</p><script></script>", "text/html", false, u)?.contains("may need JavaScript") && page_text(b"<p>Hi</p>", "text/html", false, u)? == "Hi"
+    assert (try page_text(b"<p>\x83\x65", "text/html; charset=shift_jis", false, u)) is .Err(_)
+}
+
+test "search answers from each service" {
+    let a = read_hits("{\"results\":[{\"title\":\"T\",\"url\":\"https://x.org\",\"snippet\":\"S\",\"extra\":null},{\"title\":null}]}", ["results"], 5)?
+    assert a.len() == 2 && a[0].title == "T" && a[0].url == "https://x.org" && a[0].snippet == "S" && a[1].title == ""
+    let b = read_hits("{\"web\":{\"results\":[{\"title\":\"T\",\"description\":\"D\"},{},{}]}}", ["web", "results"], 2)?
+    assert b.len() == 2 && b[0].snippet == "D"
+    let c = read_hits("{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"results\\\":[{\\\"title\\\":\\\"T\\\",\\\"excerpts\\\":[\\\"one\\\",\\\"two\\\"]}]}\"}]}}", ["result", "content", "0", "text", "results"], 5)?
+    assert c.len() == 1 && c[0].snippet == "one two "
+    for s in ["", "[]", "{\"result\":{}}", "{\"result\":{\"content\":[]}}"] { assert (try read_hits(s, ["result", "content", "0"], 5)) is .Err(_) }
+}
+
+test "the web tools' list is valid JSON" {
+    assert std.json.Value.parse("[${WEB_TOOLS.trim()}]")?.len() == 2
+}

@@ -26,6 +26,23 @@ test "a job's pipe is emptied while nobody asks, and it can be stopped" {
 }
 namespace hermes
 
+test "sending to a job that never reads doesn't wait" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command(system32("ping.exe"))
+        cmd.args = ["-n", "20", "127.0.0.1"]
+        let j = start_job("job1", "ping", cmd)?
+        let start = std.sys.Clock.now()
+        let sent: u64 = 0
+        for _ in 0..59 { if (try j.send("x".repeat(1000))) is .Ok(_) { sent += 1 } }
+        let took = std.sys.Clock.now() - start
+        j.stop("stopped")
+        let list = Vec.new_linear<Job>()
+        list.push_linear(move j)
+        drop_jobs(move list)
+        assert sent == 59 && took < 5_000_000_000
+    }
+}
+
 test "a pattern covers one command, not what is added to it" {
     let p: Vec<str> = ["npm test*", "git commit -m \"*\"", "'a'; 'b'", "curl *", "ls"]
     for c in ["npm test", "npm test -- --watch=no", "npm test src\\a.js", "git commit -m \"fix it\"", "'a'; 'b'", "curl https://x.com/a", "ls"] { assert is_listed(p, c) }

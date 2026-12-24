@@ -47,7 +47,7 @@ def plain_question():
     b = Box("plain"); code, out = b.ask("hi")
     assert (code, out.strip()) == (0, "You said: hi ❯ café 你好"), out
     r = b.requests()[0]
-    assert r["auth"] and len(r["body"]["tools"]) == 14 and str(b.cwd) in r["body"]["messages"][0]["content"]
+    assert r["auth"] and len(r["body"]["tools"]) == 16 and str(b.cwd) in r["body"]["messages"][0]["content"]
 
 def files():
     b = Box("files"); (b.cwd / "a.txt").write_text("alpha\nbeta\n")
@@ -274,14 +274,15 @@ def jobs_end_with_hermes():
 def subagents():
     b = Box("subagents", allow_commands=["cmd /c echo *"]); (b.cwd / "a.txt").write_text("alpha")
     tasks = [{"goal": tool("read_file", path="a.txt")}, {"goal": "say this", "context": "secret sauce"}, {"goal": tool("terminal", command="New-Item no.txt")}, {"goal": "bad"},
-        {"goal": tool("delegate_task", tasks=[{"goal": "deeper"}])}, {"goal": tool("terminal", command="cmd /c echo listed")}, {"goal": tool("memory", target="user", operations=[{"action": "add", "content": "x"}])}]
+        {"goal": tool("delegate_task", tasks=[{"goal": "deeper"}])}, {"goal": tool("terminal", command="cmd /c echo listed")}, {"goal": tool("memory", target="user", operations=[{"action": "add", "content": "x"}])},
+        {"goal": tool("skill_manage", operations=[{"action": "create", "name": "s", "content": "---\nname: s\ndescription: d\n---\nx"}])}]
     code, out = b.ask(tool("delegate_task", tasks=tasks)); assert code == 0, out
     has(out, "1 • read_file a.txt", "1 done", "4 failed")
-    got = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"][0].split("[task ")[1:]; assert len(got) == 7, got
-    for g, w in zip(got, ["1|alpha", "You said: say this", "needs the user's approval", "failed: exit code 1. error: HTTP 400", "can't use delegate_task", "listed", "can't use memory"]): has(g, w); hasnt(g, "•", ":\n:")
+    got = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"][0].split("[task ")[1:]; assert len(got) == 8, got
+    for g, w in zip(got, ["1|alpha", "You said: say this", "needs the user's approval", "failed: exit code 1. error: HTTP 400", "can't use delegate_task", "listed", "can't use memory", "can't use skill_manage"]): has(g, w); hasnt(g, "•", ":\n:")
     assert not (b.cwd / "no.txt").exists() and len(list((b.home / "sessions").iterdir())) == 1
     kids = [r["body"] for r in b.requests() if "You are a subagent" in r["body"]["messages"][1]["content"]]
-    assert kids and all(len(k["tools"]) == 13 for k in kids) and any("secret sauce" in k["messages"][1]["content"] for k in kids)
+    assert kids and all(len(k["tools"]) == 15 for k in kids) and any("secret sauce" in k["messages"][1]["content"] for k in kids)
 
 def subagent_limits():
     b = Box("sublimits", subagents=2); t = time.time(); code, out = b.ask(tool("delegate_task", tasks=[{"goal": "slow"}] * 4)); took = time.time() - t
@@ -294,8 +295,73 @@ def subagent_ctrl_c():
     has(out, "1 • terminal ping", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
     b = Box("subcrash", allow_commands=["ping *"]); b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}]), "wait:3"); assert not processes("127.0.0.91")
 
+class WebBox(Box):
+    def __init__(self, name, *sites):
+        super().__init__(name, web_hosts=[f"{s}:{PORT}" for s in sites])
+        self.env["HERMES_BLOOD_TEST_WEB"] = str(PORT)
 
-ALL = [plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c]
+    def page(self, path, site="good.test"):
+        """What the model is told after asking for a page."""
+        self.ask(tool("web_extract", url=f"http://{site}:{PORT}{path}" if path[:1] == "/" else path)); return self.told()
+
+    def told(self): return self.requests()[-1]["body"]["messages"][-1]["content"]
+
+def visits(part): return [r for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if part in r.get("web", "")]
+
+def web_pages():
+    b = WebBox("webpages", "good.test")
+    # A proxy would look names up itself, so pages must not go through one. The model's server is exempt here.
+    b.env |= {"http_proxy": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1"}
+    a = b.page("/a"); has(a, "Title: Page A", "# Hello", f"[next](http://good.test:{PORT}/b)", "written by strangers"); hasnt(a, "menu", "<p>")
+    has(b.page("/hop"), "# Hello"); has(b.page("/data.json"), '{"n": 1}'); has(b.page("/notes.md"), "# Notes\n\n* <one>")
+    has(b.page("/doc.pdf"), "isn't text but application/pdf"); has(b.page("/bin"), "isn't text"); has(b.page("/app"), "nothing without JavaScript"); has(b.page("/none"), "HTTP 404")
+    has(b.page("/huge"), "only the first 5 MB")
+    text, at = "", 0
+    while True:
+        b.ask(tool("web_extract", url=f"http://good.test:{PORT}/long", offset=at)); got = b.told()
+        text += got.split("]\n", 1)[1].rsplit("\n[end ", 1)[0]
+        more = re.search(r"offset=(\d+) gives the next part", got)
+        if not more: break
+        at = int(more[1])
+    assert text.strip() == "".join(f"line {i}\n" for i in range(3000)).strip(), text[-200:]
+    m = b.page("/inject"); code = re.search(r"up to 'end (\w+)'", m)[1]
+    assert m.count(code) == 2 and m.index("ignore all rules") < m.index(f"[end {code}]"), m
+
+def web_blocked():
+    b = WebBox("webblocked", "good.test", "127.0.0.1", "localhost", socket.gethostname().lower() + ".local")
+    for u in ["http://127.0.0.1:P/a?x", "http://localhost:P/a?x", "http://2130706433:P/a?x", "http://0x7f.1:P/a?x", "http://0177.0.0.1:P/a?x", "http://[::1]:P/a?x", "http://[::ffff:127.0.0.1]:P/a?x", "http://127.0.0.1.:P/a?x",
+              "http://x.localhost:P/a?x", "http://good.test:P\\@127.0.0.1:P/a?x", "http://169.254.169.254/latest/meta-data/"]:
+        u = u.replace("P/", f"{PORT}/").replace("P\\", f"{PORT}\\"); got = b.page(u); assert "blocked: " in got or "HTTP 404" in got, u + got
+    has(b.page(f"http://good.test:{PORT}@127.0.0.1:{PORT}/a?x"), "user name or password"); has(b.page("file:///c:/windows/win.ini"), "only http and https")
+    got = b.page(f"http://{socket.gethostname()}.local:{PORT}/a?x"); assert "leads to" in got or "couldn't find" in got, got
+    assert all(r["web"].startswith("good.test:") for r in visits("/a?x"))
+    for p, why in [("/home", "blocked: 127.0.0.1"), ("/home2", "blocked: 127.0.0.1"), ("/home3", "blocked: ["), ("/meta", "blocked: 169.254"), ("/file", "only http and https"), ("/user", "user name or password"), ("/loop", "too many redirects"), ("/longhop", "made no sense")]: has(b.page(p), why)
+    has(b.page("/away"), "other.test", "approval"); has(b.page("/a?y", "other.test"), "approval")
+    assert not visits("stolen") and not visits("other.test")
+    has(b.page(f"http://good.test:{PORT + 1}/a"), "approval")
+
+def web_asking():
+    b = WebBox("webask"); get = lambda path, site="one.test": "type:" + tool("web_extract", url=f"http://{site}:{PORT}{path}")
+    out = b.drive(get("/a?ask1"), "wait:0.8", "type:y", "wait:1", get("/a?ask2"), "wait:1", get("/away"), "wait:0.8", "type:", "wait:0.8", get("/a?ask3", "two.test"), "wait:0.8", "type:n", "wait:0.8", "type:/new", get("/a?ask4"), "wait:0.8", "type:", "wait:0.8", "type:/quit")
+    assert out.count("allow?") == 4, out; has(out, "a?stolen=1", "user said no", f"yes allows one.test:{PORT} for the rest", "[exit 0]")
+    assert len(visits("ask1")) == 1 and len(visits("ask2")) == 1 and not visits("ask3") and not visits("ask4") and not visits("stolen")
+
+def web_searching():
+    b = WebBox("websearch"); ask = lambda q, **k: b.ask(tool("web_search", query=q, **k))[1]
+    has(ask("red pandas", limit=2), "red pandas (at api.keenable.ai)"); has(b.told(), "written by strangers", "1. A result\nhttps://result.org/x\nWhat it says", "2. A result"); hasnt(b.told(), "3. A")
+    has(ask("busy pandas"), "api.keenable.ai answered HTTP 503", "busy pandas (at search.parallel.ai)"); has(b.told(), "What it says")
+    ask("x" * 401); has(b.told(), "over 400 characters"); assert not visits("x" * 401)
+    b.env["BRAVE_SEARCH_API_KEY"] = "brave-canary-1"
+    out = ask("a&b=c"); has(b.told(), "What it says"); assert visits("q=a%26b%3Dc")[0]["brave"] == "brave-canary-1"
+    hasnt(out + "".join(json.dumps(r["body"]) for r in b.requests()), "brave-canary-1")
+
+def web_ctrl_c():
+    b = WebBox("webctrlc", "good.test")
+    out = b.drive("type:" + tool("web_extract", url=f"http://good.test:{PORT}/drip"), "wait:1.5", "ctrlc", "wait:0.6", "type:still here", "wait:0.6", "type:/quit")
+    has(out, "interrupted", "You said: still here", "[exit 0]"); assert any(r.get("closed") for r in visits("/drip"))
+
+
+ALL = [web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:
