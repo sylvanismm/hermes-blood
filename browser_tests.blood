@@ -1,0 +1,25 @@
+namespace hermes
+
+test "frames of every size come back whole, and half a frame waits" {
+    for n in [0u64, 5, 125, 126, 65535, 65536, 70000] {
+        let text: str = ""
+        for i in 0..n { text.push(if i % 2 == 0 { "a" } else { "b" }) }
+        let f = frame_of(1, text, [0, 0, 0, 0])
+        // Servers don't mask: without the mask bit and its four zero bytes this is what they send.
+        let at: u64 = if n < 126 { 2 } else if n < 65536 { 4 } else { 10 }
+        let wire = std.bytes.Bytes.new()
+        for i in 0..f.len() { if i == 1 { wire.push_byte(f.byte(1) & 127) } else if i < at || i >= at + 4 { wire.push_byte(f.byte(i)) } }
+        let got = frame_at(wire) ?? (9u64, false, 0u64, 0u64)
+        assert got.0 == 1 && got.1 && got.2 == at && got.3 == at + n && got.3 == wire.len()
+        let half = std.bytes.Bytes.new()
+        for i in 0..wire.len() - 1 { half.push_byte(wire.byte(i)) }
+        assert frame_at(half) is .None
+    }
+    let masked = frame_of(1, "ab", [1, 2, 3, 4])
+    assert masked.len() == 8 && masked.byte(1) == 0x82 && masked.byte(6) == 'a' ^ 1 && masked.byte(7) == 'b' ^ 2
+}
+
+test "only this PC and its network count as local" {
+    for h in ["localhost", "LOCALHOST", "app.localhost", "127.0.0.1", "192.168.1.5", "10.0.0.1", "[::1]", "169.254.169.254"] { assert is_local_host(h) }
+    for h in ["example.com", "localhost.evil.com", "8.8.8.8", "notlocalhost", "[2606:4700::1111]"] { assert !is_local_host(h) }
+}

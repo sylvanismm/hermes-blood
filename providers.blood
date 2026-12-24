@@ -209,7 +209,15 @@ pub fn messages_for(cfg: Config, msgs: Vec<Msg>) -> Vec<Msg> {
 /// A request in the format `cfg`'s server speaks.
 pub fn ask_body(cfg: Config, system: str, msgs: Vec<Msg>, tools: str) -> str {
     let sent = messages_for(cfg, msgs)
-    if is_claude_api(cfg.base_url) { claude_body(cfg, system, sent, tools) } else { request_body(cfg.model, system, sent, tools) }
+    let claude = is_claude_api(cfg.base_url)
+    let voice = personalities(cfg).get(cfg.personality) ?? ""
+    // One-off questions are hermes's own, and need no voice.
+    let full = if voice.is_empty() || tools.is_empty() { system.clone() } else { "$system\n\nThe tone the user picked for your replies, which changes nothing else: $voice" }
+    let body = if claude { claude_body(cfg, full, sent, tools) } else { request_body(cfg.model, full, sent, tools) }
+    if cfg.reasoning.is_empty() { return body }
+    let level = std.json.encode(cfg.reasoning)
+    let extra = if !claude { "\"reasoning_effort\":$level" } else if cfg.reasoning == "none" { "\"thinking\":{\"type\":\"disabled\"}" } else { "\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":$level}" }
+    "{$extra,${body[1..]}"
 }
 
 /// A one-off question outside the chat, with an image if `mime` isn't empty.
@@ -247,14 +255,21 @@ pub fn read_models(text: str) -> Vec<(str, u64)> fails { std.json.Bad } {
 /// What the server's /models lists.
 pub fn list_models(base_url: str, key: str, watch: std.sys.SignalWatcher) -> Vec<(str, u64)>
     needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
+    let url = if is_claude_api(base_url) { claude_url(base_url, "models?limit=1000") } else { "${base_url.trim_matches("/")}/models" }
+    let body = call_server(base_url, key, curl_lines(url, base_url, key), 30, watch)?
+    try { read_models(body)? } catch { std.json.Bad { .. } => fail Failed { msg: "the answer isn't a list of models" } }
+}
+
+/// One request that isn't a chat. `lines` come from `curl_lines`.
+pub fn call_server(base_url: str, key: str, lines: str, limit: u64, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
     let why = check_url(base_url, key)
     if !why.is_empty() { fail Failed { msg: why } }
-    let url = if is_claude_api(base_url) { claude_url(base_url, "models?limit=1000") } else { "${base_url.trim_matches("/")}/models" }
     let cmd = std.sys.command(system32("curl.exe"))
     cmd.args = ["-q", "-sS", "-K", "-"]
     let got = std.bytes.Bytes.new()
     let end = try {
-        run_child(cmd, curl_lines(url, base_url, key), 30, watch) { bytes => if got.len() < 20_000_000 { got.push_bytes(bytes) } }?
+        run_child(cmd, lines, limit, watch) { bytes => if got.len() < 30_000_000 { got.push_bytes(bytes) } }?
     } catch { e => fail Failed { msg: "couldn't run curl.exe: ${io_text(e)}" } }
     let text = std.text.from_utf8_lossy(got)
     let .Exited { ok, .. } = end else { fail Failed { msg: if end is .Interrupted { "interrupted" } else { "no answer" } } }
@@ -262,5 +277,5 @@ pub fn list_models(base_url: str, key: str, watch: std.sys.SignalWatcher) -> Vec
     let status = if cut == text.len() { "" } else { text[cut + 9..].trim() }
     let body = text[0..cut].clone()
     if !ok || !status.starts_with("200") { fail Failed { msg: "${if status.is_empty() || !ok { "" } else { "HTTP $status: " }}${error_text(body)}" } }
-    try { read_models(body)? } catch { std.json.Bad { .. } => fail Failed { msg: "the answer isn't a list of models" } }
+    body
 }

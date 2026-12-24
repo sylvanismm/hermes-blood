@@ -1,6 +1,6 @@
 # hermes
 
-A small command-line AI agent for Windows, written in [Blood](https://github.com/anomalyco/blood). It ports the core of Hermes Agent: chat, tools, memory, skills and sessions.
+A small command-line AI agent for Windows, written in [Blood](https://github.com/anomalyco/blood). It ports the core of Hermes Agent: chat, tools, memory, skills, sessions, a browser, scheduled jobs and more.
 
     hermes setup           add or change a provider, its model and API key
     hermes                 start a chat (/help lists the commands)
@@ -11,6 +11,41 @@ It can search the web and read pages, and asks before it opens a site for the fi
 It works in the folder you start it from and asks before it changes anything outside it, reads outside it, or runs a command that does more than look. Settings, sessions, memory and skills live in `%LOCALAPPDATA%\hermes-blood`.
 
 In a chat, a pasted block is one message, and a line that ends in `\` goes on in the next one. Instructions for a project come from the first of these it has: `.hermes.md`, `AGENTS.md`, `CLAUDE.md`, or Cursor rules.
+
+## In a chat
+
+`/help` lists every command. Some to know:
+
+- `/goal TEXT` works on something turn after turn until another look says it's done, 20 turns at most. `/loop 10m TASK` repeats a task in this chat, `/bg TASK` runs one beside it.
+- `/plan`, `/review`, `/diff` and `/rollback` plan work, check it, show it and undo hermes's own edits.
+- `/btw QUESTION` asks something outside the chat. `/moa QUESTION` first asks the models in `"advisors": [{"provider": "openai", "model": "MODEL"}]` in `config.json`, which see the chat so far.
+- `/yolo` stops the questions in this chat, except about files that hold secrets, hermes's own folder and commands that can wreck the PC. It recognizes those by their usual names only, and Python scripts not at all.
+- `/tools off NAME`, `/reasoning high` and `/personality NAME` are kept for later chats.
+
+## Browser, Python, pictures and speech
+
+- hermes drives your Chrome or Edge without a window, with a profile of its own. It asks for each new site, before it clicks or types on one, and before it opens a local HTML file. To log in to sites for it, run `hermes browser`. `"browser_window": true` in `config.json` shows the window. While hermes has the browser open, `hermes browser` and other chats can't use it.
+- It can write Python scripts that call its tools. You see each script and are asked first; a script can do anything you can. Needs Python on the PATH.
+- `/image-model MODEL PROVIDER` lets it make pictures, and `/voice-model whisper-1 openai` turns on `/voice`: speak, press Enter, and it's sent as your message. `/voice FILE` takes a recording. `/speak` reads replies aloud with Windows' voice.
+
+## Skills
+
+    hermes skills                              what is installed, and what comes with hermes
+    hermes skills install pdf                  one of those, or all
+    hermes skills install OWNER/REPO/FOLDER    from GitHub, or a folder on this PC
+
+34 skills of the original come with hermes, in the `skills` folder next to `hermes.exe`. Every installed one adds a line to what the model reads in each chat. Many use Python packages or programs they name themselves, and some have examples for Linux shells. A skill from elsewhere is shown before it's installed: it tells the model what to do, so take only what you trust.
+
+## Hooks
+
+Your own PowerShell commands around tool calls and turns, in `config.json`, in the original's format:
+
+    "hooks": {
+      "pre_tool_call": [{ "matcher": "write_file|patch", "command": "python check.py", "timeout": 60 }],
+      "post_llm_call": [{ "command": "python log.py" }]
+    }
+
+A hook gets JSON on its input (`tool_name`, `tool_input`, `session_id`, `cwd`, `extra`). `pre_tool_call` stops the call with exit code 2 or `{"decision": "block", "reason": "..."}`; `pre_llm_call` adds to the question with `{"context": "..."}`. The other event is `post_tool_call`. A hook that fails or takes too long is reported and stops nothing.
 
 ## Commands, jobs and subagents
 
@@ -43,7 +78,11 @@ Jobs run in the folder they were added in; `hermes cron help` lists the rest, an
 
 The chat a job was made in shows a small box above the prompt while the job runs, and how it ended. The box stands still while you type.
 
-`hermes gateway` also sends each result to a Discord or Slack webhook or through a Telegram bot. It only sends: nothing written there reaches hermes. The webhook or token is in `gateway.json` in the data folder, as plain text.
+`hermes gateway` also sends each result to a Discord or Slack webhook or through a Telegram bot. The webhook or token is in `gateway.json` in the data folder, as plain text.
+
+## Telegram
+
+`hermes gateway run` answers in the Telegram chat set up with `hermes gateway`, working in the folder you start it from, until Ctrl+C. It must be a private chat with your bot: whoever can write there commands this PC. What needs approval is asked there; answer yes, no or always. No answer in 10 minutes means no. Messages sent while it was off are dropped. Discord and Slack only get results.
 
 ## MCP servers
 
@@ -65,3 +104,7 @@ Needs Blood 0.0.21, LLVM and the Visual Studio C++ build tools.
     blood build hermes.main --release -o hermes.exe
     python tests/e2e.py    # drives hermes.exe against a fake model server
     python tests/e2e.py cron_windows    # adds a real Windows task for a minute
+
+## Licences
+
+The files in `skills` are from Hermes Agent by Nous Research (MIT, `skills/LICENSE`), changed where they named tools hermes doesn't have. Some name other authors and carry their own licence file.

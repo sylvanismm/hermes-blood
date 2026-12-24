@@ -1,0 +1,13 @@
+namespace hermes
+
+test "places on GitHub are read, and nothing else passes" {
+    let a = github_place("https://github.com/o/r/tree/main/skills/x")?
+    assert a.0 == "https://github.com/o/r.git" && a.1 == "main" && a.2 == "skills/x"
+    let b = github_place("o/r.git")?
+    assert b.0 == "https://github.com/o/r.git" && b.1 == "" && b.2 == ""
+    let c = github_place("o/r/blob/dev/x/SKILL.md")?
+    assert c.0 == "https://github.com/o/r.git" && c.1 == "dev" && c.2 == "x"
+    let d = github_place("o/r/x")?
+    assert d.1 == "" && d.2 == "x"
+    for bad in ["name", "https://evil.org/o/r", "o/r/../x", "o/--upload-pack=x", "-o/r", "o//r", "ext::sh/x", "file:///c/x", "o/r/a b"] { assert (try github_place(bad)) is .Err(_) }
+}

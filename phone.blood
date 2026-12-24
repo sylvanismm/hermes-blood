@@ -1,0 +1,89 @@
+/// `hermes gateway run`: hermes answers in the Telegram chat that `hermes gateway` was set up with.
+/// Whoever writes there commands this PC, so only a private chat with the bot counts, never a group.
+namespace hermes
+
+pub struct Phone {
+    g: Gateway
+    /// Everything before this update was seen.
+    next: i64 = 0
+    queue: Vec<str>
+}
+
+const ANSWER_SECONDS: u64 = 600
+
+/// Fetches new messages, waiting up to `seconds` for one.
+fn Phone.poll(mut p: Phone, seconds: u64, watch: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let text = p.g.call("https://api.telegram.org/bot${p.g.secret}/getUpdates?timeout=$seconds&offset=${p.next}&allowed_updates=%5B%22message%22%5D", "", watch)?
+    let news = try { std.json.decode<TgUpdates>(text)? } catch { _ => fail Failed { msg: "Telegram sent something unexpected" } }
+    for u in news.result {
+        p.next = std.num.max(p.next, u.update_id + 1)
+        let .Some(m) = u.message.clone() else { continue }
+        let from = if m.sender is .Some(s) { s.id } else { 0 }
+        if "${m.chat.id}" == p.g.chat && from == m.chat.id && !m.text.trim().is_empty() { p.queue.push(m.text.trim()) }
+    }
+}
+
+/// Asks in the chat and waits. What was written before the question isn't an answer to it.
+pub fn Agent.ask_phone(mut a: Agent, question: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let .Some(p) = a.phone.clone() else { fail Failed { msg: "no chat" } }
+    if question.len() > 15000 { fail Failed { msg: "this is too long to show in the chat, so it can't be approved there. Not done." } }
+    say("${a.ui.dim("asking in Telegram...")}\n")
+    p.poll(0, watch)?
+    let old = p.queue.clone()
+    p.queue = []
+    let answer: Option<str> = .None
+    let end = std.sys.Clock.now() + ANSWER_SECONDS * 1_000_000_000
+    let sent = try { p.g.send(question, watch)?; "" } catch { Failed { msg } => msg }
+    while sent.is_empty() && answer is .None && std.sys.Clock.now() < end {
+        try { p.poll(20, watch)? } catch { Failed { msg } => {
+            if msg.starts_with("interrupted") { a.stop = true; break }
+            if !wait_seconds(5, watch) { a.stop = true; break }
+        } }
+        if !p.queue.is_empty() { answer = .Some(p.queue[0].clone()); p.queue = [p.queue[i].clone() for i in 1..p.queue.len()] }
+    }
+    for q in p.queue { old.push(q.clone()) }
+    p.queue = old
+    a.phone = .Some(p)
+    if !sent.is_empty() { fail Failed { msg: "couldn't ask in the chat: $sent. Not done." } }
+    if a.stop { fail Failed { msg: "interrupted by the user. Not done." } }
+    answer ?? fail Failed { msg: "nobody answered in the chat within 10 minutes. Not done." }
+}
+
+/// Answers messages until Ctrl+C.
+pub fn Agent.serve(mut a: Agent, g: Gateway, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    // What piled up while nobody listened is dropped: it may be long out of date.
+    let p = Phone { g: g.clone(), next: -1, queue: [] }
+    p.poll(0, watch)?
+    p.queue = []
+    p.next = std.num.max(p.next, 0i64)
+    a.phone = .Some(p)
+    say("${a.ui.red("hermes")} ${a.ui.dim("answers in your Telegram chat with the bot, in ${clean(a.cwd)}. Ctrl+C ends it")}\n")
+    g.send("hermes is listening. It works in ${a.cwd} on your PC. /new starts a new session.", watch)?
+    let broken = false
+    while true {
+        let .Some(p) = a.phone.clone() else { return }
+        if p.queue.is_empty() {
+            try { p.poll(25, watch)?; broken = false } catch { Failed { msg } => {
+                if msg.starts_with("interrupted") { say("\n"); return }
+                if !broken { say_error(a.ui, "$msg. Trying again until it works") }
+                broken = true
+                if !wait_seconds(10, watch) { return }
+            } }
+            a.phone = .Some(p)
+            continue
+        }
+        let text = p.queue[0].clone()
+        p.queue = [p.queue[i].clone() for i in 1..p.queue.len()]
+        a.phone = .Some(p)
+        say("\n${a.ui.red("❯")} ${clean(text)}\n")
+        let reply = if text == "/new" { let _ = a.command("/new", watch)?; "A new session." }
+            else if text.starts_with("/") { "Write what hermes should do. /new starts a new session; the other commands only work on the PC." }
+            else if a.turn(text, watch) { a.msgs[a.msgs.len() - 1].content.clone() }
+            else if a.stop { "Stopped on the PC." }
+            else { "That failed. The window on your PC says why." }
+        try { g.send(reply, watch)? } catch { Failed { msg } => say_error(a.ui, "couldn't send the reply: $msg") }
+    }
+}

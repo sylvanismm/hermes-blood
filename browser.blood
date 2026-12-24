@@ -1,0 +1,520 @@
+/// The browser tool: drives the PC's own Edge or Chrome over its debugging connection (CDP), with a profile of
+/// hermes's own. Every page the tab goes to, by the model, a click or a redirect, passes the same question as
+/// web_extract, because the browser holds each such request until hermes lets it through.
+namespace hermes
+
+@derive(std.Json)
+struct BrowserArgs { action: str, url: str = "", ref: u64 = 0, text: str = "", submit: bool = false, key: str = "", question: str = "", script: str = "", offset: u64 = 0 }
+
+const BROWSER_TOOL: str = r#"{"type":"function","function":{"name":"browser","description":"A real browser, for pages that need JavaScript, clicking or forms, and for trying out local web apps such as http://localhost:3000 or an HTML file (url: its path). For plain reading, web_extract is quicker. open, back and read return the page as text with numbered things to use, like [3] button \"Search\"; click, type and press return the page after them. Numbers count until the next result. The user is asked for each new site, and before you click or type on one. The user logs in themselves, with: hermes browser","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["open","read","click","type","press","back","scroll","look","script","close"],"description":"look answers a question about a screenshot; script runs JavaScript in the page and always asks the user."},"url":{"type":"string","description":"For open."},"ref":{"type":"integer","description":"For click and type: the number of the thing."},"text":{"type":"string","description":"For type: replaces what is in the field; for a list, the option. For scroll: up or down."},"submit":{"type":"boolean","description":"For type: press Enter afterwards."},"key":{"type":"string","description":"For press: Enter, Tab, Escape, Backspace, Space, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft or ArrowRight."},"question":{"type":"string","description":"For look."},"script":{"type":"string","description":"For script: an expression; its value is returned."},"offset":{"type":"integer","description":"For read: where to go on in a long page."}},"required":["action"]}}}"#
+
+/// Runs in a world of its own inside the page, whose scripts can't see or change it. Lists text and things to use.
+const PAGE_SCRIPT: str = r#"
+(() => {
+  const refs = globalThis.refs = [], out = []; let line = '';
+  const flush = () => { const s = line.replace(/\s+/g, ' ').trim(); if (s) out.push(s); line = '' };
+  const usable = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=switch],[role=textbox],[contenteditable=""],[contenteditable=true],[onclick]';
+  const name = e => (e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].innerText) || e.placeholder || e.title || e.name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const walk = n => {
+    if (n.nodeType === 3) { line += n.data; return }
+    if (n.nodeType !== 1 && n.nodeType !== 11) return;
+    if (n.nodeType === 1) {
+      if (/^(script|style|noscript|template|svg|head|canvas)$/i.test(n.tagName)) return;
+      const s = getComputedStyle(n);
+      if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return;
+      const block = !/^(inline|contents)/.test(s.display) && s.display !== 'inline-block';
+      if (block || n.tagName === 'BR') flush();
+      if (/^H[1-6]$/.test(n.tagName)) line += '# ';
+      if (n.tagName === 'IFRAME') line += ' (a frame from ' + (n.src || 'this page').slice(0, 100) + ') ';
+      if (n.tagName === 'IMG' && n.alt) line += ' (picture: ' + n.alt.slice(0, 100) + ') ';
+      const box = n.getBoundingClientRect();
+      if (n.matches(usable) && box.width > 0 && box.height > 0 && n.type !== 'hidden') {
+        refs.push(n); const kind = n.getAttribute('role') || ({ A: 'link', INPUT: n.type, SELECT: 'list', TEXTAREA: 'text field', SUMMARY: 'button' })[n.tagName] || 'button';
+        line += ' [' + refs.length + '] ' + kind + (n.disabled ? ' (off)' : '') + ' ';
+        if (/^(INPUT|SELECT|TEXTAREA)$/.test(n.tagName)) {
+          line += JSON.stringify(name(n));
+          if (n.type === 'checkbox' || n.type === 'radio') line += n.checked ? ' (on)' : '';
+          else if (n.tagName === 'SELECT') line += ' = ' + (n.selectedOptions[0] || { text: '' }).text + ' of: ' + [...n.options].slice(0, 30).map(o => o.text.trim()).join(' | ');
+          else if (n.type !== 'password' && n.value) line += ' = ' + n.value.slice(0, 200);
+          line += ' '; if (block) flush(); return;
+        }
+        if (!n.innerText || !n.innerText.trim()) line += JSON.stringify(name(n)) + ' ';
+      }
+      if (n.shadowRoot) walk(n.shadowRoot);
+      for (const c of n.childNodes) walk(c);
+      if (/^T[DH]$/.test(n.tagName)) line += ' | ';
+      if (block) flush();
+    } else for (const c of n.childNodes) walk(c);
+  };
+  if (document.body) walk(document.body);
+  flush();
+  return JSON.stringify({ title: document.title, url: location.href, text: out.join('\n') });
+})()
+"#
+
+/// Brings thing N into view and says where it is. A link that would open a new tab opens in this one instead.
+const FIND_SCRIPT: str = r#"
+(() => {
+  const e = (globalThis.refs || [])[N - 1]; if (!e || !e.isConnected) return '';
+  e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const a = e.closest('a[target],form[target]'); if (a) a.removeAttribute('target');
+  const r = e.getClientRects()[0] || e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const top = e.getRootNode().elementFromPoint(x, y);
+  return JSON.stringify({ x, y, free: !!top && (e.contains(top) || top.contains(e)), kind: e.tagName === 'SELECT' ? 'list' : (e.type || ''), label: (e.innerText || e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].innerText) || e.placeholder || e.name || '').replace(/\s+/g, ' ').trim().slice(0, 100) });
+})()
+"#
+
+@derive(std.Json)
+struct PageView { title: str, url: str, text: str }
+@derive(std.Json)
+struct Spot { x: f64, y: f64, free: bool, kind: str, label: str }
+
+pub struct Browser {
+    child: Vec<std.sys.IoChild>
+    link: Vec<std.os.Fd>
+    rx: std.bytes.Bytes
+    /// Pieces of a message sent in several frames.
+    part: std.bytes.Bytes
+    next_id: u64 = 1
+    target: str = ""
+    session: str = ""
+    /// The page's main frame, and hermes's world inside it.
+    frame: str = ""
+    world: u64 = 0
+    loading: bool = false
+    /// What happened that the model should know: refused addresses, dialogs.
+    notes: Vec<str>
+}
+
+/// Edge or Chrome, where they install themselves.
+pub fn find_browser() -> str needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    for (root, rest) in [("ProgramFiles", "Google\\Chrome\\Application\\chrome.exe"), ("ProgramFiles(x86)", "Google\\Chrome\\Application\\chrome.exe"), ("LOCALAPPDATA", "Google\\Chrome\\Application\\chrome.exe"), ("ProgramFiles(x86)", "Microsoft\\Edge\\Application\\msedge.exe"), ("ProgramFiles", "Microsoft\\Edge\\Application\\msedge.exe")] {
+        if std.sys.Env.var_non_empty(root) is .Some(r) { let p = path_join(r, rest); if std.sys.Fs.exists(p) ?? false { return p } }
+    }
+    fail Failed { msg: "neither Chrome nor Edge is installed" }
+}
+
+fn profile_dir(home: str) -> str { path_join(home, "browser") }
+
+fn browser_args(home: str) -> Vec<str> { ["--user-data-dir=${profile_dir(home)}", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-features=msEdgeFirstRunExperience"] }
+
+/// `hermes browser`: the same profile in a normal window, so the user can log in to sites.
+pub fn open_profile(ui: Ui, home: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cmd = std.sys.command(find_browser()?)
+    cmd.args = browser_args(home)
+    say("${ui.dim("Log in to the sites hermes should use, then close the window. Its browser keeps the logins; your own browser isn't touched.")}\n")
+    try { let _ = run_child(cmd, "", 86400, watch) { _ => }? } catch { e => fail Failed { msg: "couldn't start the browser: ${io_text(e)}" } }
+}
+
+/// One frame from the start of `rx`: (opcode, last, payload start, end), or None while it's incomplete.
+pub fn frame_at(rx: std.bytes.Bytes) -> Option<(u64, bool, u64, u64)> {
+    if rx.len() < 2 { return .None }
+    let (a, b) = (rx.byte(0).to_u64(), rx.byte(1).to_u64())
+    let n = b & 127
+    let from: u64 = 2
+    if n >= 126 {
+        let wide: u64 = if n == 126 { 2 } else { 8 }
+        if rx.len() < 2 + wide { return .None }
+        n = 0
+        for i in 2..2 + wide { n = n << 8 | rx.byte(i).to_u64() }
+        from += wide
+    }
+    // A server never masks, and nothing here is near this size: then it's not a frame.
+    if n > 100_000_000 || b >= 128 { return .Some((8, true, 0, rx.len())) }
+    if rx.len() < from + n { .None } else { .Some((a & 15, a >= 128, from, from + n)) }
+}
+
+pub fn frame_of(op: u8, data: [u8], mask: Vec<u8>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x80 | op)
+    let n = data.len
+    if n < 126 { out.push_byte(0x80 | n.to_u8()) }
+    else {
+        let wide: u64 = if n < 65536 { 2 } else { 8 }
+        out.push_byte(if wide == 2 { 0xFE } else { 0xFF })
+        for i in 0..wide { out.push_byte((n >> ((wide - 1 - i) * 8) & 255).to_u8()) }
+    }
+    for m in mask { out.push_byte(m) }
+    for i in 0..n { out.push_byte(data[i] ^ mask[i % 4]) }
+    out
+}
+
+fn Browser.send(mut b: Browser, op: u8, data: str) needs { std.sys.Net, std.sys.Random } fails { Failed } {
+    if b.link.is_empty() { fail Failed { msg: "the browser is closed" } }
+    try { std.sys.Net.send(b.link[0], frame_of(op, data, std.sys.Random.bytes(4)?))? } catch { _ => fail Failed { msg: "the browser is gone. Open the page again" } }
+}
+
+/// The next message, or "" when none came within `ms`.
+fn Browser.next(mut b: Browser, ms: u64) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Failed } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        while frame_at(b.rx) is .Some(f) {
+            let (op, last, from, to) = f
+            let data = b.rx.view_of()[from..to].to_vec()
+            b.rx.consume(to)
+            if op == 8 { fail Failed { msg: "the browser closed the connection. Open the page again" } }
+            if op == 9 { b.send(10, std.text.from_utf8_lossy(data))?; continue }
+            if op > 2 { continue }
+            b.part.push_bytes(data)
+            if last { let s = std.text.from_utf8_lossy(b.part); b.part.clear(); return s }
+        }
+        let n = try { std.sys.Net.readable(b.link[0])? } catch { _ => fail Failed { msg: "the browser is gone. Open the page again" } }
+        if n > 0 {
+            let got = std.bytes.Bytes.new()
+            let m = std.sys.Net.recv_upto(b.link[0], mut got, 1_000_000) ?? 0
+            if m == 0 { fail Failed { msg: "the browser is gone. Open the page again" } }
+            b.rx.push_bytes(got.view_of())
+            continue
+        }
+        if std.sys.Clock.now() >= end { return "" }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ""
+}
+
+fn dig(v: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let at = v.clone()
+    for p in path { at = at.get(p) ?? return .Null }
+    at
+}
+
+/// Handles what the browser reports by itself. This is where a page's request is let through or not.
+fn Agent.browser_event(mut a: Agent, v: std.json.Value, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let p = dig(v, ["params"])
+    match field(v, "method") {
+        "Fetch.requestPaused" => {
+            let id = std.json.encode(field(p, "requestId"))
+            let url = field(dig(p, ["request"]), "url")
+            // Frames inside a page belong to it, like its pictures.
+            let why = if field(p, "frameId") != a.browser[0].frame && !url.starts_with("file:") { "" } else { try { a.check_page(url, watch)?; "" } catch { Failed { msg } => msg } }
+            if why.is_empty() { a.browser[0].tell("Fetch.continueRequest", "{\"requestId\":$id}")? }
+            else {
+                a.browser[0].tell("Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"Aborted\"}")?
+                a.browser[0].notes.push("didn't open ${one_line(url, 200)}: $why")
+            }
+        }
+        "Page.javascriptDialogOpening" => {
+            a.browser[0].tell("Page.handleJavaScriptDialog", "{\"accept\":false}")?
+            a.browser[0].notes.push("the page showed a message, which was closed: ${one_line(field(p, "message"), 300)}")
+        }
+        "Runtime.exceptionThrown" => if a.browser[0].notes.len() < 10 {
+            let d = dig(p, ["exceptionDetails"])
+            a.browser[0].notes.push("a script of the page failed: ${one_line("${field(d, "text")} ${field(dig(d, ["exception"]), "description")}", 300)}")
+        }
+        "Page.frameStartedLoading" => if field(p, "frameId") == a.browser[0].frame { a.browser[0].loading = true }
+        "Page.frameStoppedLoading" => if field(p, "frameId") == a.browser[0].frame { a.browser[0].loading = false }
+        "Target.targetCreated" => {
+            let t = dig(p, ["targetInfo"])
+            // Another tab would be out of reach of the question above.
+            if field(t, "type") == "page" && field(t, "targetId") != a.browser[0].target && !a.browser[0].target.is_empty() {
+                a.browser[0].tell_all("Target.closeTarget", "{\"targetId\":${std.json.encode(field(t, "targetId"))}}")?
+                a.browser[0].notes.push("the page tried to open another tab, which was closed")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sends without waiting for the answer, to the tab or to the browser as a whole.
+fn Browser.tell(mut b: Browser, method: str, params: str) needs { std.sys.Net, std.sys.Random } fails { Failed } {
+    b.next_id += 1
+    b.send(1, "{\"id\":${b.next_id},\"method\":\"$method\",\"params\":$params${if b.session.is_empty() { "" } else { ",\"sessionId\":\"${b.session}\"" }}}")?
+}
+fn Browser.tell_all(mut b: Browser, method: str, params: str) needs { std.sys.Net, std.sys.Random } fails { Failed } {
+    b.next_id += 1
+    b.send(1, "{\"id\":${b.next_id},\"method\":\"$method\",\"params\":$params}")?
+}
+
+/// Sends and waits for the answer, handling events meanwhile.
+fn Agent.cdp(mut a: Agent, method: str, params: str, watch: std.sys.SignalWatcher) -> std.json.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    if a.browser.is_empty() { fail Failed { msg: "no page is open. Start with open" } }
+    a.browser[0].tell(method, params)?
+    let id = a.browser[0].next_id.to_i64()
+    let left: u64 = 300
+    while left > 0 {
+        let s = a.browser[0].next(100)?
+        if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(_)) { a.stop = true }
+        if a.stop { fail Failed { msg: "interrupted by the user" } }
+        if s.is_empty() { left -= 1; continue }
+        let v = std.json.Value.parse(s) ?? continue
+        if (dig(v, ["id"]).as_i64() ?? 0) != id { if v.get_view("method") is .Some(_) { a.browser_event(v, watch)? }; continue }
+        let bad = field(dig(v, ["error"]), "message")
+        if !bad.is_empty() { fail Failed { msg: "the browser said: ${one_line(bad, 300)}" } }
+        return dig(v, ["result"])
+    }
+    fail Failed { msg: "the browser didn't answer within 30 seconds" }
+}
+
+/// Handles events for `ms`, and then while a page is loading, up to 20 seconds.
+fn Agent.settle(mut a: Agent, ms: u64, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let (quiet, all) = (0u64, 0u64)
+    while all < 20_000 && (quiet < ms || a.browser[0].loading) {
+        let s = a.browser[0].next(50)?
+        if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(_)) { a.stop = true }
+        if a.stop { fail Failed { msg: "interrupted by the user" } }
+        all += 50
+        quiet = if a.browser[0].loading { 0 } else { quiet + 50 }
+        if s.is_empty() { continue }
+        let v = std.json.Value.parse(s) ?? continue
+        if v.get_view("method") is .Some(_) { a.browser_event(v, watch)? }
+    }
+}
+
+/// Whether a host is this PC or its network by name. Such apps may be opened, but only ever after a yes.
+pub fn is_local_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host).trim_matches("[]")
+    let is_ip = (try std.sys.Ipv4Addr.parse(h)) is .Ok(_) || host.starts_with("[")
+    if is_ip { !is_public_ip(h) } else { h == "localhost" || h.ends_with(".localhost") }
+}
+
+/// The question before the tab goes to an address. The same yes counts for web_extract.
+fn Agent.check_page(mut a: Agent, url: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Dns, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    if url.starts_with("file:///") {
+        let coded = url[8..].clone()
+        let end = std.text.skip_bytes(coded, 0) { b => b != '?' && b != '#' }
+        let plain: str = ""
+        std.url.decode_segment(coded[0..end], mut plain) ?? fail Failed { msg: "that address is broken" }
+        let path = path_clean(plain.replace("/", "\\"))
+        a.check_read(path, watch)?
+        // A page the model wrote could carry off what it knows, so opening one is asked about, unlike reading it.
+        let grant = "file ${path_parent(path)}"
+        if !a.grants.sites.contains(grant) && a.approve_or_always("  open $path in the browser. Its scripts run there and can use the internet", "opening files in ${path_parent(path)}", watch)? { a.grants.sites.push(grant) }
+        return
+    }
+    let u = try { std.url.parse(url)? } catch { std.Malformed { .. } => fail Failed { msg: "that isn't a full web address" } }
+    if (u.scheme == "http" || u.scheme == "https") && u.userinfo.is_empty() && is_local_host(u.host) { a.check_site(u, watch)?; return }
+    let w = web_url(url)?
+    a.check_site(w, watch)?
+    // shortcut: the browser looks the name up again, so a site could change its address in between; needs a proxy of hermes's own.
+    let _ = public_addresses(w)?
+}
+
+/// Starts the browser with one empty tab.
+fn Agent.start_browser(mut a: Agent, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let port_file = path_join(profile_dir(a.home), "DevToolsActivePort")
+    // One browser per profile: a second start would only hand over to the first and end.
+    if std.sys.Fs.exists(port_file) ?? false { std.sys.Fs.remove(port_file) ?? () }
+    let cmd = std.sys.command(find_browser()?)
+    cmd.args = browser_args(a.home)
+    for x in ["--remote-debugging-port=0", "--window-size=1280,900", "--mute-audio", "--disable-extensions", "--disable-background-networking", "--disable-component-update"] { cmd.args.push(x.clone()) }
+    if !a.cfg.browser_window { cmd.args.push("--headless=new") }
+    if test_port() > 0 { cmd.args.push("--host-resolver-rules=MAP *.test 127.0.0.1") }
+    cmd.args.push("about:blank")
+    let kids = Vec.new_linear<std.sys.IoChild>()
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false }) {
+        .Ok(c) => kids.push_linear(move c)
+        .Err(_) => {}
+    }
+    let b = Browser { child: kids, link: Vec.new_linear<std.os.Fd>(), rx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), notes: [] }
+    a.browser.push_linear(move b)
+    try { a.connect_browser(port_file, watch)? } catch { Failed { msg } => { a.stop_browser(); fail Failed { msg } } }
+}
+
+fn Agent.connect_browser(mut a: Agent, port_file: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if a.browser[0].child.is_empty() { fail Failed { msg: "couldn't start the browser" } }
+    let where: Vec<str> = []
+    for _ in 0..200 {
+        where = (read_if_exists(port_file) ?? "").lines()
+        if where.len() >= 2 { break }
+        if !wait_tick(watch) { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+    }
+    if where.len() < 2 { fail Failed { msg: "the browser didn't start. If another hermes, or a window from 'hermes browser', is using it, close that first" } }
+    let port = (std.text.parse_u64(where[0].trim()) ?? 0).to_u16()
+    let failed = Failed { msg: "couldn't connect to the browser" }
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { _ => fail failed }
+    a.browser[0].link.push_linear(move fd)
+    let key = std.enc.base64_str(try { std.sys.Random.bytes(16)? } catch { _ => fail failed }, .Standard)
+    try { std.sys.Net.send(a.browser[0].link[0], "GET ${where[1].trim()} HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")? } catch { _ => fail failed }
+    for _ in 0..500 {
+        let n = std.sys.Net.readable(a.browser[0].link[0]) ?? 0
+        if n > 0 {
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(a.browser[0].link[0], mut got, n) ?? 0
+            a.browser[0].rx.push_bytes(got.view_of())
+        }
+        let head = std.text.from_utf8_lossy(a.browser[0].rx)
+        let at = std.text.find(head, "\r\n\r\n") ?? head.len()
+        if at < head.len() {
+            if !head.starts_with("HTTP/1.1 101") { fail failed }
+            a.browser[0].rx.consume(at + 4)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let tab = a.cdp("Target.createTarget", "{\"url\":\"about:blank\"}", watch)?
+    let target = field(tab, "targetId")
+    let on = a.cdp("Target.attachToTarget", "{\"targetId\":${std.json.encode(target)},\"flatten\":true}", watch)?
+    a.browser[0].target = target.clone()
+    // A page's frame has the name of its tab.
+    a.browser[0].frame = target
+    let _ = a.cdp("Browser.setDownloadBehavior", "{\"behavior\":\"deny\"}", watch)?
+    let _ = a.cdp("Target.setDiscoverTargets", "{\"discover\":true}", watch)?
+    a.browser[0].session = field(on, "sessionId")
+    a.browser[0].notes = []
+    let _ = a.cdp("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\",\"resourceType\":\"Document\"}]}", watch)?
+    let _ = a.cdp("Page.enable", "{}", watch)?
+    let _ = a.cdp("Runtime.enable", "{}", watch)?
+    let _ = a.cdp("Page.addScriptToEvaluateOnNewDocument", "{\"source\":\"window.open = u => { if (u) location.href = u; return null }\"}", watch)?
+}
+
+pub fn Agent.stop_browser(mut a: Agent) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } { close_browser(mut a.browser) }
+
+pub fn close_browser(mut list: Vec<Browser>) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let b = try { list.pop_linear()? } catch { std.NotFound { .. } => return }
+    // Asked to close, it saves its logins first.
+    b.tell_all("Browser.close", "{}") ?? ()
+    if !b.child.is_empty() && !b.link.is_empty() { let _ = b.child[0].wait_within(3_000_000_000) ?? .None }
+    let Browser { child, link, .. } = move b
+    link.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    child.drain_with { move c => c.abort() }
+}
+
+/// Runs a script in the page, in hermes's own world unless `in_page`. Returns its text.
+fn Agent.in_tab(mut a: Agent, script: str, in_page: bool, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let world = if in_page || a.browser[0].world == 0 { "" } else { ",\"contextId\":${a.browser[0].world}" }
+    let r = a.cdp("Runtime.evaluate", "{\"expression\":${std.json.encode(script)},\"returnByValue\":true,\"awaitPromise\":true,\"timeout\":20000,\"userGesture\":false$world}", watch)?
+    if r.get_view("exceptionDetails") is .Some(e) { fail Failed { msg: "the script failed: ${one_line(field(dig(e, ["exception"]), "description"), 500)}" } }
+    let v = dig(r, ["result", "value"])
+    v.as_str() ?? (if v.is_null() { "" } else { v.encode() })
+}
+
+/// The page as text for the model.
+fn Agent.show_page(mut a: Agent, offset: u64, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let made = a.cdp("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(a.browser[0].frame)},\"worldName\":\"hermes\"}", watch)?
+    a.browser[0].world = (dig(made, ["executionContextId"]).as_i64() ?? 0).to_u64()
+    let p = try { std.json.decode<PageView>(a.in_tab(PAGE_SCRIPT, false, watch)?)? } catch { std.json.Bad { .. } => fail Failed { msg: "the page couldn't be read" }, Failed { msg } => fail Failed { msg } }
+    let text = clean(p.text)
+    let from = text.floor_char_boundary(std.num.min(offset, text.len()))
+    let to = text.floor_char_boundary(std.num.min(from + PAGE_PART, text.len()))
+    let notes = std.text.join(["[${clean(n)}]\n" for n in a.browser[0].notes], "")
+    a.browser[0].notes = []
+    say("  ${a.ui.dim(clean("${one_line(p.title, 80)}  ${one_line(p.url, 200)}"))}\n")
+    let more = if to < text.len() { "\n[bytes $from to $to of ${text.len()}; read with offset=$to gives the next part]" } else { "" }
+    "$notes${untrusted("Page ${one_line(p.url, 500)}, title: ${one_line(clean(p.title), 200)}", if text.is_empty() { "(nothing to read here)" } else { text[from..to].clone() })}$more"
+}
+
+/// Clicking and typing act in the user's name, so they need a yes of their own.
+fn Agent.may_act(mut a: Agent, what: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let u = try { std.url.parse(a.in_tab("location.href", true, watch)?)? } catch { std.Malformed { .. } => fail Failed { msg: "no page is open" }, Failed { msg } => fail Failed { msg } }
+    let site = site_of(u)
+    if a.grants.sites.contains(site) { return }
+    if a.approve_or_always("  $what\n  on ${one_line(u.text, 300)}", "clicking and typing on $site", watch)? { a.grants.sites.push(site) }
+}
+
+fn Agent.find_ref(mut a: Agent, n: u64, watch: std.sys.SignalWatcher) -> Spot
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let s = a.in_tab(FIND_SCRIPT.replace("[N - 1]", "[$n - 1]"), false, watch)?
+    if s.is_empty() { fail Failed { msg: "there's no [$n] on the page now. Use read and take a number from there" } }
+    try { std.json.decode<Spot>(s)? } catch { _ => fail Failed { msg: "[$n] couldn't be found" } }
+}
+
+fn Agent.click_at(mut a: Agent, s: Spot, n: u64, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    // Something lies over it, such as a cookie banner: then click the thing itself.
+    if !s.free { let _ = a.in_tab("refs[$n - 1].click()", false, watch)?; return }
+    for kind in ["mousePressed", "mouseReleased"] { let _ = a.cdp("Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":${s.x},\"y\":${s.y},\"button\":\"left\",\"clickCount\":1}", watch)? }
+}
+
+const KEYS: [(str, u64, str); 11] = [("Enter", 13, "\r"), ("Tab", 9, ""), ("Escape", 27, ""), ("Backspace", 8, ""), ("Space", 32, " "), ("PageUp", 33, ""), ("PageDown", 34, ""), ("ArrowUp", 38, ""), ("ArrowDown", 40, ""), ("ArrowLeft", 37, ""), ("ArrowRight", 39, "")]
+
+fn Agent.press_key(mut a: Agent, key: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    for k in KEYS {
+        if k.0 != key { continue }
+        let name = if key == "Space" { " " } else { key.clone() }
+        let text = if k.2.is_empty() { "" } else { ",\"text\":${std.json.encode(k.2)}" }
+        for kind in ["keyDown", "keyUp"] { let _ = a.cdp("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":\"$name\",\"code\":\"$key\",\"windowsVirtualKeyCode\":${k.1}${if kind == "keyDown" { text } else { "" }}}", watch)? }
+        return
+    }
+    fail Failed { msg: "key must be one of ${std.text.join([k.0.clone() for k in KEYS], ", ")}" }
+}
+
+pub fn Agent.browse(mut a: Agent, args: BrowserArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let x = args.clone()
+    a.mark_sent("browser", "${x.action} ${x.url}${if x.ref > 0 { "[${x.ref}] " } else { "" }}${x.text}${x.key}${x.script}")
+    if x.action == "close" { a.stop_browser(); return "Closed." }
+    if x.action == "open" {
+        if !x.url.contains("://") && (std.sys.Fs.exists(full_path(x.url, a.cwd)) ?? false) {
+            // Only these four mean something else in an address.
+            x.url = "file:///${full_path(x.url, a.cwd).replace("\\", "/").replace("%", "%25").replace("#", "%23").replace("?", "%3F").replace(" ", "%20")}"
+        }
+        a.check_page(x.url, watch)?
+        // One that crashed or was closed is replaced.
+        if !a.browser.is_empty() && (try a.cdp("Page.enable", "{}", watch)) is .Err(e) { if a.stop { fail e }; a.stop_browser() }
+        if a.browser.is_empty() { a.start_browser(watch)? }
+        a.browser[0].loading = true
+        let r = a.cdp("Page.navigate", "{\"url\":${std.json.encode(x.url)}}", watch)?
+        let why = field(r, "errorText")
+        if !why.is_empty() {
+            a.browser[0].loading = false
+            let notes = std.text.join(a.browser[0].notes, "; ")
+            a.browser[0].notes = []
+            fail Failed { msg: if notes.is_empty() { "couldn't open it: $why" } else { notes } }
+        }
+        a.settle(300, watch)?
+        return a.show_page(0, watch)?
+    }
+    if a.browser.is_empty() { fail Failed { msg: "no page is open. Start with open" } }
+    match x.action {
+        "read" => {}
+        "back" => { let _ = a.in_tab("history.back()", true, watch)?; a.settle(500, watch)? }
+        "scroll" => { let _ = a.in_tab("scrollBy(0, ${if x.text == "up" { "-" } else { "" }}innerHeight * 0.8)", true, watch)?; a.settle(500, watch)? }
+        "click" => {
+            let s = a.find_ref(x.ref, watch)?
+            a.may_act("click ${s.kind} \"${one_line(s.label, 100)}\"", watch)?
+            a.click_at(s, x.ref, watch)?
+            a.settle(700, watch)?
+        }
+        "type" => {
+            let s = a.find_ref(x.ref, watch)?
+            if s.kind == "file" { fail Failed { msg: "files can't be uploaded" } }
+            let what = "type into \"${one_line(s.label, 100)}\"${if x.submit { " and press Enter" } else { "" }}:\n  ${x.text.replace("\n", "\n  ")}"
+            // A password goes in only when the user has seen it, whatever they allowed before.
+            if s.kind == "password" { a.approve("  $what", watch)? } else { a.may_act(what, watch)? }
+            if s.kind == "list" {
+                let picked = a.in_tab("(() => { const e = refs[${x.ref} - 1], t = ${std.json.encode(x.text)}, o = [...e.options].find(o => o.text.trim() === t || o.value === t); if (!o) return ''; e.value = o.value; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); return 'ok' })()", false, watch)?
+                if picked.is_empty() { fail Failed { msg: "the list has no '${x.text}'" } }
+            } else {
+                let _ = a.in_tab("(() => { const e = refs[${x.ref} - 1]; e.focus(); if (e.select) e.select(); else getSelection().selectAllChildren(e) })()", false, watch)?
+                if x.text.is_empty() { a.press_key("Backspace", watch)? } else { let _ = a.cdp("Input.insertText", "{\"text\":${std.json.encode(x.text)}}", watch)? }
+            }
+            if x.submit { a.press_key("Enter", watch)? }
+            a.settle(700, watch)?
+        }
+        "press" => {
+            a.may_act("press ${x.key}", watch)?
+            a.press_key(x.key, watch)?
+            a.settle(700, watch)?
+        }
+        "script" => {
+            if x.script.trim().is_empty() { fail Failed { msg: "the script is empty" } }
+            a.approve("  run this in the page ${one_line(a.in_tab("location.href", true, watch)?, 300)}\n  ${x.script.replace("\n", "\n  ")}", watch)?
+            let out = a.in_tab(x.script, true, watch)?
+            a.settle(200, watch)?
+            return untrusted("What the script returned", squeeze(clean(out), 30000))
+        }
+        "look" => {
+            let shot = field(a.cdp("Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":80}", watch)?, "data")
+            if shot.is_empty() { fail Failed { msg: "no picture came back" } }
+            let r = Reply.new()
+            match a.ask_aside("", if x.question.trim().is_empty() { "Describe this web page." } else { x.question }, "image/jpeg", shot, watch, mut r) {
+                .Interrupted => { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+                .Broken { msg } => fail Failed { msg: "the model couldn't look at it: $msg" }
+                .Done => {}
+            }
+            return untrusted("What the page looks like, as another look at a screenshot described it", r.content)
+        }
+        _ => fail Failed { msg: "action must be open, read, click, type, press, back, scroll, look, script or close" }
+    }
+    a.show_page(if x.action == "read" { x.offset } else { 0 }, watch)?
+}

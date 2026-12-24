@@ -240,8 +240,10 @@ pub fn Agent.show_mcp(mut a: Agent, watch: std.sys.SignalWatcher) needs { std.sy
 }
 
 /// Ends everything a chat started.
-pub fn close_agent(move a: Agent) needs { std.sys.Process, std.sys.Clock } {
-    let Agent { mcp, .. } = move a
+pub fn close_agent(move a: Agent) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let Agent { mcp, browser, .. } = move a
+    close_browser(mut browser)
+    Vec.drain_with(move browser) { move b => let Browser { child, link, .. } = move b; link.drain_with { move fd => std.sys.Net.close_quiet(move fd) }; child.drain_with { move c => c.abort() } }
     stop_servers(mut mcp)
     mcp.drain_with { move s => let McpServer { child, .. } = move s; child.drain_with { move c => c.abort() } }
 }

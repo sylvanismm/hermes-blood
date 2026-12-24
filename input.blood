@@ -5,7 +5,7 @@ namespace hermes
 const PASTE_GAP_MS: u64 = 60
 
 /// Whether typed or pasted text is waiting that no read has returned yet.
-fn text_waiting() -> bool needs { ConsoleInput } {
+fn text_waiting() -> bool needs { ConsoleInput, std.sys.Env, std.sys.Process } {
     let seen = [std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }; 64]
     let got: u32 = 0
     if ConsoleInput.peek(ConsoleInput.get_std_handle(-10), mut seen, 64, mut got) == 0 { return false }
@@ -15,7 +15,7 @@ fn text_waiting() -> bool needs { ConsoleInput } {
 }
 
 /// Whether more text follows right behind the last line, which no one types that fast.
-pub fn Input.more_follows(inp: Input) -> bool needs { std.sys.Stdio, std.sys.Clock, ConsoleInput } {
+pub fn Input.more_follows(inp: Input) -> bool needs { std.sys.Stdio, std.sys.Clock, ConsoleInput, std.sys.Env, std.sys.Process } {
     if !std.sys.Stdio.is_tty(0) { return false }
     if !inp.buf.is_empty() { return true }
     for _ in 0..PASTE_GAP_MS / 10 {
@@ -36,7 +36,7 @@ pub fn join_lines(lines: Vec<str>) -> str {
 
 /// One message: a line, a pasted block, or several lines where all but the last end in a backslash.
 // shortcut: lines typed ahead while a reply runs also arrive as one message; telling them from a paste needs a raw-mode editor.
-pub fn Input.message(mut inp: Input, ui: Ui, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock, ConsoleInput } {
+pub fn Input.message(mut inp: Input, ui: Ui, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock, ConsoleInput, std.sys.Env, std.sys.Process } {
     if !std.sys.Stdio.is_tty(0) { return inp.line(watch) }
     let lines: Vec<str> = []
     let open = false

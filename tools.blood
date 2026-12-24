@@ -84,12 +84,47 @@ pub struct Agent {
     pub refused: Vec<Want>
     /// Runs of scheduled jobs whose end the user has seen here.
     pub cron_told: Vec<str>
+    /// What /goal is after.
+    pub goal: str = ""
+    /// Set by /yolo: see `ask_user`.
+    pub yolo: bool = false
+    /// Files the user handed over by name, so they aren't asked about.
+    pub given: Vec<str>
+    /// Running /bg tasks: job id and the mark before the answer.
+    pub tasks: Vec<(str, str)>
+    /// The Telegram chat this session is held in.
+    pub phone: Option<Phone> = .None
+    /// Replies are read aloud.
+    pub speaks: bool = false
+    /// The open browser, if there is one.
+    pub browser: Vec<Browser>
 }
 
-/// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
+/// The tools offered to the model, as a JSON list.
 pub fn Agent.tool_list(a: Agent) -> str {
+    let all = a.all_tools()
+    if a.cfg.disabled_tools.is_empty() { return all }
+    let v = std.json.Value.parse(all) ?? return all
+    let kept: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(t) && !a.cfg.disabled_tools.contains(tool_name(t)) { kept.push(t.encode()) } }
+    if kept.is_empty() { "" } else { "[${std.text.join(kept, ",")}]" }
+}
+
+fn tool_name(t: std.json.Value) -> str { if t.get_view("function") is .Some(f) { field(f, "name") } else { "" } }
+
+pub fn tool_names(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(list) ?? return out
+    for i in 0..v.len() { if v.at_view(i) is .Some(t) { out.push(tool_name(t)) } }
+    out
+}
+
+/// Every tool there is, also those turned off. A feature adds its own definitions here.
+pub fn Agent.all_tools(a: Agent) -> str {
     let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL]
-    if !a.is_child { groups.push(DELEGATE_TOOLS.trim()); groups.push(CRON_TOOL.clone()) }
+    if !a.is_child { groups.push(DELEGATE_TOOLS.trim()); groups.push(CRON_TOOL.clone()); groups.push(CODE_TOOL.clone()); groups.push(BROWSER_TOOL.clone()) }
+    groups.push(SPEECH_TOOL.clone())
+    if a.cfg.image_model is .Some(_) { groups.push(IMAGE_TOOL.clone()) }
     for t in a.mcp_tools() { groups.push(t.clone()) }
     "[${std.text.join(groups, ",\n")}]"
 }
@@ -119,8 +154,11 @@ fn without_nulls(v: std.json.Value) -> std.json.Value {
 
 /// Runs one tool call and returns what the model sees. Failures are answers too.
 pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
-    let out = try { a.dispatch(name, raw, watch)? } catch {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    // Bad JSON goes to the hook as text; the tool itself refuses it.
+    let input = "\"tool_input\":${if is_json_object(raw) { raw } else { std.json.encode(raw) }}"
+    let why = if a.cfg.hooks.is_empty() { "" } else { a.run_hooks("pre_tool_call", name, input, watch).0 }
+    let out = try { if !why.is_empty() { fail Failed { msg: "a hook of the user's refused this $name call: $why" } }; a.dispatch(name, raw, watch)? } catch {
         Failed { msg } => {
             say("  ${a.ui.dim(clean(one_line(msg, 200)))}\n")
             "error: $msg"
@@ -129,6 +167,7 @@ pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWa
     // Secrets must not reach the chat or the session file, however a tool came across them.
     if a.key.len() >= 8 { out = out.replace(a.key, "[api key hidden]") }
     for s in a.secrets { out = out.replace(s, "[secret hidden]") }
+    if !a.cfg.hooks.is_empty() && !a.stop { let _ = a.run_hooks("post_tool_call", name, "$input,\"extra\":{\"result\":${std.json.encode(out)}}", watch) }
     out
 }
 
@@ -137,19 +176,27 @@ fn Agent.mark(a: Agent, name: str, detail: str) needs { std.sys.Stdio } {
 }
 
 /// Asks for a yes. Shows all of `what`, with anything invisible made visible.
-fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     let _ = a.approve_or_always(what, "", watch)?
 }
 
 /// The same, also offering to stop asking about `always` this session. True when the user takes that.
-fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     a.ask_user(what, always, "", watch)? is .Session
 }
 
 /// A yes, and for how long. `.Saved` is only offered with `forever`, which says what saving it would mean.
-fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "this needs the user's approval, and nobody can be asked in this mode. Not done." } }
+    // Only what an answer could cover for longer: secrets, .git and hermes's own folder offer none.
+    if a.yolo && (!always.is_empty() || !forever.is_empty()) && !is_ruinous(what) { return .Once }
     let choices = "[y/N${if always.is_empty() { "" } else { ", a = always this session: ${reveal(always)}" }}${if forever.is_empty() { "" } else { ", s = save it: ${reveal(forever)}" }}]"
+    if a.phone is .Some(_) {
+        let yes = std.text.ascii_lower_str(a.ask_phone("${reveal(what)}\n\nAllow? Answer yes or no${if always.is_empty() { "" } else { ", or always for this session: ${reveal(always)}" }}", watch)?)
+        if yes == "y" || yes == "yes" { return .Once }
+        if !always.is_empty() && yes == "always" { return .Session }
+        fail Failed { msg: "the user didn't say yes but: $yes. Don't try another way around it." }
+    }
     let .Some(yes) = read_answer(a.ui, mut a.input, "${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim(choices)} ", watch)? else {
         a.stop = true
         fail Failed { msg: "interrupted by the user. Not done." }
@@ -160,7 +207,7 @@ fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std
     fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." }
 }
 
-fn Agent.check_read(mut a: Agent, path: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.check_read(mut a: Agent, path: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
     if !read_needs_ok(path, a.cwd, a.home) { return }
     let folder = grant_folder(path, a.home)
     if covers(a.grants.reads, folder) { return }
@@ -172,8 +219,9 @@ fn Agent.remember_file(mut a: Agent, path: str) needs { std.sys.Fs } {
 }
 
 fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob") { fail Failed { msg: "a subagent can't use $name" } }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob" || name == "execute_code" || name == "browser") { fail Failed { msg: "a subagent can't use $name" } }
+    if a.cfg.disabled_tools.contains(name) { fail Failed { msg: "the user turned $name off" } }
     match name {
         "read_file" => {
             let x = decode_args<ReadArgs>(raw)?
@@ -261,6 +309,10 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             for op in x.operations { if op.action == "delete" { a.approve("  delete the skill ${op.name}", watch)? } }
             manage_skills(a.home, x.operations)?
         }
+        "execute_code" => a.run_code(decode_args<CodeArgs>(raw)?, watch)?
+        "image_generate" => a.make_image(decode_args<ImageArgs>(raw)?, watch)?
+        "text_to_speech" => a.speech(decode_args<SpeechArgs>(raw)?, watch)?
+        "browser" => a.browse(decode_args<BrowserArgs>(raw)?, watch)?
         "cronjob" => a.cronjob(decode_args<CronArgs>(raw)?, watch)?
         "web_search" => a.web_search(decode_args<WebSearchArgs>(raw)?, watch)?
         "web_extract" => a.web_extract(decode_args<ExtractArgs>(raw)?, watch)?
@@ -301,10 +353,17 @@ pub fn show_todos(list: Vec<Todo>) -> str {
     out
 }
 
-fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "nobody can be asked in this mode. Decide yourself, or say what you'd need to know." } }
     let out: str = ""
     for q in x.questions {
+        if a.phone is .Some(_) {
+            let list = std.text.join(["\n${i + 1}. ${q.choices[i]}" for i in 0..q.choices.len()], "")
+            let said = a.ask_phone("${q.question}$list", watch)?
+            let n = std.text.parse_u64(said) ?? 0
+            out.push("Q: ${q.question}\nA: ${if n >= 1 && n <= q.choices.len() { q.choices[n - 1].clone() } else { said }}\n")
+            continue
+        }
         say("${a.ui.red("?")} ${a.ui.white(clean(q.question))}\n")
         for i in 0..q.choices.len() { say("  ${i + 1}. ${clean(q.choices[i])}\n") }
         if !q.choices.is_empty() { say(a.ui.dim(if q.multi_select { "  numbers, or your own words\n" } else { "  a number, or your own words\n" })) }

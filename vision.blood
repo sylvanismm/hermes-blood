@@ -32,7 +32,7 @@ pub fn Agent.look_at(mut a: Agent, x: VisionArgs, watch: std.sys.SignalWatcher) 
     needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let path = full_path(x.image_path.trim_matches("\""), a.cwd)
     if x.question.trim().is_empty() { fail Failed { msg: "the question is empty" } }
-    if read_needs_ok(path, a.cwd, a.home) { a.approve("  send $path to the model", watch)? }
+    if !a.given.contains(path) && read_needs_ok(path, a.cwd, a.home) { a.approve("  send $path to the model", watch)? }
     let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_IMAGE)? } catch {
         std.sys.IoError { kind: .Invalid, .. } => fail Failed { msg: "$path isn't a file, or is over 5 MB" },
         std.sys.IoError { kind, path: p } => fail Failed { msg: io_text(std.sys.IoError { kind, path: p }) },

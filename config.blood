@@ -20,6 +20,22 @@ pub struct Config {
     pub provider: str = ""
     /// What to try, in order, when the current model fails.
     @std.Json(omit_empty: true) pub fallbacks: Vec<Fallback> = []
+    /// The voice picked with /personality, and the user's own ones by name.
+    @std.Json(omit_empty: true) pub personality: str = ""
+    @std.Json(omit_empty: true) pub personalities: Map<str, str> = Map.new()
+    /// How long the model may think, such as "high". Empty leaves it to the model.
+    @std.Json(omit_empty: true) pub reasoning: str = ""
+    /// Commands of the user's own around tool calls and turns, by event.
+    @std.Json(omit_empty: true) pub hooks: Map<str, Vec<Hook>> = Map.new()
+    /// The models /moa asks for advice.
+    @std.Json(omit_empty: true) pub advisors: Vec<Fallback> = []
+    /// What makes pictures, and what writes down speech.
+    @std.Json(omit_empty: true) pub image_model: Option<Fallback> = .None
+    @std.Json(omit_empty: true) pub voice_model: Option<Fallback> = .None
+    /// Show the browser hermes drives.
+    pub browser_window: bool = false
+    /// Tools the model isn't offered.
+    @std.Json(omit_empty: true) pub disabled_tools: Vec<str> = []
     /// Kept as text, so saving the settings changes nothing in it.
     @std.Json(rename: "mcpServers", raw: true, omit_empty: true) pub mcp_servers: str = ""
 }

@@ -114,7 +114,10 @@ pub fn new_mark() -> str needs { std.sys.Random } fails { Failed } {
 
 /// For a new or another session: nothing carries over from this one.
 pub fn Agent.forget_shell(mut a: Agent) needs { std.sys.Process } {
+    a.yolo = false
+    a.goal = ""
+    a.given = []
     a.shell = Shell { env: [] }
-    a.grants = Grants { commands: [], reads: [], writes: [] }
+    a.grants = Grants { commands: [], reads: [], writes: [], sites: [] }
     a.jobs.clear(false)
 }

@@ -125,7 +125,7 @@ fn untrusted(what: str, text: str) -> str needs { std.sys.Random } {
 }
 
 /// Asks before a site is contacted for the first time in this session.
-fn Agent.check_site(mut a: Agent, u: std.url.Url, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.check_site(mut a: Agent, u: std.url.Url, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     let site = site_of(u)
     if a.web_ok.contains(site) || a.cfg.web_hosts.any({ h => std.text.ascii_lower_str(h) == site }) { return }
     let want = Want { site: true, what: site.clone() }

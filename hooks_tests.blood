@@ -1,0 +1,14 @@
+namespace hermes
+
+test "a matcher covers the whole tool name" {
+    assert whole_match("write_file|patch", "patch") && whole_match("mcp__.*", "mcp__x") && whole_match("terminal", "terminal")
+    assert !whole_match("patch", "patch_all") && !whole_match("file|patch", "write_file") && !whole_match("x", "")
+}
+
+test "hooks are read in the original's format, and a typo is noticed" {
+    let c = std.json.decode<Config>("{\"model\":\"m\",\"hooks\":{\"pre_tool_call\":[{\"matcher\":\"terminal\",\"command\":\"x\"}],\"pre_tool\":[]}}")?
+    let h = c.hooks.get("pre_tool_call") ?? []
+    assert h.len() == 1 && h[0].timeout == 60 && h[0].matcher == "terminal"
+    let odd = unknown_hooks(c)
+    assert odd.len() == 1 && odd[0] == "pre_tool"
+}

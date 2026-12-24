@@ -1,0 +1,5 @@
+namespace hermes
+
+test "a reply is spoken without code and signs" {
+    assert spoken("# Title\n**Bold** and `x`\n```\nrm x\n```\n- end") == "Title\nBold and x\n- end"
+}

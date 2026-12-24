@@ -23,7 +23,7 @@ pub fn fit(s: str, width: u64) -> str {
 }
 
 /// Columns of the terminal.
-fn screen_width() -> u64 needs { ConsoleInput } {
+fn screen_width() -> u64 needs { ConsoleInput, std.sys.Env, std.sys.Process } {
     let info = [0u16; 11]
     // CONSOLE_SCREEN_BUFFER_INFO: size, cursor, attributes, then the window's left, top, right and bottom.
     if ConsoleInput.screen(ConsoleInput.get_std_handle(-11), mut info) == 0 { return 80 }
@@ -33,7 +33,7 @@ fn screen_width() -> u64 needs { ConsoleInput } {
 
 /// Whether a key is down that the line editor should get. Everything else at the front of the queue is thrown
 /// away: there the queue only grows, and a full one would hide the next key.
-fn key_waiting() -> bool needs { ConsoleInput } {
+fn key_waiting() -> bool needs { ConsoleInput, std.sys.Env, std.sys.Process } {
     let seen = [std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }; 64]
     let got: u32 = 0
     let console = ConsoleInput.get_std_handle(-10)
@@ -72,14 +72,23 @@ fn box_rows(ui: Ui, home: str, jobs: Vec<CronJob>, cfg: Config, now: i64, width:
 }
 
 /// Asks for the next message. While nothing is typed, the box is kept up to date.
-pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
-    let ask = a.ui.red("❯ ")
+pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let ask = a.ui.red(if a.yolo { "yolo ❯ " } else { "❯ " })
+    for t in a.ended_tasks() { say("\n$t") }
     say("\n$ask")
     let height: u64 = 0
     let shown: str = ""
     let ended: Vec<str> = []
     // From here on nothing may read the console until a key is down: Windows shows what was typed once a read starts.
     while a.input.buf.is_empty() && std.sys.Stdio.is_tty(0) {
+        let texts = a.ended_tasks()
+        if !texts.is_empty() {
+            say(if height > 0 { "\r\u{1b}[${height}A\u{1b}[J" } else { "\r\u{1b}[J" })
+            for t in texts { say("$t\n") }
+            say(ask)
+            shown = ""
+            height = 0
+        }
         let now = unix_now()
         let mine = [j.clone() for j in load_cron(a.home) ?? [] if j.chat == a.id]
         let told = a.cron_told.clone()
@@ -106,7 +115,7 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
             height = if rows.is_empty() { 0 } else { rows.len() + 2 }
         }
         let more = mine.any({ j => j.is_busy(cfg, now) || (j.next > 0 && !j.paused) })
-        if !more || !a.ui.color { break }
+        if (!more && a.tasks.is_empty()) || !a.ui.color { break }
         let typed = false
         for _ in 0..20 {
             if key_waiting() { typed = true; break }

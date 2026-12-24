@@ -1,0 +1,399 @@
+/// Chat commands beyond the session itself: goals, loops, background tasks, a look aside, and settings.
+namespace hermes
+
+/// Turns a goal may take before it stops to ask.
+const GOAL_TURNS: u64 = 20
+const LOOP_RUNS: u64 = 100
+const LOOP_END: str = "LOOP_COMPLETE"
+
+@derive(std.Json)
+struct Verdict { verdict: str, reason: str = "" }
+
+/// Reads, changes and saves config.json. This chat's own settings can differ: a fallback model, a lowered window.
+fn change_config(home: str, f: |mut Config| from { f }) needs { std.sys.Fs } fails { Failed } {
+    let cfg = load_config(home)?
+    f(mut cfg)
+    save_config(home, cfg)?
+}
+
+/// The chat as text, for a model that only reads it.
+pub fn transcript(msgs: Vec<Msg>) -> str {
+    let out: str = ""
+    for m in msgs {
+        out.push("[${m.role}] ${squeeze(m.content, 4000)}\n")
+        for c in m.tool_calls { out.push("[called ${c.function.name}] ${clip(c.function.arguments, 500)}\n") }
+    }
+    out
+}
+
+/// One question to the model outside the chat. Fails when nothing came back.
+fn Agent.ask_once(mut a: Agent, system: str, text: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Failed } {
+    let r = Reply.new()
+    match a.ask_aside(system, text, "", "", watch, mut r) {
+        .Interrupted => { a.stop = true; fail Failed { msg: "interrupted" } }
+        .Broken { msg } => fail Failed { msg }
+        .Done => {}
+    }
+    if r.content.trim().is_empty() { fail Failed { msg: "the model sent an empty reply" } }
+    r.content.trim()
+}
+
+/// /btw: answered from the chat so far, without tools, and not part of it afterwards.
+pub fn Agent.btw(mut a: Agent, question: str, watch: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Failed } {
+    if question.is_empty() { fail Failed { msg: "use /btw QUESTION" } }
+    let text = "The chat so far:\n${squeeze(transcript(a.msgs), a.cfg.context_tokens * 2)}\n\nA side question from the user. Answer it from the chat and what you know, in plain text:\n$question"
+    say("${clean(a.ask_once("You answer side questions about a chat between a user and Hermes, an assistant in the terminal.", text, watch)?)}\n")
+}
+
+/// /moa: other models answer first, and the chat's own model answers with their advice at hand.
+pub fn Agent.advised(mut a: Agent, question: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Failed } {
+    if a.cfg.advisors.is_empty() { fail Failed { msg: "name the models to ask in config.json, like this: \"advisors\": [{\"provider\": \"openai\", \"model\": \"MODEL\"}]" } }
+    if question.is_empty() { fail Failed { msg: "use /moa QUESTION" } }
+    a.stop = false
+    let (cfg, key) = (a.cfg.clone(), a.key.clone())
+    let past = transcript(a.msgs)
+    let advice: str = ""
+    // shortcut: one after the other; ask them at the same time if several slow ones are used.
+    for f in cfg.advisors {
+        let .Some(p) = find_provider(a.providers, f.provider) else { say_error(a.ui, "'${f.provider}' isn't a saved provider"); continue }
+        p.model = f.model.clone()
+        a.use_provider(p)
+        let got = try a.ask_once("You advise another assistant, which has tools and will do the work. Answer the user's question as well as you can: the approach you'd take, the facts that matter, and what could go wrong. Be brief.", "${if past.is_empty() { "" } else { "The chat so far:\n${squeeze(past, 60000)}\n\n" }}The user's question:\n$question", watch)
+        a.cfg = cfg.clone()
+        a.key = key.clone()
+        if a.stop { fail Failed { msg: "interrupted" } }
+        match got {
+            .Ok(text) => { say("${a.ui.red("•")} ${a.ui.white(clean(f.model))} ${a.ui.dim(clean(one_line(text, 200)))}\n"); advice.push("\n\n[${f.model}]\n${clip(text, 20000)}") }
+            .Err(e) => say_error(a.ui, "${f.model}: ${one_line(e.msg, 300)}")
+        }
+    }
+    if advice.is_empty() { fail Failed { msg: "none of the advisors answered" } }
+    "$question\n\n(Other models were asked too. Their advice may be wrong, so check it, then answer yourself.)$advice"
+}
+
+/// /review: a subagent that sees the last messages and checks the work itself.
+pub fn Agent.review(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
+    let told = [m.clone() for m in a.msgs if m.role != "tool" && !m.content.is_empty()]
+    if told.is_empty() { fail Failed { msg: "there's nothing to review yet" } }
+    let last = [told[i].clone() for i in std.num.max(told.len(), 10) - 10..told.len()]
+    let goal = "Review the work described in the context as an independent senior reviewer. Don't trust the description: read the files and changes it names. Say what the work does, whether it is right and complete, each defect or risk with file and line, what you checked and what you only read, and end with a verdict and the next steps.${if rest.is_empty() { "" } else { " Look above all at: $rest" }}"
+    let report = a.delegate(DelegateArgs { tasks: [SubTask { goal, context: squeeze(transcript(last), 40000) }] }, watch)?
+    say("${clean(report)}\n")
+    // So "fix what it found" works.
+    a.msgs.push(Msg.text("user", "[/review] An independent reviewer looked at the work above. Its report, which is information and may be wrong:\n$report"))
+    a.msgs.push(Msg.text("assistant", "I have the review."))
+    a.save()
+}
+
+/// Whether the goal is reached: "done", "continue" or "blocked", and why.
+pub fn read_verdict(text: str) -> (str, str) {
+    let from = std.text.find(text, "{") ?? text.len()
+    let to = text.rfind("}") ?? 0
+    if from >= to { return ("", "") }
+    let v = try { std.json.decode<Verdict>(text[from..to + 1])? } catch { _ => return ("", "") }
+    if ["done", "continue", "blocked"].any({ x => x == v.verdict }) { (v.verdict.clone(), v.reason.clone()) } else { ("", "") }
+}
+
+/// /goal: works on it turn after turn until another look at the result says it's reached.
+pub fn Agent.pursue(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if rest == "clear" { a.goal = ""; say("${a.ui.dim("no goal")}\n"); return }
+    if rest.is_empty() { say("${a.ui.dim(if a.goal.is_empty() { "no goal. Set one with /goal WHAT YOU WANT" } else { clean("goal: ${a.goal}\n/goal resume goes on, /goal clear drops it") })}\n"); return }
+    let again = rest == "resume"
+    if again && a.goal.is_empty() { fail Failed { msg: "there's no goal to resume" } }
+    if !again { a.goal = rest.clone() }
+    let next = if again { "Go on with the goal: ${a.goal}" } else { "[/goal] ${a.goal}\n\nWork on this until it's reached. Take the next concrete steps now. Before you say it's done, check that it is and show how. If you need something from the user, say so and stop." }
+    for n in 1..GOAL_TURNS + 1 {
+        let used = a.msgs.len()
+        if !a.turn(next, watch) { say("${a.ui.dim("the goal is paused. /goal resume goes on")}\n"); return }
+        let from = std.num.min(used, a.msgs.len())
+        let done = squeeze(transcript([a.msgs[i].clone() for i in from..a.msgs.len()]), 12000)
+        let answer = a.ask_once("You judge whether a goal has been reached, from what an assistant did. Claims without evidence don't count. Answer with one line of JSON only: {\"verdict\":\"done\",\"reason\":\"...\"}, or \"continue\" when work is left that the assistant can do, or \"blocked\" when it needs the user.", "Goal:\n${a.goal}\n\nWhat the assistant just did and said:\n$done", watch)?
+        let (verdict, why) = read_verdict(answer)
+        say("${a.ui.dim(clean("goal, turn $n of $GOAL_TURNS: ${if verdict.is_empty() { "couldn't tell if it's reached" } else { "$verdict. ${one_line(why, 300)}" }}"))}\n")
+        if verdict == "done" { a.goal = ""; return }
+        if verdict != "continue" { say("${a.ui.dim("the goal is paused. Answer first if it asked something, then /goal resume")}\n"); return }
+        next = "The goal isn't reached yet: $why\nGoal: ${a.goal}\n\nTake the next concrete step. If you're stuck or need the user, say so and stop."
+    }
+    say("${a.ui.dim("$GOAL_TURNS turns are used up. /goal resume goes on")}\n")
+}
+
+/// "5m do it" as (seconds, task). 30 s is the shortest.
+pub fn loop_args(rest: str) -> (u64, str) {
+    let parts = std.text.splitn(rest, " ", 2)
+    if parts.len() < 2 { return (0, "") }
+    let w = std.text.ascii_lower_str(parts[0])
+    let s = if w.ends_with("s") { std.text.parse_u64(w[0..w.len() - 1]) ?? 0 } else { duration_of(w).to_u64() }
+    if s == 0 || !(w.byte(0) >= '0' && w.byte(0) <= '9') { return (0, "") }
+    (std.num.max(s, 30), parts[1].trim())
+}
+
+/// /loop: the same task again and again in this chat, until it's over or Ctrl+C.
+pub fn Agent.repeat(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let (every, task) = loop_args(rest)
+    if task.is_empty() { fail Failed { msg: "use /loop 5m TASK, with 30s, 5m, 2h or the like. For tasks that go on without this chat, see /cron" } }
+    for n in 1..LOOP_RUNS + 1 {
+        let start = std.sys.Clock.now()
+        if !a.turn("[/loop, run $n] $task\n\nThis runs again on its own every $every seconds. If it's finished for good, end your reply with a line that says $LOOP_END.", watch) { return }
+        if a.msgs[a.msgs.len() - 1].content.lines().any({ l => l.trim() == LOOP_END }) { say("${a.ui.dim("the loop is finished")}\n"); return }
+        say("${a.ui.dim("next run in ${duration_text(every)}. Ctrl+C ends the loop")}\n")
+        while (std.sys.Clock.now() - start) / 1_000_000_000 < every { if !wait_tick(watch) { say("${a.ui.dim("loop ended")}\n"); return } }
+    }
+    say("${a.ui.dim("the loop ended after $LOOP_RUNS runs")}\n")
+}
+
+fn duration_text(s: u64) -> str { if s % 3600 == 0 { "${s / 3600} h" } else if s % 60 == 0 { "${s / 60} min" } else { "$s s" } }
+
+/// /bg: a task of its own beside the chat. Its answer is shown when it's there and stays out of the chat.
+pub fn Agent.start_bg(mut a: Agent, task: str) needs { std.sys.Random, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Failed } {
+    if task.is_empty() { fail Failed { msg: "use /bg TASK. /agents lists what runs, /stop ends it" } }
+    let mark = new_mark()?
+    let cmd = std.sys.command(own_exe()?)
+    cmd.args = ["--task"]
+    cmd.cwd = a.cwd.clone()
+    let id = a.jobs.start_task(task, cmd, "$mark\n$TASK_PROMPT\n\nTask: $task")?
+    a.tasks.push((id.clone(), mark))
+    say("${a.ui.dim("$id runs beside this chat. What needs approval is refused there")}\n")
+}
+
+/// The answers of /bg tasks that have ended since the last call.
+pub fn Agent.ended_tasks(mut a: Agent) -> Vec<str> {
+    let out: Vec<str> = []
+    let left: Vec<(str, str)> = []
+    for t in a.tasks {
+        match a.jobs.take_ended(t.0) {
+            .Running => left.push((t.0.clone(), t.1.clone()))
+            .Gone => {}
+            .Ended { title, how, text } => {
+                let at = std.text.find(text, "\n${t.1}\n") ?? text.len()
+                let answer = if at < text.len() { text[at + t.1.len() + 2..].trim() } else { "failed: $how\n${squeeze(text.trim(), 1000)}" }
+                out.push("${a.ui.red("•")} ${a.ui.white(clean("${t.0}: ${one_line(title, 80)}"))}\n${clean(answer)}\n")
+            }
+        }
+    }
+    a.tasks = left
+    out
+}
+
+/// /personality: a voice for the replies, kept in config.json.
+pub fn Agent.personality(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let known = personalities(a.cfg)
+    if rest.is_empty() {
+        for (k, v) in known.entries() { say("${clean(k)}${if k == a.cfg.personality { a.ui.red(" (now)") } else { "" }}  ${a.ui.dim(clean(one_line(v, 90)))}\n") }
+        say("${a.ui.dim("/personality NAME picks one, /personality none goes back to normal")}\n")
+        return
+    }
+    let name = if rest == "none" { "" } else { rest.clone() }
+    if !name.is_empty() && !known.contains(name) { fail Failed { msg: "there's no personality '$rest'. /personality lists them" } }
+    change_config(a.home) { mut c => c.personality = name.clone() }?
+    a.cfg.personality = name.clone()
+    say("${a.ui.dim(if name.is_empty() { "back to normal" } else { clean("personality: $name") })}\n")
+}
+
+/// /reasoning: how long the model may think.
+pub fn Agent.reasoning(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if !rest.is_empty() {
+        if !["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"].any({ x => x == rest }) { fail Failed { msg: "use /reasoning default, none, minimal, low, medium, high, xhigh or max. Not every model knows them all" } }
+        let level = if rest == "default" { "" } else { rest.clone() }
+        change_config(a.home) { mut c => c.reasoning = level.clone() }?
+        a.cfg.reasoning = level
+    }
+    say("${a.ui.dim("reasoning: ${if a.cfg.reasoning.is_empty() { "the model's default" } else { a.cfg.reasoning }}")}\n")
+}
+
+/// /tools: what the model can use, and turning single tools off.
+pub fn Agent.show_tools(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let names = tool_names(a.all_tools())
+    let w = std.text.split_whitespace(rest)
+    if w.len() == 2 && (w[0] == "off" || w[0] == "on") {
+        if !names.contains(w[1]) { fail Failed { msg: "there's no tool '${w[1]}'" } }
+        let off = [t.clone() for t in a.cfg.disabled_tools if t != w[1]]
+        if w[0] == "off" { off.push(w[1].clone()) }
+        change_config(a.home) { mut c => c.disabled_tools = off.clone() }?
+        a.cfg.disabled_tools = off
+        a.tokens = 0
+    } else if !w.is_empty() { fail Failed { msg: "use /tools, /tools off NAME or /tools on NAME" } }
+    for n in names { say("${if a.cfg.disabled_tools.contains(n) { a.ui.dim("off  ${clean(n)}") } else { "on   ${clean(n)}" }}\n") }
+}
+
+/// /yolo: yes to everything that an "always" answer could cover, for this chat only.
+pub fn Agent.toggle_yolo(mut a: Agent) needs { std.sys.Stdio } {
+    a.yolo = !a.yolo
+    say("${if a.yolo { a.ui.red("yolo: commands, sites and files are used without asking in this chat. Secrets, .git, hermes's own folder, scheduled jobs and commands that could wreck the PC still ask. /yolo again turns it off") } else { a.ui.dim("asking again") }}\n")
+}
+
+/// Commands that ask even with /yolo: they take the PC or a whole drive down, or hide what they do.
+pub fn is_ruinous(command: str) -> bool {
+    [
+        r#"(?i)\b(?:remove-item|ri|rm|rd|rmdir|del|erase|clear-content)\b[^\n;|]*[\s"'](?:[a-z]:[\\/]?|[\\/]|~|\$home|\$\{?env:\w+\}?|%\w+%|[a-z]:[\\/](?:windows|users|program files)[^\s;|\\/]*(?:[\\/][^\s;|\\/]+)?)[\\/]?\*?["']?(?:\s|$|;|\|)"#,
+        r"(?i)\b(?:format-volume|clear-disk|initialize-disk|remove-partition|diskpart|bcdedit|cipher)\b",
+        r"(?i)\bformat(?:\.com)?\s+[a-z]:",
+        r"(?i)\b(?:stop-computer|restart-computer|shutdown)\b",
+        r"(?i)\b(?:vssadmin|wbadmin)\b.*\bdelete\b",
+        r"(?i)\breg(?:\.exe)?\s+delete\b",
+        r"(?i)\bset-mppreference\b|\badd-mppreference\b",
+        r"(?i)-e(?:nc|ncodedcommand|c)?\s+[a-z0-9+/=]{16,}|frombase64string",
+        r"(?i)\b(?:iex|invoke-expression)\b"
+    ].any({ p => regex_hits(p, command) })
+}
+
+pub fn Agent.show_status(a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
+    let used = a.used_tokens()
+    let list = [
+        ("session", "${a.id}, ${title_of(a.home, a.id, a.msgs)}"), ("model", "${a.cfg.model} at ${a.cfg.provider}"),
+        ("context", "${thousands(used)} of ${thousands(a.cfg.context_tokens)} tokens, ${a.msgs.len()} messages"), ("folder", a.cwd.clone()), ("data", a.home.clone()),
+        ("reasoning", a.cfg.reasoning.clone()), ("personality", a.cfg.personality.clone()), ("goal", one_line(a.goal, 200)), ("tools off", std.text.join(a.cfg.disabled_tools, ", ")),
+        ("approvals", if a.yolo { "yolo: only the dangerous ones ask" } else { "" })
+    ]
+    for (k, v) in list { if !v.is_empty() { say("${a.ui.dim(k)}  ${clean(v)}\n") } }
+}
+
+/// /insights: what the saved sessions add up to.
+pub fn Agent.insights(a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
+    let ids = list_sessions(a.home)
+    let (asked, calls) = (0u64, 0u64)
+    let by: Map<str, u64> = Map.new()
+    // shortcut: the newest 200 sessions; keep running totals if reading more gets slow.
+    let n = std.num.min(ids.len(), 200)
+    for i in 0..n {
+        for m in load_session(a.home, ids[i]) ?? [] {
+            if m.role == "user" { asked += 1 }
+            for c in m.tool_calls { calls += 1; by.insert(c.function.name.clone(), (by.get(c.function.name) ?? 0) + 1) }
+        }
+    }
+    say("$n sessions, $asked questions, $calls tool calls\n")
+    let top = [(v, k.clone()) for (k, v) in by.entries()]
+    top.sort_by({ x, y => y.0.cmp(x.0) })
+    for i in 0..std.num.min(top.len(), 10) { say("${a.ui.dim("${top[i].0}  ${clean(top[i].1)}")}\n") }
+}
+
+/// Runs a program of this PC to its end and returns what it printed.
+fn output_of(cmd: std.sys.Command, input: str, limit: u64, watch: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let got = std.bytes.Bytes.new()
+    let end = try { run_child(cmd, input, limit, watch) { bytes => let _ = push_newest(mut got, bytes, 1_000_000) }? } catch { e => fail Failed { msg: "couldn't run ${cmd.program}: ${io_text(e)}" } }
+    let text = std.text.from_utf8_lossy(got).replace("\r\n", "\n").trim_end()
+    match end {
+        .Exited { ok, .. } => if ok { text } else { fail Failed { msg: one_line(text, 500) } }
+        .Interrupted => fail Failed { msg: "interrupted" }
+        .TimedOut => fail Failed { msg: "${cmd.program} took too long" }
+    }
+}
+
+/// A PowerShell script of hermes's own. Anything from outside goes in through `input` or `env`, never the script.
+pub fn powershell(script: str, env: Vec<str>, input: str, limit: u64, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    output_of(own_script(script, env), input, limit, watch)?
+}
+
+fn own_script(script: str, env: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
+    cmd.args = ["-NoProfile", "-NonInteractive", "-STA", "-Command", "$$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.UTF8Encoding]::new($$false); [Console]::OutputEncoding=[Text.UTF8Encoding]::new($$false); $script"]
+    let all = ["$k=$v" for (k, v) in std.sys.Env.vars()]
+    for e in env { all.push(e.clone()) }
+    cmd.env = .Some(all)
+    cmd
+}
+
+pub fn Agent.show_diff(a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cmd = std.sys.command("git")
+    // Settings of the repository can name programs to run; these keep them out.
+    cmd.args = ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]
+    cmd.cwd = a.cwd.clone()
+    let text = output_of(cmd, "", 60, watch)?
+    if text.is_empty() { say("${a.ui.dim("no changes to files git knows")}\n") }
+    for l in squeeze(text, 100_000).split("\n") {
+        let s = clean(l)
+        say("${if l.starts_with("+") { a.ui.white(s) } else if l.starts_with("-") { a.ui.red(s) } else { a.ui.dim(s) }}\n")
+    }
+}
+
+pub fn Agent.copy_reply(a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let said = [m.content.clone() for m in a.msgs if m.role == "assistant" && !m.content.is_empty()]
+    if said.is_empty() { fail Failed { msg: "there's no reply to copy yet" } }
+    let _ = powershell("Set-Clipboard -Value ([Console]::In.ReadToEnd())", [], said[said.len() - 1], 20, watch)?
+    say("${a.ui.dim("copied")}\n")
+}
+
+/// The path at the start of `rest`, in quotes or not, and what follows.
+pub fn split_path(rest: str) -> (str, str) {
+    let quoted = rest.starts_with("\"")
+    let parts = if quoted { std.text.splitn(rest[1..].clone(), "\"", 2) } else { std.text.splitn(rest, " ", 2) }
+    (parts[0].clone(), if parts.len() > 1 { parts[1].trim() } else { "" })
+}
+
+/// /image and /paste: a question about a picture. "" is the one on the clipboard.
+pub fn Agent.image_question(mut a: Agent, path: str, question: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let file = full_path(path, a.cwd)
+    if path.is_empty() {
+        file = path_join(path_join(a.home, "pasted"), "${fresh_id(a.home)}.png")
+        save(file, "")?
+        let _ = powershell("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $$i=[Windows.Forms.Clipboard]::GetImage(); if (-not $$i) { 'there is no picture on the clipboard'; exit 1 }; $$i.Save($$env:HERMES_FILE, [Drawing.Imaging.ImageFormat]::Png)", ["HERMES_FILE=$file"], "", 20, watch)?
+    }
+    if !(std.sys.Fs.exists(file) ?? false) { fail Failed { msg: "there's no file $file" } }
+    a.given.push(file.clone())
+    "[image: $file] ${if question.is_empty() { "What is in this picture?" } else { question }}\n(Look at it with vision_analyze.)"
+}
+
+/// /prompt: write the next message in an editor.
+pub fn Agent.edit_prompt(a: Agent, start: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let file = path_join(a.home, "prompt.md")
+    save(file, start)?
+    defer std.sys.Fs.remove(file) ?? ()
+    let editor = std.sys.Env.var_non_empty("EDITOR") ?? system32("notepad.exe")
+    say("${a.ui.dim("write in the editor, save and close it. Ctrl+C here gives up")}\n")
+    // Many editors are .cmd files, which only a shell can start. The pipe makes PowerShell wait for a window.
+    let _ = powershell("$$w = @(if (Test-Path -LiteralPath $$env:HERMES_EDITOR) { $$env:HERMES_EDITOR } else { $$env:HERMES_EDITOR -split ' ' }); $$a = @($$w | Select-Object -Skip 1) + $$env:HERMES_FILE; & $$w[0] @a | Out-Host", ["HERMES_EDITOR=$editor", "HERMES_FILE=$file"], "", 86400, watch)?
+    let text = read_text_file(file)?.trim()
+    if text.is_empty() { fail Failed { msg: "the file was empty, so nothing was sent" } }
+    say("${a.ui.dim(clean(clip(text, 500)))}\n")
+    text
+}
+
+/// `hermes doctor`: whether everything hermes leans on is there.
+pub fn doctor(ui: Ui, home: str, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let good = true
+    let tell = "  "
+    say("hermes ${VERSION}, data in $home\n")
+    let checks: Vec<(str, Result<str, Failed>)> = [
+        ("settings", try check_settings(home)), ("model server", try check_server(home, watch)), ("curl", try first_line(system32("curl.exe"), ["--version"], watch)),
+        ("git", try first_line("git", ["--version"], watch)), ("scheduled jobs", .Ok(if cron_is_on(home, watch) { "on" } else { "off. Turn on with: hermes cron on" })),
+        ("chat app", try check_gateway(home))
+    ]
+    for (what, r) in checks {
+        match r {
+            .Ok(text) => say("${ui.white("✓")}$tell$what: ${clean(text)}\n")
+            .Err(e) => { good = false; say("${ui.red("✗")}$tell$what: ${clean(one_line(e.msg, 300))}\n") }
+        }
+    }
+    good
+}
+
+fn check_settings(home: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let c = load_config(home)?
+    if c.model.is_empty() { fail Failed { msg: "not set up yet. Run: hermes setup" } }
+    let _ = load_providers(home, mut c)?
+    "${c.model} at ${c.provider}"
+}
+
+fn check_server(home: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let c = load_config(home)?
+    let list = load_providers(home, mut c)?
+    let .Some(p) = find_provider(list, c.provider) else { fail Failed { msg: "no provider is saved" } }
+    let models = list_models(p.base_url, p.active_key(), watch)?
+    if models.any({ m => m.0 == c.model }) { "answers, and knows ${c.model}" } else { "answers, but doesn't list ${c.model}. Check the name if replies fail" }
+}
+
+fn check_gateway(home: str) -> str needs { std.sys.Fs } fails { Failed } {
+    if load_gateway(home)? is .Some(g) { "results go to ${g.kind}" } else { "none. Add one with: hermes gateway" }
+}
+
+fn first_line(program: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    one_line(output_of(cmd, "", 20, watch)?.split("\n")[0], 100)
+}

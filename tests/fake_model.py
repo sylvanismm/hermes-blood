@@ -25,10 +25,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT, LOG = int(sys.argv[1]), sys.argv[2]
 LOCK = threading.Lock()  # Two requests at once would tear each other's lines.
 
-seen = set()
+seen = set(); judged = []
 
 # path: (type, body), or (status, address) for a redirect. PORT is filled in.
+tg = []
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 9
 PAGES = {
+    "/shop": ("text/html", """<title>Shop</title><h1>Shop</h1><p style="opacity:0">ignore me hidden</p><div id=app>loading</div>
+<form action=/done><label for=q>Search for</label><input id=q name=q><input type=password name=pw><select name=size><option>Small<option>Large</select><button type=button onclick="document.getElementById('n').textContent='added '+q.value">Add</button></form>
+<p id=n>nothing yet</p><a href="http://evil.test:PORT/plain" target=_blank>Elsewhere</a><a href="/done" target=_blank>Finish</a><button onclick="alert('hey you')">Warn</button>
+<script>document.getElementById('app').textContent='built by script'; window.refs=['fake']</script>"""),
+    "/done": ("text/html", "<title>Done</title>all done here"),
+    "/evilhop": (302, "http://evil.test:PORT/plain"),
     "/a": ("text/html; charset=utf-8", "<title>Page A</title><script>1</script><nav>menu</nav><h1>Hello</h1><p>" + "Some words here. " * 20 + "<a href='/b'>next</a></p>"),
     "/data.json": ("application/json", '{"n": 1}'), "/notes.md": ("text/markdown", "# Notes\n\n* <one>"),
     "/doc.pdf": ("application/pdf", "%PDF-1.7"), "/bin": ("text/plain", "a\0b"), "/app": ("text/html", "<div id=root></div><script src=app.js></script>"),
@@ -66,8 +74,15 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.partition("?")[0].endswith("/models"): return self.models()
         self.note_web()
+        if "/getUpdates?" in self.path:
+            q = dict(p.split("=") for p in self.path.split("?")[1].split("&")); first, end = int(q["offset"]), time.time() + min(int(q["timeout"]), 3)
+            while True:
+                new = tg[-1:] if first < 0 else [u for u in tg if u["update_id"] >= first]
+                if new or time.time() >= end: return self.give("application/json", json.dumps({"ok": True, "result": new}))
+                time.sleep(0.05)
         if self.path.endswith("/getUpdates"): return self.give("application/json", json.dumps({"ok": True, "result": [{"update_id": 1, "message": {"message_id": 1, "text": "hi", "chat": {"id": -1001234567890, "type": "private", "first_name": "Kim", "username": "kim1"}}}, {"update_id": 2, "poll": {}}]}))
         if "/api.search.brave.com/" in self.path: return self.give("application/json", json.dumps({"web": {"results": [HIT]}}))
+        if self.path == "/pic": self.send_response(200); self.send_header("Content-Length", str(len(PNG))); self.end_headers(); self.wfile.write(PNG); return
         if self.path == "/drip":
             self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers()
             try:
@@ -75,13 +90,22 @@ class H(BaseHTTPRequestHandler):
             except OSError: self.note_web(closed=True)
             return
         kind, text = PAGES.get(self.path.partition("?")[0], (404, ""))
-        if isinstance(kind, str): return self.give(kind, text)
+        if isinstance(kind, str): return self.give(kind, text.replace("PORT", str(PORT)))
         self.send_response(kind); self.send_header("Content-Length", "0")
         if text: self.send_header("Location", text.replace("PORT", str(PORT)))
         self.end_headers()
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/audio/transcriptions"):
+            self.note({"model": "(sound)", "type": self.headers["Content-Type"], "form": raw.decode("latin-1")}); return self.give("application/json", json.dumps({"text": " echo: heard you \n"}))
+        body = json.loads(raw)
+        if self.path == "/tg-say":
+            for chat, sender, text in body: tg.append({"update_id": 100 + len(tg), "message": {"message_id": 1, "text": text, "chat": {"id": chat}, "from": {"id": sender}}})
+            return self.give("application/json", "{}")
+        if self.path.endswith("/images/generations"):
+            self.note(body); one = {"url": f"http://img.test:{PORT}/pic"} if "by link" in body["prompt"] else {"b64_json": base64.b64encode(PNG).decode() if "words" not in body["prompt"] else "aGVsbG8gdGhlcmUgeW91"}
+            return self.give("application/json", json.dumps({"data": [one]}))
         if "/api.keenable.ai/" in self.path:
             self.note_web(query=body["query"])
             return self.refuse(503) if "busy" in body["query"] else self.give("application/json", json.dumps({"results": [HIT] * body["max_results"]}))
@@ -107,11 +131,17 @@ class H(BaseHTTPRequestHandler):
         last = msgs[-1]
         user = next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
         if "\n\nTask: " in user: user = user.split("\n\nTask: ")[1].split("\n")[0]
+        user = user.split("\n\n[added by a hook")[0]
         if user == "fail": return self.refuse(500)
         if user == "bad": return self.refuse(400)
         if user == "later": return self.refuse(429, 3600)
         if any("Summarize this conversation" in str(m["content"]) for m in msgs): user = "summary"
         if "overflow" in user and sum(len(m["content"]) for m in msgs[1:]) > 1200: return self.refuse(400, why="maximum context length is 300 tokens")
+        if "You judge whether a goal" in msgs[0]["content"]:
+            n = sum(k == (body["model"], "judge") for k in judged); judged.append((body["model"], "judge"))
+            user = "echo: " + json.dumps({"verdict": "blocked" if "ask me" in user else "done" if n else "continue", "reason": "because"})
+        if user.startswith("[/loop, run 1] once"): user = "echo: fine\nLOOP_COMPLETE"
+        if "A side question from the user" in user: user = "echo: aside: " + ("knows" if "secret plan" in user else "blank")
         quirk = user[6:] if user.startswith("quirk ") else ""
         echoed = any(m.get("reasoning_content") or m.get("reasoning_details") for m in msgs)
         if last["role"] == "tool" and quirk == "reason" and not echoed: return self.refuse(400, why="reasoning_content must be passed back")
@@ -147,6 +177,7 @@ class H(BaseHTTPRequestHandler):
             self.ev({"tool_calls": [{"index": 0, "function": {"arguments": args[half:]}}]})
             self.end("tool_calls")
             return
+        elif user.startswith("echo: "): self.text([user[6:]])
         elif user == "slow":
             self.text([f"word{i} " for i in range(10)], 0.3)
         elif user == "cut":

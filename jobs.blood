@@ -129,6 +129,36 @@ pub fn Jobs.start(s: Jobs, title: str, cmd: std.sys.Command) -> str needs { std.
     }
 }
 
+/// A subagent as a job, with its task on the input. The model isn't told when it ends.
+pub fn Jobs.start_task(s: Jobs, title: str, cmd: std.sys.Command, input: str) -> str needs { std.sys.Process } fails { Failed } {
+    if input.len() > JOB_INPUT { fail Failed { msg: "that's too long for a background task. Put it in a file and name that" } }
+    std.sync.Shared.with_mutex(s.raw) { mut l =>
+        let id = "job${l.started + 1}"
+        let j = start_job(id, title, cmd)?
+        // A failed write shows as an early end.
+        j.child[0].write_all(input) ?? ()
+        j.child[0].close_stdin()
+        j.told = true
+        l.jobs.push_linear(move j)
+        l.started += 1
+        id
+    }
+}
+
+pub enum TaskState { Running, Gone, Ended { title: str, how: str, text: str } }
+
+/// What a task printed, once it has ended.
+pub fn Jobs.take_ended(s: Jobs, id: str) -> TaskState {
+    std.sync.Shared.with_mutex(s.raw) { mut l =>
+        for i in 0..l.jobs.len() {
+            if l.jobs[i].id != id { continue }
+            if l.jobs[i].is_running() { return .Running }
+            return .Ended { title: l.jobs[i].title.clone(), how: l.jobs[i].end.clone(), text: "\n${l.jobs[i].take_output()}\n" }
+        }
+        .Gone
+    }
+}
+
 /// One line for each job that ended without the model knowing.
 pub fn Jobs.news(s: Jobs) -> Vec<str> {
     std.sync.Shared.with_mutex(s.raw) { mut l =>
@@ -174,7 +204,7 @@ pub const JOB_TOOLS: str = r#"
 "#
 
 pub fn Agent.manage_jobs(mut a: Agent, x: ProcessArgs, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
     a.mark("process_manage", "${x.action} ${x.id}")
     match x.action {
         "list" => a.jobs.list()

@@ -1,7 +1,7 @@
 /// What the user allowed ahead of time: `allow_commands` in the settings, and "always" answers for this session.
 namespace hermes
 
-pub struct Grants { pub commands: Vec<str>, pub reads: Vec<str>, pub writes: Vec<str> }
+pub struct Grants { pub commands: Vec<str>, pub reads: Vec<str>, pub writes: Vec<str>, pub sites: Vec<str> }
 
 /// What `*` can stand for. Nothing here can end a PowerShell command, start another one or name a variable.
 fn is_plain(b: u8) -> bool {
@@ -58,7 +58,7 @@ pub fn covers(allowed: Vec<str>, folder: str) -> bool {
     !folder.is_empty() && allowed.any({ f => f == folder || is_inside(folder, f) })
 }
 
-fn Agent.approve_write(mut a: Agent, path: str, what: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.approve_write(mut a: Agent, path: str, what: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
     let folder = grant_folder(path, a.home)
     if covers(a.grants.writes, folder) { return }
     if a.approve_or_always(what, folder, watch)? { a.grants.writes.push(folder) }
@@ -73,7 +73,7 @@ pub struct Want { pub site: bool, pub what: str }
 pub fn show_wants(list: Vec<Want>) -> str { std.text.join(["  ${if w.site { "open" } else { "run" }} ${w.what.replace("\n", "\n  ")}" for w in list], "\n") }
 
 /// Asks, and returns the answer in small letters. None after Ctrl+C.
-pub fn read_answer(ui: Ui, mut input: Input, question: str, watch: std.sys.SignalWatcher) -> Option<str> needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+pub fn read_answer(ui: Ui, mut input: Input, question: str, watch: std.sys.SignalWatcher) -> Option<str> needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     input.forget()
     say(question)
     let .Text { s } = input.line(watch) else { say("\n"); return .None }

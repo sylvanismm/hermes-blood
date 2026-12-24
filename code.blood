@@ -1,0 +1,120 @@
+/// execute_code: a Python script that can call hermes's tools, so many steps cost the model one reply.
+namespace hermes
+
+@derive(std.Json)
+struct CodeArgs { code: str }
+/// What a script asks for: a tool and its arguments as JSON text.
+@derive(std.Json)
+struct CodeCall { tool: str, args: str }
+
+const CODE_TOOL: str = r#"{"type":"function","function":{"name":"execute_code","description":"Run a Python script that can call your tools. Use it for three or more calls with logic between them: loops, filtering large output before you see it, many files or pages. For a single call, or results you must read in full, call the tool itself. The user sees the script and is asked first.\n\nfrom hermes_tools import read_file, write_file, search_files, patch, terminal, web_search, web_extract\nThey take the same arguments as your tools, by name, return the same text, and raise RuntimeError when the tool fails. What needs approval still asks. Print what you want to see. Each call starts fresh in the working folder, may take 5 minutes and make 50 tool calls, and returns up to 50 KB of output.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}"#
+
+const CODE_TOOLS: [str; 7] = ["read_file", "write_file", "search_files", "patch", "terminal", "web_search", "web_extract"]
+const CODE_SECONDS: u64 = 300
+const CODE_CALLS: u64 = 50
+
+/// Runs first in Python. Calls go out as marked lines and answers come back on the input, on handles the script's own
+/// programs don't get.
+const CODE_START: str = """
+import sys, os, io, json, types, threading
+_first = json.loads(sys.stdin.buffer.readline())
+def _tools(mark):
+    answers = os.fdopen(os.dup(0), 'rb'); null = os.open(os.devnull, os.O_RDONLY); os.dup2(null, 0); os.close(null)
+    sys.stdin = io.StringIO(); lock = threading.Lock()
+    def call(tool, **args):
+        with lock:
+            sys.stdout.flush()
+            os.write(1, ('\\n' + mark + json.dumps({'tool': tool, 'args': json.dumps(args)}) + '\\n').encode())
+            line = answers.readline()
+        if not line: raise RuntimeError('hermes is gone')
+        text = json.loads(line)
+        if text.startswith('error: '): raise RuntimeError(text[7:])
+        return text
+    m = types.ModuleType('hermes_tools')
+    m.call = call
+    for n in _first['tools']: setattr(m, n, (lambda n: lambda **args: call(n, **args))(n))
+    sys.modules['hermes_tools'] = m
+_tools(_first['mark'])
+_code = _first['code']
+del _first, _tools
+sys.path.insert(0, os.getcwd())
+exec(compile(_code, '<script>', 'exec'), {'__name__': '__main__'})
+"""
+
+/// The project's own Python if it has one, else the one on the PATH.
+fn find_python(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    for dir in [std.sys.Env.var_non_empty("VIRTUAL_ENV") ?? "", path_join(cwd, ".venv"), path_join(cwd, "venv")] {
+        let path = path_join(path_join(dir, "Scripts"), "python.exe")
+        if !dir.is_empty() && (std.sys.Fs.exists(path) ?? false) { return path }
+    }
+    std.sys.which("python", .BinaryOnly) ?? fail Failed { msg: "Python isn't installed, or not on the PATH. Get it from python.org" }
+}
+
+/// The environment without what looks like a secret.
+fn plain_env() -> Vec<str> needs { std.sys.Env } {
+    let hidden = env_secrets()
+    ["$k=$v" for (k, v) in std.sys.Env.vars() if !hidden.contains(v)]
+}
+
+pub fn Agent.run_code(mut a: Agent, x: CodeArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if x.code.trim().is_empty() { fail Failed { msg: "the code is empty" } }
+    a.mark("execute_code", "${count_lines(x.code)} lines of Python")
+    let python = find_python(a.cwd)?
+    let grant = "python\n${a.cwd}\n${x.code}"
+    if !a.grants.commands.contains(grant) {
+        if a.approve_or_always("  run this Python script\n  ${x.code.trim_end().replace("\n", "\n  ")}", "this exact script", watch)? { a.grants.commands.push(grant) }
+    }
+    let mark = new_mark()?
+    let cmd = std.sys.command(python)
+    cmd.args = ["-u", "-X", "utf8", "-c", CODE_START.trim()]
+    cmd.cwd = a.cwd.clone()
+    cmd.env = .Some(plain_env())
+    let c = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false })? } catch { e => fail Failed { msg: "couldn't start Python: ${io_text(e)}" } }
+    let out = std.bytes.Bytes.new()
+    let tools = std.json.encode([t.clone() for t in CODE_TOOLS])
+    let start = "{\"mark\":${std.json.encode(mark)},\"tools\":$tools,\"code\":${std.json.encode(x.code)}}\n"
+    let how = try { a.drive_code(mut c, start, mark, watch, mut out)? } catch { Failed { msg } => { c.abort(); fail Failed { msg } } }
+    c.abort()
+    let text = squeeze(std.text.from_utf8_lossy(out).replace("\r\n", "\n").trim(), 50000)
+    say("  ${a.ui.dim("$how, ${count_lines(text)} lines of output")}\n")
+    if text.is_empty() { "[$how, no output. Print what you want to see]" } else { "$text\n[$how]" }
+}
+
+/// Passes output on and answers tool calls until the script ends. Returns how it ended.
+fn Agent.drive_code(mut a: Agent, mut c: std.sys.IoChild, start: str, mark: str, watch: std.sys.SignalWatcher, mut out: std.bytes.Bytes) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    c.write_all(start) ?? ()
+    let line = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.new()
+    let (calls, waited) = (0u64, 0u64)
+    let begun = std.sys.Clock.now()
+    while true {
+        piece.clear()
+        let (quiet, closed) = (false, false)
+        let n = try { c.read_stdout_within(mut piece, 50_000_000)? } catch { std.sys.IoError { kind: .TimedOut, .. } => { quiet = true; 0 }, _ => 0 }
+        if n == 0 && !quiet { closed = true }
+        for i in 0..piece.len() {
+            line.push_byte(piece.byte(i))
+            if piece.byte(i) != '\n' && line.len() < 1_000_000 { continue }
+            let s = std.text.from_utf8_lossy(line)
+            if !s.starts_with(mark) { let _ = push_newest(mut out, line, 1_000_000); line.clear(); continue }
+            line.clear()
+            let call = try { std.json.decode<CodeCall>(s[mark.len()..].trim())? } catch { _ => fail Failed { msg: "the script sent a broken tool call" } }
+            calls += 1
+            let before = std.sys.Clock.now()
+            let answer = if !CODE_TOOLS.any({ t => t == call.tool }) { "error: scripts can't call ${call.tool}" } else if calls > CODE_CALLS { "error: the limit of $CODE_CALLS tool calls is used up" } else { a.run_tool(call.tool, call.args, watch) }
+            // Time spent on tools and on the user's answers isn't the script's.
+            waited += std.sys.Clock.now() - before
+            if a.stop { return "interrupted by the user" }
+            c.write_all("${std.json.encode(answer)}\n") ?? ()
+        }
+        if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(_)) { a.stop = true; return "interrupted by the user" }
+        if quiet || closed {
+            let done = if closed { c.wait_within(1_000_000_000) ?? .None } else { c.try_wait() ?? .None }
+            if done is .Some(e) { let _ = push_newest(mut out, line, 1_000_000); return if e is .Code { code } { "exit code $code" } else { "ended abnormally" } }
+        }
+        if (std.sys.Clock.now() - begun - waited) / 1_000_000_000 >= CODE_SECONDS { return "stopped after $CODE_SECONDS seconds" }
+    }
+    ""
+}

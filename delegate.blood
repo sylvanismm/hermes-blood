@@ -42,7 +42,7 @@ fn Worker.read(mut w: Worker, mark: str, ui: Ui) needs { std.sys.Process, std.sy
 }
 
 pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Random, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Random, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
     a.mark("delegate_task", "${x.tasks.len()} task${if x.tasks.len() == 1 { "" } else { "s" }}")
     if x.tasks.is_empty() { fail Failed { msg: "tasks is empty" } }
     for t in x.tasks { if t.goal.trim().is_empty() { fail Failed { msg: "every task needs a goal" } } }
@@ -99,7 +99,7 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
 }
 
 /// The path of the running hermes.exe. Its name alone could find another program.
-fn own_exe() -> str needs { ConsoleInput } fails { Failed } {
+fn own_exe() -> str needs { ConsoleInput, std.sys.Env, std.sys.Process } fails { Failed } {
     let buf: Vec<u16> = [0u16 for _ in 0..32768]
     let n = ConsoleInput.module_file(0, mut buf)
     let units = [buf[i] for i in 0..n.to_u64()]

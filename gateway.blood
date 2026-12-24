@@ -1,5 +1,5 @@
 /// Sends the results of scheduled jobs to a chat app: a Discord or Slack webhook, or a Telegram bot.
-/// It only sends. What people write there never reaches hermes.
+/// This part only sends. phone.blood listens, and only when `hermes gateway run` is on.
 namespace hermes
 
 @derive(std.Json)
@@ -15,9 +15,11 @@ pub struct Gateway {
 @derive(std.Json)
 struct TgChat { id: i64, title: str = "", first_name: str = "", username: str = "" }
 @derive(std.Json)
-struct TgMessage { chat: TgChat }
+struct TgUser { id: i64 }
 @derive(std.Json)
-struct TgUpdate { message: Option<TgMessage> = .None }
+struct TgMessage { chat: TgChat, text: str = "", @std.Json(rename: "from") sender: Option<TgUser> = .None }
+@derive(std.Json)
+struct TgUpdate { update_id: i64 = 0, message: Option<TgMessage> = .None }
 @derive(std.Json)
 struct TgUpdates { result: Vec<TgUpdate> = [] }
 
@@ -110,7 +112,7 @@ pub fn gateway_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatc
         say("${ui.dim("off: results are only saved here")}\n")
         return
     }
-    if !w.is_empty() { fail Failed { msg: "use hermes gateway or hermes gateway off" } }
+    if !w.is_empty() { fail Failed { msg: "use hermes gateway, hermes gateway run or hermes gateway off" } }
     let old = load_gateway(home) ?? .None
     say(if old is .Some(g) { "Results of scheduled jobs go to ${clean(g.kind)}.\n" } else { "Results of scheduled jobs are only saved here.\n" })
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return }

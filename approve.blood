@@ -149,7 +149,7 @@ pub extern service ConsoleInput {
 }
 
 /// Forgets what was typed or pasted before now, so it can't answer a question nobody has seen yet.
-pub fn Input.forget(mut inp: Input) needs { std.sys.Stdio, std.sys.Clock, ConsoleInput } {
+pub fn Input.forget(mut inp: Input) needs { std.sys.Stdio, std.sys.Clock, ConsoleInput, std.sys.Env, std.sys.Process } {
     inp.buf.clear()
     if !std.sys.Stdio.is_tty(0) { return }
     // Until it's quiet: the rest of a paste may still be on its way.

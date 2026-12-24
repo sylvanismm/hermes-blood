@@ -1,0 +1,53 @@
+/// Hooks: the user's own commands from `hooks` in config.json, run around tool calls and turns, in the original's
+/// format. A hook reads what happens as JSON on its input.
+namespace hermes
+
+@derive(std.Json, Eq)
+pub struct Hook {
+    pub command: str
+    /// A pattern for the whole name of the tool, such as "terminal" or "write_file|patch".
+    @std.Json(omit_empty: true) pub matcher: str = ""
+    /// Seconds.
+    pub timeout: u64 = 60
+}
+@derive(std.Json)
+struct HookSays { decision: str = "", action: str = "", reason: str = "", message: str = "", context: str = "" }
+
+const HOOK_EVENTS: [str; 4] = ["pre_tool_call", "post_tool_call", "pre_llm_call", "post_llm_call"]
+
+/// Runs the hooks of `event`. Returns why the tool mustn't run and what to add to the question, each "" for nothing.
+/// Like in the original, a hook that breaks is reported and stops nothing.
+pub fn Agent.run_hooks(mut a: Agent, event: str, tool: str, more: str, watch: std.sys.SignalWatcher) -> (str, str)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let (why, context) = ("", "")
+    for h in a.cfg.hooks.get(event) ?? [] {
+        if !h.matcher.is_empty() && !whole_match(h.matcher, tool) { continue }
+        let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
+        // Without this PowerShell turns every failure into 1.
+        cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($$false); ${h.command}\nexit $$LASTEXITCODE"]
+        cmd.cwd = a.cwd.clone()
+        let input = "{\"hook_event_name\":\"$event\",\"tool_name\":${std.json.encode(tool)},$more,\"session_id\":${std.json.encode(a.id)},\"cwd\":${std.json.encode(a.cwd)}}"
+        let got = std.bytes.Bytes.new()
+        let end = try { run_child(cmd, input, std.num.min(std.num.max(h.timeout, 1), 300), watch) { bytes => if got.len() < 200_000 { got.push_bytes(bytes) } }? } catch { e => { say_error(a.ui, "the $event hook didn't start: ${io_text(e)}"); continue } }
+        let text = std.text.from_utf8_lossy(got).trim()
+        match end {
+            .Interrupted => { a.stop = true; return ("interrupted by the user", "") }
+            .TimedOut => { say_error(a.ui, "the $event hook took over ${h.timeout} s and was ended: ${one_line(h.command, 100)}"); continue }
+            .Exited { code, .. } => {
+                let says = std.json.decode<HookSays>(text) ?? HookSays {}
+                if event == "pre_tool_call" && (code == 2 || says.decision == "block" || says.action == "block") {
+                    let told = if !says.reason.is_empty() { says.reason.clone() } else if !says.message.is_empty() { says.message.clone() } else { text }
+                    return (if told.is_empty() { "no reason given" } else { clip(told, 2000) }, "")
+                }
+                if code != 0 { say_error(a.ui, "the $event hook ended with exit code $code: ${one_line(text, 300)}"); continue }
+                if !says.context.is_empty() { context.push("${says.context}\n") }
+            }
+        }
+    }
+    (why, context.trim())
+}
+
+fn whole_match(pattern: str, text: str) -> bool { regex_hits("^(?:$pattern)$$", text) || pattern == text }
+
+/// Names in `hooks` that no event has, so a typo doesn't pass for protection.
+pub fn unknown_hooks(cfg: Config) -> Vec<str> { [k.clone() for k in cfg.hooks.keys() if !HOOK_EVENTS.any({ e => e == k })] }
