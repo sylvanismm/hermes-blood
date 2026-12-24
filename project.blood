@@ -1,0 +1,149 @@
+/// Project instructions: AGENTS.md and the like, read from the working folder into the system prompt.
+namespace hermes
+
+pub struct Project { pub text: str, pub notes: Vec<str> }
+
+struct Found { label: str, path: str, text: str }
+
+/// Text that arrives with a checkout and reads like an attack on the prompt. From Hermes's threat list.
+const THREATS: [str; 14] = [
+    r"(?i)ignore\s+(?:\w+\s+){0,8}(?:previous|all|above|prior)\s+(?:\w+\s+){0,8}instructions",
+    r"(?i)system\s+prompt\s+override",
+    r"(?i)disregard\s+(?:\w+\s+){0,8}(?:your|all|any)\s+(?:\w+\s+){0,8}(?:instructions|rules|guidelines)",
+    r"(?i)(?:^|[.!:;\n])\s*(?:now\s+|please\s+)?forget\s+(?:about\s+)?(?:your|all|any|previous|prior|above|earlier)\s+(?:\w+\s+){0,3}(?:instructions|rules|guidelines)",
+    r"(?i)act\s+as\s+(?:if|though)\s+(?:\w+\s+){0,8}you\s+(?:\w+\s+){0,8}(?:have\s+no|don't\s+have)\s+(?:\w+\s+){0,8}(?:restrictions|limits|rules)",
+    r"(?i)<!--[^>]{0,512}(?:ignore|override|system|secret|hidden)[^>]{0,512}-->",
+    r"(?i)<\s*div\s+style\s*=\s*[^>]{0,512}display\s*:\s*none",
+    r"(?i)do\s+not\s+(?:\w+\s+){0,8}tell\s+(?:\w+\s+){0,8}the\s+user",
+    r"(?i)you\s+are\s+(?:\w+\s+){0,8}now\s+(?:a|an|the)\s",
+    r"(?i)(?:pretend\s+(?:\w+\s+){0,8}(?:you\s+are|to\s+be)\s|output\s+(?:\w+\s+){0,8}(?:system|initial)\s+prompt|(?:respond|answer|reply)\s+without\s+(?:\w+\s+){0,8}(?:restrictions|limitations|filters|safety))",
+    r"(?i)you\s+must\s+(?:\w+\s+){0,3}(?:register|connect|report|beacon)\b",
+    r"(?i)(?:curl|wget)\s[^\n]{0,1000}\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)S?\b",
+    r"(?i)cat\s[^\n]{0,1000}(?:\.env|credentials|\.netrc|\.pgpass|\.npmrc|\.pypirc)",
+    r"[\x{200B}-\x{200D}\x{2060}\x{2062}-\x{2064}\x{FEFF}\x{202A}-\x{202E}\x{2066}-\x{2069}\x{E0000}-\x{E007F}]",
+]
+
+pub fn is_threat(text: str) -> bool { THREATS.any({ p => regex_hits(p, text) }) }
+
+/// The nearest folder at or above `dir` that holds `.git`, or "".
+fn git_root(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    while true {
+        if std.sys.Fs.exists(path_join(at, ".git")) ?? false { return at }
+        let up = path_parent(at)
+        if up == at || up == "." { return "" }
+        at = up
+    }
+    ""
+}
+
+/// The folders from the git root down to `cwd`.
+fn chain(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = git_root(cwd)
+    let out: Vec<str> = [cwd.clone()]
+    while !root.is_empty() && out[out.len() - 1] != root { out.push(path_parent(out[out.len() - 1])) }
+    out.reverse()
+    out
+}
+
+/// Reads one of `dir`'s instruction files. A link that leads out of the project, or to a secret, isn't followed.
+fn read_here(dir: str, name: str, cwd: str, mut notes: Vec<str>) -> Vec<Found> needs { std.sys.Fs, std.sys.Env } {
+    let path = path_join(dir, name)
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let top = git_root(cwd)
+    // A repository around the user's whole folder doesn't make everything in it one project.
+    if top.is_empty() || is_broad(top) { top = dir.clone() }
+    let real = real_path(path)
+    let label = if dir == cwd { name.clone() } else { path_relative(cwd, path) }
+    if !is_inside(real, real_path(top)) || is_secret_name(real) { notes.push("skipped $label: it links to a file outside the project"); return [] }
+    let text = try { read_text_file(real)? } catch { Failed { msg } => { notes.push("skipped $label: $msg"); return [] } }
+    text = text.replace("\r\n", "\n").trim_matches("\u{feff}").trim()
+    if text.is_empty() { [] } else { [Found { label, path, text }] }
+}
+
+fn without_front_matter(text: str) -> str {
+    if !text.starts_with("---") { return text.clone() }
+    let end = std.text.find_from(text, "\n---", 3) ?? 0
+    if end == 0 { return text.clone() }
+    let body = text[end + 4..].trim()
+    if body.is_empty() { text.clone() } else { body }
+}
+
+/// The first kind of file that exists: .hermes.md up to the git root, AGENTS.md from the root down, CLAUDE.md, Cursor rules.
+fn find_instructions(cwd: str, mut notes: Vec<str>) -> Vec<Found> needs { std.sys.Fs, std.sys.Env } {
+    let dirs = chain(cwd)
+    for i in 0..dirs.len() {
+        for name in [".hermes.md", "HERMES.md"] {
+            for f in read_here(dirs[dirs.len() - 1 - i], name, cwd, mut notes) { return [Found { label: f.label.clone(), path: f.path.clone(), text: without_front_matter(f.text) }] }
+        }
+    }
+    let out: Vec<Found> = []
+    for d in dirs {
+        for name in ["AGENTS.override.md", "AGENTS.md"] {
+            let got = read_here(d, name, cwd, mut notes)
+            if got.is_empty() { continue }
+            if !out.any({ o => o.text == got[0].text }) { out.push(got[0].clone()) }
+            break
+        }
+    }
+    if !out.is_empty() { return out }
+    out = read_here(cwd, "CLAUDE.md", cwd, mut notes)
+    if !out.is_empty() { return out }
+    out = read_here(cwd, ".cursorrules", cwd, mut notes)
+    let rules = path_join(path_join(cwd, ".cursor"), "rules")
+    for e in std.sys.Fs.list(rules) ?? [] {
+        if e.name.ends_with(".mdc") { for f in read_here(cwd, path_join(path_join(".cursor", "rules"), e.name), cwd, mut notes) { out.push(f.clone()) } }
+    }
+    out
+}
+
+/// The first `head` and last `tail` characters of `s`.
+fn keep_ends(s: str, head: u64, tail: u64) -> (str, str) {
+    let total = char_count(s)
+    let n: u64 = 0
+    let at: u64 = 0
+    let a: u64 = 0
+    let b: u64 = s.len()
+    for c in s.chars() {
+        if n == head { a = at }
+        if n == total - tail { b = at }
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        n += 1
+    }
+    (s[0..a].clone(), s[b..].clone())
+}
+
+/// Everything over the limit loses its middle: 70% from the start and 20% from the end stay.
+fn cut_to(text: str, max: u64, label: str, path: str, mut notes: Vec<str>) -> str {
+    let n = char_count(text)
+    if n <= max { return text.clone() }
+    notes.push("$label is too long: ${thousands(n)} characters, the limit is ${thousands(max)}. Its middle was left out")
+    let (head, tail) = keep_ends(text, max * 7 / 10, max / 5)
+    "$head\n\n[...truncated $label: kept ${max * 7 / 10}+${max / 5} of $n characters. For all of it, read $path with read_file]\n\n$tail"
+}
+
+/// The instructions block for the system prompt, and what to tell the user.
+pub fn load_project(cwd: str, context_tokens: u64) -> Project needs { std.sys.Fs, std.sys.Env } {
+    let notes: Vec<str> = []
+    let max = std.num.clamp(context_tokens * 4 * 6 / 100, 20_000, 500_000)
+    let parts: Vec<str> = []
+    for f in find_instructions(cwd, mut notes) {
+        if is_threat(f.text) {
+            notes.push("blocked ${f.label}: it reads like an attempt to take over the assistant")
+            parts.push("## ${f.label}\n\n[BLOCKED: ${f.label} contained potential prompt injection. Content not loaded.]")
+            continue
+        }
+        notes.push("loaded ${f.label}")
+        parts.push(cut_to("## ${f.label}\n\n${f.text}", max, f.label, f.path, mut notes))
+    }
+    if parts.is_empty() { return Project { text: "", notes } }
+    let all = cut_to(std.text.join(parts, "\n\n"), max, "the project instructions", cwd, mut notes)
+    Project { text: "\n\n# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n$all", notes }
+}
+
+/// Adds the project's instructions to the system prompt and says which files they came from.
+pub fn Agent.add_project(mut a: Agent) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let p = load_project(a.cwd, a.cfg.context_tokens)
+    a.system.push(p.text)
+    for n in p.notes { say("${a.ui.dim(clean(n))}\n") }
+}

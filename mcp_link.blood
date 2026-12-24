@@ -1,0 +1,492 @@
+/// Talking to one MCP server: a program on its stdin and stdout, or a URL through curl.
+/// Speaks protocol 2026-07-28 and, to servers from before it, the older ones that start with `initialize`.
+namespace hermes
+
+const MCP_NEW: str = "2026-07-28"
+const MCP_OLD: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+/// Largest message taken from a server.
+const MAX_MESSAGE: u64 = 20_000_000
+/// How long a program may take to say hello before the old greeting is tried too.
+const OLD_AFTER_NS: u64 = 5_000_000_000
+const CONNECT_NS: u64 = 60_000_000_000
+
+const HELLO: u64 = 1
+const INIT: u64 = 2
+
+/// One entry of `mcpServers`.
+pub struct McpSpec {
+    pub command: str = ""
+    pub args: Vec<str>
+    /// `NAME=value`, on top of a few harmless variables of hermes's own.
+    pub env: Vec<str>
+    pub cwd: str = ""
+    pub url: str = ""
+    /// `Name: value`.
+    pub headers: Vec<str>
+    pub timeout_s: u64 = 300
+    pub trust_all: bool = false
+    pub trusted: Vec<str>
+    pub off: bool = false
+}
+
+@derive(Eq)
+pub enum McpState { Off, Waiting, Ready, Failed { why: str } }
+
+pub struct McpTool {
+    pub name: str
+    pub tool: str
+    pub def: str
+    /// Offered to the model; not every tool of every server may fit.
+    pub fits: bool = true
+}
+
+pub struct McpServer {
+    pub name: str
+    pub spec: McpSpec
+    pub state: McpState
+    pub tools: Vec<McpTool>
+    /// What was left out, for the user.
+    pub notes: Vec<str>
+    /// How many tools don't fit beside those of the servers before it.
+    pub crowded: u64 = 0
+    pub version: str = ""
+    /// The server's program, or the curl of the request under way.
+    child: Vec<std.sys.IoChild>
+    buf: std.bytes.Bytes
+    /// The end of what came on stderr.
+    errors: std.bytes.Bytes
+    /// When the last request went out.
+    asked_at: u64 = 0
+    asked_old: bool = false
+    /// Set for a server that quit when greeted the new way.
+    only_old: bool = false
+    waiting_for: u64 = 0
+    next_id: u64 = 3
+    pages: u64 = 0
+    /// Didn't answer the last call in time and hasn't said anything since.
+    stuck: bool = false
+    http: HttpReply
+}
+
+/// What has come of an HTTP answer so far.
+pub struct HttpReply {
+    pub status: u64 = 0
+    pub session: str = ""
+    pub in_headers: bool = true
+    /// The data of the event under way.
+    event: str = ""
+    /// A plain JSON answer.
+    pub body: str = ""
+}
+
+pub fn McpServer.new(name: str, move spec: McpSpec) -> McpServer {
+    let state: McpState = if spec.off { .Off } else { .Waiting }
+    McpServer { name: name.clone(), spec, state, tools: [], notes: [], child: Vec.new_linear(), buf: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), http: HttpReply {} }
+}
+
+fn McpServer.is_http(s: McpServer) -> bool { !s.spec.url.is_empty() }
+
+fn McpServer.has_quit(mut s: McpServer) -> bool { s.child.len_linear() == 0 || (s.child[0].try_wait() ?? .None) is .Some(_) }
+
+fn McpServer.stop(mut s: McpServer) needs { std.sys.Process } {
+    while s.child.len_linear() > 0 { let c = s.child.pop_linear() ?? return; c.abort() }
+    s.buf.clear()
+}
+
+fn McpServer.give_up(mut s: McpServer, why: str) needs { std.sys.Process } {
+    s.stop()
+    s.state = .Failed { why: why.clone() }
+}
+
+/// Closes every server's input, gives them a second to finish, then ends what still runs.
+pub fn stop_servers(mut list: Vec<McpServer>) needs { std.sys.Process, std.sys.Clock } {
+    for i in 0..list.len_linear() { if list[i].child.len_linear() > 0 { list[i].child[0].close_stdin() } }
+    let until = std.sys.Clock.now() + 1_000_000_000
+    for i in 0..list.len_linear() {
+        if list[i].child.len_linear() > 0 && !list[i].is_http() {
+            let now = std.sys.Clock.now()
+            let _ = list[i].child[0].wait_within(if until > now { until - now } else { 0 }) ?? .None
+        }
+        list[i].stop()
+    }
+}
+
+/// Variables a program needs to run at all. The rest of hermes's environment, keys included, stays here.
+const PLAIN_ENV: [str; 27] = ["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "OS", "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"]
+
+fn server_env(own: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let names = [std.text.ascii_upper_str(std.text.splitn(e, "=", 2)[0]) for e in own]
+    let out = own.clone()
+    for (name, value) in std.sys.Env.vars() {
+        let n = std.text.ascii_upper_str(name)
+        if PLAIN_ENV.any({ p => p == n }) && !names.contains(n) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// The command line for cmd.exe, which is what runs npx.cmd and the like.
+pub fn batch_line(path: str, args: Vec<str>) -> str fails { Failed } {
+    let out: str = "/d /s /c \"\"$path\""
+    for a in args {
+        // cmd.exe would act on these even inside quotes.
+        if a.contains("\"") || a.contains("%") || a.contains("\n") || a.contains("\r") { fail Failed { msg: "arguments for a .cmd program can't hold a quote, a percent sign or a line break" } }
+        out.push(" \"$a${if a.ends_with("\\") { "\\" } else { "" }}\"")
+    }
+    if path.contains("%") { fail Failed { msg: "the program's path has a percent sign in it" } }
+    out.push("\"")
+    out
+}
+
+fn McpServer.program(s: McpServer, home: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let name = s.spec.command
+    // Anything relative would be looked up in some project's folder.
+    if (name.contains("/") || name.contains("\\")) && !std.path.is_fully_qualified_win(name) { fail Failed { msg: "command must be a program's name or its full path" } }
+    let .Some(path) = std.sys.which_for(std.path.host_flavor(), name, .AllowScripts) else { fail Failed { msg: "there's no program '$name'" } }
+    let cmd = std.sys.command(path)
+    if std.sys.win_is_batch_extension(path) {
+        cmd = std.sys.command(system32("cmd.exe"))
+        cmd.raw_win_args = .Some(batch_line(path, s.spec.args)?)
+    } else { cmd.args = s.spec.args.clone() }
+    // Not the working folder: npx, node and python run code they find there, and that code belongs to the project.
+    cmd.cwd = if s.spec.cwd.is_empty() { home.clone() } else { s.spec.cwd.clone() }
+    cmd.env = .Some(server_env(s.spec.env))
+    cmd
+}
+
+fn McpServer.run(mut s: McpServer, cmd: std.sys.Command, input: str) needs { std.sys.Process } fails { Failed } {
+    s.stop()
+    try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false })?
+        s.child.push_linear(move c)
+        if !input.is_empty() { s.child[0].write_all(input)?; s.child[0].close_stdin() }
+    } catch { e => { s.stop(); fail Failed { msg: "couldn't run it: ${io_text(e)}" } } }
+}
+
+/// Starts the program or the first request without waiting for an answer.
+pub fn McpServer.start(mut s: McpServer, home: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    s.stop()
+    s.state = .Waiting
+    s.errors.clear()
+    s.asked_old = false
+    s.stuck = false
+    s.version = ""
+    s.http.session = ""
+    try {
+        if !s.is_http() { s.run(s.program(home)?, "")? }
+        if s.only_old { s.greet_old()? } else { s.version = MCP_NEW; s.waiting_for = HELLO; s.send(HELLO, "server/discover", "", "")? }
+    } catch { Failed { msg } => s.give_up(msg) }
+}
+
+/// A request as one line of JSON. `members` is what goes in `params`, without the braces.
+pub fn rpc_text(id: u64, method: str, members: str, version: str) -> str {
+    let meta = if version != MCP_NEW { "" } else {
+        "${if members.is_empty() { "" } else { "," }}\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$MCP_NEW\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"hermes\",\"version\":\"0.1.0\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+    }
+    "{\"jsonrpc\":\"2.0\",${if id == 0 { "" } else { "\"id\":$id," }}\"method\":\"$method\",\"params\":{$members$meta}}"
+}
+
+/// Sends a request, or a notification when `id` is 0. `tool` is the tool's name in a call.
+// shortcut: a server that stops reading while more than 64 KB waits for it holds this up; needs a write with a time limit, which std doesn't have.
+fn McpServer.send(mut s: McpServer, id: u64, method: str, members: str, tool: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failed } {
+    s.asked_at = std.sys.Clock.now()
+    let text = rpc_text(id, method, members, s.version)
+    if s.is_http() { s.post(text, method, tool)?; return }
+    if s.child.len_linear() == 0 { fail Failed { msg: "it isn't running" } }
+    // A server that has quit shows it on its output, with the reason.
+    try { s.child[0].write_all("$text\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn McpServer.post(mut s: McpServer, text: str, method: str, tool: str) needs { std.sys.Process, std.sys.Env } fails { Failed } {
+    let config: str = "url = \"${curl_quote(s.spec.url)}\"\ngloboff\nproto = \"=http,https\"\nconnect-timeout = 20\ninclude\nsuppress-connect-headers\nheader = \"Content-Type: application/json\"\nheader = \"Accept: application/json, text/event-stream\"\n"
+    let headers = s.spec.headers.clone()
+    if !s.version.is_empty() { headers.push("MCP-Protocol-Version: ${s.version}") }
+    if !s.http.session.is_empty() { headers.push("MCP-Session-Id: ${s.http.session}") }
+    if s.version == MCP_NEW {
+        headers.push("Mcp-Method: $method")
+        if !tool.is_empty() { headers.push("Mcp-Name: $tool") }
+    }
+    for h in headers { config.push("header = \"${curl_quote(h)}\"\n") }
+    config.push("data-raw = \"${curl_quote(text)}\"\n")
+    s.http = HttpReply { session: s.http.session.clone() }
+    s.errors.clear()
+    let cmd = std.sys.command(system32("curl.exe"))
+    // As for the model: no .curlrc, no redirects, and nothing secret on the command line.
+    cmd.args = ["-q", "-sS", "-N", "-K", "-"]
+    s.run(cmd, config)?
+}
+
+enum Heard { Line { text: str }, Message { v: std.json.Value }, Quiet, Gone, Stopped }
+
+/// The next line of the server's output, waiting until `until` at most.
+fn McpServer.read_line(mut s: McpServer, until: u64, watch: std.sys.SignalWatcher) -> Heard needs { std.sys.Signals, std.sys.Clock } {
+    let from: u64 = 0
+    let ending = false
+    while true {
+        for i in from..s.buf.len() {
+            if s.buf.byte(i) == '\n' {
+                let all: [u8] = s.buf
+                let text = std.text.from_utf8_lossy(all[0..i]).trim_matches("\r")
+                s.buf.consume(i + 1)
+                return .Line { text }
+            }
+        }
+        from = s.buf.len()
+        if ending {
+            // The reason may still be on its way.
+            for _ in 0..20 { if (s.child[0].read_stderr_within(mut s.errors, 100_000_000) ?? 0) == 0 { break } }
+        }
+        if ending || from > MAX_MESSAGE {
+            if from == 0 || from > MAX_MESSAGE { return .Gone }
+            let text = std.text.from_utf8_lossy(s.buf)
+            s.buf.clear()
+            return .Line { text }
+        }
+        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { return .Stopped }
+        let quiet = false
+        let n = try { s.child[0].read_stdout_within(mut s.buf, 50_000_000)? } catch { std.sys.IoError { kind: .TimedOut, .. } => { quiet = true; 0 }, _ => 0 }
+        let _ = s.child[0].read_stderr_within(mut s.errors, 0) ?? 0
+        if s.errors.len() > 4000 { s.errors.consume(s.errors.len() - 4000) }
+        if n > 0 { continue }
+        // Something it started can hold its output open after it has quit.
+        if !quiet || (s.child[0].try_wait() ?? .None) is .Some(_) { ending = true; continue }
+        if std.sys.Clock.now() >= until { return .Quiet }
+    }
+    .Gone
+}
+
+/// The next JSON message. What isn't one, such as a start-up banner, is passed over.
+fn McpServer.hear(mut s: McpServer, until: u64, watch: std.sys.SignalWatcher) -> Heard needs { std.sys.Signals, std.sys.Clock } {
+    while s.child.len_linear() > 0 {
+        let got = s.read_line(until, watch)
+        let text: str = ""
+        match got {
+            .Line { text: l } => { text = if s.is_http() { s.http.take(l) } else { l.clone() } }
+            .Gone => {
+                if !s.is_http() || s.http.body.trim().is_empty() { return .Gone }
+                text = s.http.body.clone()
+                s.http.body = ""
+                if !is_json_object(text) { s.errors.clear(); s.errors.push_str(one_line(text, 300)); return .Gone }
+            }
+            _ => return got
+        }
+        if text.trim().is_empty() { continue }
+        if (try std.json.Value.parse(text)) is .Ok(v) && v.is_object() {
+            if s.is_http() && s.http.status >= 400 && v.get_view("jsonrpc") is .None { s.errors.clear(); s.errors.push_str(one_line(error_text(text), 300)); return .Gone }
+            if v.get_view("method") is .None { s.stuck = false }
+            return .Message { v: v.clone() }
+        }
+        if std.sys.Clock.now() >= until { return .Quiet }
+    }
+    .Gone
+}
+
+/// Takes a line of curl's output: headers, then JSON or an event stream. Returns an event's data once it's whole.
+pub fn HttpReply.take(mut r: HttpReply, l: str) -> str {
+    if r.in_headers {
+        if l.starts_with("HTTP/") { r.status = std.text.parse_u64(std.text.split_whitespace(l).get(1) ?? "") ?? 0 }
+        else if std.text.ascii_lower_str(l).starts_with("mcp-session-id:") { r.session = l[15..].trim() }
+        // A "100 Continue" comes before the real headers.
+        else if l.is_empty() && r.status >= 200 { r.in_headers = false }
+        return ""
+    }
+    if r.event.len() + r.body.len() > MAX_MESSAGE { return "" }
+    if l.starts_with("data:") { r.event.push("${l[5..].trim()}\n") }
+    else if l.is_empty() && !r.event.is_empty() { return std.mem.take(mut r.event) }
+    else if !l.is_empty() && r.event.is_empty() && !l.starts_with(":") && !l.starts_with("event:") && !l.starts_with("id:") && !l.starts_with("retry:") { r.body.push("$l\n") }
+    ""
+}
+
+/// Why the server's output ended.
+fn McpServer.reason(s: McpServer) -> str {
+    let said = one_line(error_text(std.text.from_utf8_lossy(s.errors)), 300)
+    if s.is_http() && s.http.status == 401 || s.http.status == 403 { return "HTTP ${s.http.status}: it wants other credentials. See its headers in config.json" }
+    if s.http.status >= 300 && s.http.status < 400 { return "HTTP ${s.http.status}: it has moved. Put its new address in config.json" }
+    if s.http.status >= 400 { return "HTTP ${s.http.status}: $said" }
+    if s.is_http() { return if said.is_empty() { "it sent no answer" } else { said } }
+    if said.is_empty() { "it quit" } else { "it quit: $said" }
+}
+
+fn McpServer.greet_old(mut s: McpServer) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failed } {
+    s.asked_old = true
+    s.version = ""
+    s.waiting_for = INIT
+    s.send(INIT, "initialize", "\"protocolVersion\":\"${MCP_OLD[0]}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hermes\",\"version\":\"0.1.0\"}", "")?
+}
+
+fn McpServer.ask_tools(mut s: McpServer, cursor: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failed } {
+    if cursor.is_empty() { s.tools = []; s.notes = []; s.pages = 0 }
+    s.waiting_for = s.new_id()
+    s.send(s.waiting_for, "tools/list", if cursor.is_empty() { "" } else { "\"cursor\":${std.json.encode(cursor)}" }, "")?
+}
+
+fn McpServer.new_id(mut s: McpServer) -> u64 { s.next_id += 1; s.next_id - 1 }
+
+/// Goes on connecting until the server is ready, has failed or `until` comes. False when Ctrl+C was pressed.
+pub fn McpServer.connect(mut s: McpServer, home: str, until: u64, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Clock } {
+    while s.state is .Waiting {
+        let probing = !s.asked_old && s.waiting_for == HELLO && !s.is_http()
+        let probe_end = s.asked_at + OLD_AFTER_NS
+        try {
+            match s.hear(if probing { std.num.min(until, probe_end) } else { until }, watch) {
+                .Stopped => return false
+                .Quiet => {
+                    let now = std.sys.Clock.now()
+                    // Older servers may not answer a greeting they don't know. A new one that was just slow still can.
+                    if probing && now >= probe_end { s.greet_old()? }
+                    else if now > s.asked_at + CONNECT_NS { s.give_up("no answer after ${CONNECT_NS / 1_000_000_000} seconds") }
+                    else if now >= until { return true }
+                }
+                .Gone => {
+                    let refused = s.is_http() && s.http.status >= 400 && s.http.status != 401 && s.http.status != 403
+                    if refused && s.waiting_for == HELLO { s.greet_old()? }
+                    else if !s.is_http() && !s.only_old && s.version == MCP_NEW && s.waiting_for == HELLO { s.only_old = true; s.start(home) }
+                    else { s.give_up(s.reason()) }
+                }
+                .Message { v } => {
+                    s.on_connect(v, until, watch)?
+                    // Even if it never stops talking.
+                    if s.state is .Waiting && std.sys.Clock.now() >= until { return true }
+                }
+                .Line { .. } => {}
+            }
+        } catch { Failed { msg } => s.give_up(msg) }
+    }
+    true
+}
+
+fn strings_in(v: Option<view std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_str() is .Some(t) { out.push(t) } } }
+    out
+}
+
+/// One message while connecting.
+fn McpServer.on_connect(mut s: McpServer, v: std.json.Value, until: u64, watch: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if v.get_view("method") is .Some(_) { s.answer(v); return }
+    let id = if v.get_view("id") is .Some(n) { n.as_u64() ?? s.waiting_for } else { s.waiting_for }
+    let result = v.get_view("result")
+    if id == HELLO && s.version != MCP_NEW && result is .None { return }
+    if id == HELLO {
+        let versions = if result is .Some(r) { strings_in(r.get_view("supportedVersions")) } else { [] }
+        let code: i64 = 0
+        if v.get_view("error") is .Some(e) {
+            if e.get_view("code") is .Some(c) { code = c.as_i64() ?? 0 }
+            if code == -32022 && e.get_view("data") is .Some(d) { versions = strings_in(d.get_view("supported")) }
+        }
+        if versions.contains(MCP_NEW) { s.version = MCP_NEW; s.ask_tools("")?; return }
+        if (code == -32022 || result is .Some(_)) && !versions.any({ x => MCP_OLD.any({ o => o == x }) }) {
+            fail Failed { msg: "it speaks only MCP versions hermes doesn't: ${one_line(std.text.join(versions, ", "), 100)}" }
+        }
+        if !s.asked_old { s.greet_old()? }
+        return
+    }
+    if id != s.waiting_for { return }
+    let .Some(r) = result else {
+        // A server without tools doesn't know the method.
+        if id != INIT && error_code(v) == -32601 { s.state = .Ready; return }
+        fail Failed { msg: one_line(error_text(v.encode()), 300) }
+    }
+    if id == INIT {
+        s.version = if r.get_view("protocolVersion") is .Some(p) { p.as_str() ?? "" } else { "" }
+        if !MCP_OLD.any({ o => o == s.version }) { fail Failed { msg: "it speaks an MCP version hermes doesn't: ${one_line(s.version, 40)}" } }
+        s.send(0, "notifications/initialized", "", "")?
+        if s.is_http() { while s.hear(std.num.min(until, std.sys.Clock.now() + 10_000_000_000), watch) is .Message { .. } {} }
+        s.ask_tools("")?
+        return
+    }
+    s.add_tools(r)
+    s.pages += 1
+    let next = if r.get_view("nextCursor") is .Some(c) { c.as_str() ?? "" } else { "" }
+    if next.is_empty() { s.state = .Ready } else if s.pages >= 20 { s.notes.push("its tool list goes on after 20 pages; the rest is left out"); s.state = .Ready } else { s.ask_tools(next)? }
+    if s.state is .Ready && s.is_http() { s.stop() }
+}
+
+fn error_code(v: std.json.Value) -> i64 {
+    if v.get_view("error") is .Some(e) && e.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+}
+
+/// Older servers may ask the client things. Only a ping gets a real answer; hermes offers nothing else.
+fn McpServer.answer(mut s: McpServer, v: std.json.Value) needs { std.sys.Process } {
+    let .Some(id) = v.get_view("id") else { return }
+    if s.version == MCP_NEW || s.is_http() || s.child.len_linear() == 0 { return }
+    let ping = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" } == "ping"
+    let rest = if ping { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}" }
+    try { s.child[0].write_all("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},$rest}\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Runs a tool. `args` is a JSON object. `stop` is set when the user pressed Ctrl+C.
+pub fn McpServer.call(mut s: McpServer, home: str, tool: str, args: str, watch: std.sys.SignalWatcher, mut stop: bool) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    for attempt in 0..2 {
+        // The answer may have come in the meantime, which clears `stuck`.
+        if s.stuck && s.hear(0, watch) is .Stopped { stop = true; fail Failed { msg: "interrupted by the user. Not run." } }
+        if s.stuck || s.state is .Failed { .. } || (!s.is_http() && s.has_quit()) { s.start(home) }
+        if !s.connect(home, std.sys.Clock.now() + CONNECT_NS, watch) { stop = true; fail Failed { msg: "interrupted by the user. Not run." } }
+        if s.state is .Failed { why } { fail Failed { msg: "the MCP server ${s.name} doesn't work: $why" } }
+        if !(s.state is .Ready) { fail Failed { msg: "the MCP server ${s.name} isn't ready" } }
+        let id = s.new_id()
+        s.send(id, "tools/call", "\"name\":${std.json.encode(tool)},\"arguments\":$args", tool)?
+        let until = std.sys.Clock.now() + s.spec.timeout_s * 1_000_000_000
+        while true {
+            // Checked here too, for a server that never stops talking.
+            let heard: Heard = if std.sys.Clock.now() > until { .Quiet } else { s.hear(until, watch) }
+            // The server forgot this session, so it didn't run anything: start a new one.
+            if s.is_http() && s.http.status == 404 && !s.http.session.is_empty() && attempt == 0 && (heard is .Gone || heard is .Message { .. }) { s.start(home); break }
+            match heard {
+                .Stopped => { s.cancel(id); stop = true; fail Failed { msg: "interrupted by the user" } }
+                .Quiet => { s.cancel(id); s.stuck = !s.is_http(); fail Failed { msg: "no answer after ${s.spec.timeout_s} seconds. It may still be working on it." } }
+                .Gone => {
+                    let why = s.reason()
+                    s.stop()
+                    if s.is_http() { fail Failed { msg: why } }
+                    s.state = .Failed { why: why.clone() }
+                    fail Failed { msg: "the MCP server ${s.name} stopped during this call: $why. Part of the work may be done. The next call starts it again." }
+                }
+                .Message { v } => {
+                    if v.get_view("method") is .Some(_) { s.answer(v); continue }
+                    let own = if v.get_view("id") is .Some(n) { n.as_u64() is .Some(x) && x == id } else { false }
+                    if !own && !(s.is_http() && v.get_view("error") is .Some(_)) { continue }
+                    if s.is_http() { s.stop() }
+                    return tool_answer(v)?
+                }
+                .Line { .. } => {}
+            }
+        }
+    }
+    fail Failed { msg: "the MCP server ${s.name} keeps forgetting the session" }
+}
+
+fn McpServer.cancel(mut s: McpServer, id: u64) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // Over HTTP, hanging up is the way to cancel.
+    if s.is_http() { s.stop(); return }
+    s.send(0, "notifications/cancelled", "\"requestId\":$id,\"reason\":\"stopped by the user or a time limit\"", "") ?? ()
+}
+
+/// What the model sees of a `tools/call` response.
+pub fn tool_answer(v: std.json.Value) -> str fails { Failed } {
+    let .Some(r) = v.get_view("result") else { fail Failed { msg: one_line(error_text(v.encode()), 2000) } }
+    let kind = if r.get_view("resultType") is .Some(t) { t.as_str() ?? "" } else { "complete" }
+    if kind != "complete" { fail Failed { msg: "the server wants something hermes can't give (${one_line(kind, 40)})" } }
+    let out: str = ""
+    if r.get_view("content") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            let get = [text_at(c, "type"), text_at(c, "text"), text_at(c, "mimeType"), text_at(c, "uri")]
+            match get[0] {
+                "text" => out.push("${get[1]}\n")
+                "resource_link" => out.push("[link: ${get[3]}]\n")
+                "resource" => if c.get_view("resource") is .Some(x) { out.push("[${text_at(x, "uri")}]\n${text_at(x, "text")}\n") }
+                _ => out.push("[${get[0]} ${get[2]}, not shown]\n")
+            }
+        }
+    }
+    if out.trim().is_empty() && r.get_view("structuredContent") is .Some(x) { out = x.encode() }
+    out = squeeze(out.trim(), 50000)
+    let failed = if r.get_view("isError") is .Some(e) { e.as_bool() ?? false } else { false }
+    if failed { fail Failed { msg: if out.is_empty() { "the tool failed without saying why" } else { "the server reports: $out" } } }
+    if out.is_empty() { "(no output)" } else { out }
+}
+
+fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }

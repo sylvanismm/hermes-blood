@@ -20,6 +20,8 @@ pub struct Config {
     pub provider: str = ""
     /// What to try, in order, when the current model fails.
     @std.Json(omit_empty: true) pub fallbacks: Vec<Fallback> = []
+    /// Kept as text, so saving the settings changes nothing in it.
+    @std.Json(rename: "mcpServers", raw: true, omit_empty: true) pub mcp_servers: str = ""
 }
 
 /// The data folder. `HERMES_BLOOD_HOME` moves it, which the tests use.

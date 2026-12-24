@@ -1,0 +1,65 @@
+namespace hermes
+
+fn value(s: str) -> std.json.Value { try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+test "server settings are read, with secrets kept aside" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MY_KEY", "k-123456789")
+        let secrets: Vec<str> = []
+        let s = read_spec(value(r#"{"command":"npx","args":["-y","x"],"env":{"API_TOKEN":"${MY_KEY}","MODE":"plainvalue"},"trust":["read"],"timeout":5}"#), mut secrets)?
+        assert s.command == "npx" && s.args == ["-y", "x"] && s.env == ["API_TOKEN=k-123456789", "MODE=plainvalue"]
+        assert s.trusted == ["read"] && !s.trust_all && s.timeout_s == 5 && secrets == ["k-123456789"]
+        let h = read_spec(value(r#"{"url":"https://x/mcp","headers":{"Authorization":"Bearer abcdefgh1"},"trust":true}"#), mut secrets)?
+        assert h.headers == ["Authorization: Bearer abcdefgh1"] && h.trust_all && secrets[1] == "abcdefgh1"
+        assert read_spec(value(r#"{"disabled":true}"#), mut secrets)?.off
+        for bad in [r#"{}"#, r#"{"command":"a","url":"https://x"}"#, r#"{"command":"a","args":[1]}"#, r#"{"command":"a","env":{"A":"${NOT_SET}"}}"#, r#"{"url":"file:///c:/x"}"#,
+            r#"{"url":"http://far.example/mcp","headers":{"Authorization":"x"}}"#, r#"{"url":"https://x","headers":{"A":"b\r\nEvil: 1"}}"#, r#"{"command":"a","cwd":"sub"}"#, r#"{"command":"a","trust":"yes"}"#, r#"[]"#] {
+            assert (try read_spec(value(bad), mut secrets)) is .Err(_)
+        }
+    }
+}
+
+test "saving the settings keeps mcpServers as it was" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/config.json", r#"{"base_url":"u","model":"m","mcpServers":{"a":{"command":"x","unknown":[1,2.50]}}}"#)?
+        let cfg = load_config("/h")?
+        save_config("/h", cfg)?
+        assert std.sys.Fs.read_text("/h/config.json")?.replace(" ", "").replace("\n", "").contains(r#""mcpServers":{"a":{"command":"x","unknown":[1,2.50]}}"#)
+        save_config("/h", Config { model: "m" })?
+        assert !std.sys.Fs.read_text("/h/config.json")?.contains("mcpServers")
+    }
+}
+
+test "tool names fit what providers accept and stay apart" {
+    assert mcp_name("git hub", "a.b") == "mcp_git_hub_a_b"
+    let long = std.text.repeat("x", 90)
+    assert mcp_name("s", long).len() == 64 && mcp_name("s", long) != mcp_name("s", "${long}y")
+    assert object_schema(.None).contains("\"properties\":{}") && object_schema(.Some(value("{}"))) == "{\"type\":\"object\",\"properties\":{}}"
+    assert object_schema(.Some(value("[]"))).is_empty() && object_schema(.Some(value("{\"type\":\"string\"}"))).is_empty()
+}
+
+test "arguments for a .cmd program can't break out of cmd.exe's quotes" {
+    assert batch_line("C:\\n\\npx.cmd", ["-y", "a & b", "C:\\x\\"])? == "/d /s /c \"\"C:\\n\\npx.cmd\" \"-y\" \"a & b\" \"C:\\x\\\\\"\""
+    for bad in ["a\" & calc", "%PATH%", "a\nb"] { assert (try batch_line("x.cmd", [bad.clone()])) is .Err(_) }
+}
+
+test "answers of every kind become text" {
+    assert tool_answer(value(r#"{"result":{"content":[],"structuredContent":{"a":1}}}"#))? == "{\"a\":1}"
+    assert tool_answer(value(r#"{"result":{"content":[]}}"#))? == "(no output)"
+    for bad in [r#"{"error":{"code":1,"message":"no"}}"#, r#"{"result":{"isError":true}}"#, r#"{"result":{"resultType":"task"}}"#, "{}"] { assert (try tool_answer(value(bad))) is .Err(_) }
+}
+
+test "HTTP answers are taken from an event stream or a plain body" {
+    let r = HttpReply {}
+    for l in ["HTTP/1.1 100 Continue", "", "HTTP/2 200", "Mcp-Session-Id: abc", ""] { assert r.take(l).is_empty() }
+    for l in [": hi", "", "event: message", "data: {\"a\":", "data: 1}"] { assert r.take(l).is_empty() }
+    assert r.take("") == "{\"a\":\n1}\n"
+    assert r.session == "abc" && r.status == 200 && r.body.is_empty()
+    let _ = r.take("{\"b\":2}")
+    assert r.body == "{\"b\":2}\n"
+}
+
+test "numbers in arguments reach the server unchanged" {
+    for n in ["12345678901234567890", "1.50", "-0", "1e30"] { assert value("{\"n\":$n}").encode() == "{\"n\":$n}" }
+}

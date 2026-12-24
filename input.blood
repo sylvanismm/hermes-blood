@@ -1,0 +1,61 @@
+/// Messages of several lines: a pasted block, or lines typed with a backslash at the end.
+namespace hermes
+
+/// How long a paste may pause between two lines.
+const PASTE_GAP_MS: u64 = 60
+
+/// Whether typed or pasted text is waiting that no read has returned yet.
+fn text_waiting() -> bool needs { ConsoleInput } {
+    let seen = [std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }; 64]
+    let got: u32 = 0
+    if ConsoleInput.peek(ConsoleInput.get_std_handle(-10), mut seen, 64, mut got) == 0 { return false }
+    // A key going up, the mouse and window changes wait there too. Only a key going down with a character is text.
+    for i in 0..got.to_u64() { if seen[i].event_type == std.sys.WIN_KEY_EVENT && seen[i].d0 != 0 && seen[i].d2 >> 16 != 0 { return true } }
+    false
+}
+
+/// Whether more text follows right behind the last line, which no one types that fast.
+pub fn Input.more_follows(inp: Input) -> bool needs { std.sys.Stdio, std.sys.Clock, ConsoleInput } {
+    if !std.sys.Stdio.is_tty(0) { return false }
+    if !inp.buf.is_empty() { return true }
+    for _ in 0..PASTE_GAP_MS / 10 {
+        if text_waiting() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    text_waiting()
+}
+
+/// The lines as one message. Blank ones around it go; the indentation inside stays.
+pub fn join_lines(lines: Vec<str>) -> str {
+    let first = lines.find_index({ l => !l.trim().is_empty() }) ?? lines.len()
+    if first == lines.len() { return "" }
+    let kept = [lines[i].clone() for i in first..lines.len()]
+    let all = std.text.join(kept, "\n").trim_end()
+    if all.contains("\n") { all } else { all.trim() }
+}
+
+/// One message: a line, a pasted block, or several lines where all but the last end in a backslash.
+// shortcut: lines typed ahead while a reply runs also arrive as one message; telling them from a paste needs a raw-mode editor.
+pub fn Input.message(mut inp: Input, ui: Ui, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock, ConsoleInput } {
+    if !std.sys.Stdio.is_tty(0) { return inp.line(watch) }
+    let lines: Vec<str> = []
+    let open = false
+    while true {
+        match inp.raw_line(watch) {
+            .End => { if lines.is_empty() { return .End }; break }
+            .CtrlC => return .CtrlC
+            .Text { s } => {
+                let more = inp.more_follows()
+                if open && !more && s.trim().is_empty() {
+                    // Nothing followed, so it was no more than a backslash: a folder's name, perhaps.
+                    lines[lines.len() - 1].push("\\")
+                    break
+                }
+                open = !more && s.ends_with("\\")
+                lines.push(if open { s[0..s.len() - 1].clone() } else { s.clone() })
+                if open { say(ui.dim("... ")) } else if !more { break }
+            }
+        }
+    }
+    .Text { s: join_lines(lines) }
+}

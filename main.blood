@@ -16,9 +16,17 @@ const HELP: str = """
 /skills           list skills; /skill-name uses one
 /resume [id]      list past sessions, or continue one
 /compress         summarize older messages now
+/undo [N]         take back the last question, or the last N
+/retry            ask the last question again
+/branch [title]   go on in a copy of this session
+/title [title]    show or set the session's title
+/save [file]      export the chat, as text if the name ends in .txt, else Markdown
+/rollback [N]     list file edits, or undo the newest N
+/mcp              list the MCP servers and their tools
 /usage            show how full the context is
 /quit             leave (also /exit, or Ctrl+Z then Enter)
 Ctrl+C            stop the current reply or command
+A line that ends in \\ goes on in the next one. A pasted block is one message.
 """
 
 pub fn main() -> u8 needs { std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys, std.os.Libc } {
@@ -74,8 +82,12 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     let a = Agent {
         ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: now.active_key(), providers, secrets, can_ask: tty && question.is_empty() && !is_child, input,
         id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(),
-        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [] }, jobs, is_child, web_ok: []
+        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear()
     }
+    defer close_agent(move a)
+    a.add_project()
+    // A subagent works without MCP: each would start every server again.
+    if !is_child { a.start_mcp() }
     if !question.is_empty() {
         let ok = a.turn(question, watch)
         if is_child && ok { say("\n$mark\n${a.msgs[a.msgs.len() - 1].content}\n") }
@@ -87,7 +99,7 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     let last_ctrl_c = false
     while true {
         say("\n${ui.red("❯ ")}")
-        match a.input.line(watch) {
+        match a.input.message(ui, watch) {
             .End => { say("\n"); break }
             .CtrlC => {
                 if last_ctrl_c { say("\n"); break }
@@ -174,13 +186,15 @@ fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio, std.sy
     a.forget_shell()
     // A session that stopped mid-call has calls without answers, which servers refuse.
     a.msgs = repair(msgs)
+    // What is said next must not land behind the broken part, where the next resume would drop it.
+    if a.msgs.len() < msgs.len() { rewrite_session(a.home, id, a.msgs)? }
     // The system prompt has changed since, so Anthropic would refuse the thinking that followed the old one.
     for i in 0..a.msgs.len() { a.msgs[i].blocks = "" }
     a.saved = a.msgs.len()
     a.id = id.clone()
     a.web_ok = []
     a.tokens = 0
-    say("${a.ui.dim("resumed $id: ${clean(session_title(a.msgs))} (${a.msgs.len()} messages)")}\n")
+    say("${a.ui.dim("resumed $id: ${clean(title_of(a.home, id, a.msgs))} (${a.msgs.len()} messages)")}\n")
 }
 
 /// Drops the end of a chat from the first tool call that never got its answers.
@@ -214,10 +228,12 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             a.tokens = 0
             a.todos = []
             a.web_ok = []
+            a.unsent = ""
             a.seen = Map.new()
             a.forget_shell()
             a.id = fresh_id(a.home)
             a.system = system_prompt(a.home, a.cwd)?
+            a.add_project()
             say("${a.ui.dim("new session")}\n")
         }
         "/model" => {
@@ -245,7 +261,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             let ids = list_sessions(a.home)
             for i in 0..ids.len() {
                 if i == 15 { break }
-                say("${ids[i]}  ${a.ui.dim(clean(session_title(load_session(a.home, ids[i]) ?? [])))}\n")
+                say("${ids[i]}  ${a.ui.dim(clean(title_of(a.home, ids[i], load_session(a.home, ids[i]) ?? [])))}\n")
             }
             say("${a.ui.dim(if ids.is_empty() { "no sessions yet" } else { "/resume ID continues one" })}\n")
         }
@@ -254,6 +270,16 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             let done = a.compress(watch)
             say("${a.ui.dim(if done { "summarized; about ${thousands(a.used_tokens())} tokens now" } else if a.stop { "interrupted" } else { "nothing was summarized" })}\n")
         }
+        "/undo" => a.undo(rest)?
+        "/retry" => {
+            let text = a.retry_text()?
+            let _ = a.turn(text, watch)
+        }
+        "/branch" => a.branch(rest)?
+        "/title" => a.title(rest)?
+        "/save" => a.export(rest)?
+        "/rollback" => a.rollback(rest)?
+        "/mcp" => a.show_mcp(watch)
         "/usage" => {
             let used = a.used_tokens()
             let kind = if a.tokens == 0 { "about " } else { "" }

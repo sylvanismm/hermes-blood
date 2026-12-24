@@ -10,6 +10,8 @@ It can search the web and read pages, and asks before it opens a site for the fi
 
 It works in the folder you start it from and asks before it changes anything outside it, reads outside it, or runs a command that does more than look. Settings, sessions, memory and skills live in `%LOCALAPPDATA%\hermes-blood`.
 
+In a chat, a pasted block is one message, and a line that ends in `\` goes on in the next one. Instructions for a project come from the first of these it has: `.hermes.md`, `AGENTS.md`, `CLAUDE.md`, or Cursor rules.
+
 ## Commands, jobs and subagents
 
 - `cd` and `$env:` changes carry over from one command to the next, until `/new`. Commands that run without asking never get changed variables.
@@ -31,6 +33,17 @@ Settings to add by hand in `config.json`:
     "fallbacks": [{"provider": "anthropic", "model": "claude-sonnet-5-6"}]
 
 `context_tokens` there is the model's context window. Setup fills it in when the server says what it is.
+
+## MCP servers
+
+Add them to `config.json` in the data folder. A project can't add any.
+
+    "mcpServers": {
+      "files": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\notes"], "trust": ["read_text_file"] },
+      "web": { "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${MY_TOKEN}" }, "timeout": 60 }
+    }
+
+Every call asks first, unless `trust` is `true` or lists that tool. `${NAME}` in `env` and `headers` is read from the environment. Programs run in the data folder unless `cwd` says otherwise, and get only basic variables plus `env`. `"disabled": true` turns a server off; `/mcp` shows them all.
 
 ## Build and test
 

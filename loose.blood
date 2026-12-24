@@ -1,0 +1,73 @@
+/// For `patch`: finds `old` when only its indentation or trailing spaces differ from the file.
+namespace hermes
+
+struct LineSpan { start: u64, end: u64, next: u64 }
+
+fn line_spans(text: str) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let next = std.text.skip_bytes(text, start) { b => b != '\n' }
+        let end = if next > start && text.byte(next - 1) == '\r' { next - 1 } else { next }
+        if next < text.len() { next += 1 }
+        out.push(LineSpan { start, end, next })
+        start = next
+    }
+    out
+}
+
+fn indent_of(line: str) -> str {
+    let n = std.text.skip_bytes(line, 0) { b => b == ' ' || b == '\t' }
+    line[0..n].clone()
+}
+
+struct Shift { from: str, to: str }
+
+/// One line of the new text, moved from the model's indentation to the file's.
+fn shift_line(line: str, shifts: Vec<Shift>) -> str fails { Failed } {
+    if line.trim().is_empty() { return "" }
+    let had = indent_of(line)
+    let best = shifts.len()
+    for i in 0..shifts.len() {
+        if had.starts_with(shifts[i].from) && (best == shifts.len() || shifts[i].from.len() > shifts[best].from.len()) { best = i }
+    }
+    if best < shifts.len() {
+        let rest = had[shifts[best].from.len()..].clone()
+        let to = shifts[best].to.clone()
+        if !(to.contains("\t") && rest.contains(" ")) && !(to.contains(" ") && rest.contains("\t")) { return "$to$rest${line[had.len()..]}" }
+    }
+    fail Failed { msg: "old_string matches only with other indentation, and new_string can't be lined up with it. Read the file again and copy the text exactly." }
+}
+
+/// `text` with the one place that equals `old`, spaces at line ends and starts aside, replaced by `new`.
+pub fn loose_replace(text: str, old: str, new: str) -> str fails { Failed } {
+    let find = old.replace("\r\n", "\n")
+    let whole = find.ends_with("\n")
+    let want = (if whole { find[0..find.len() - 1].clone() } else { find }).split("\n")
+    let spans = line_spans(text)
+    let hits: Vec<u64> = []
+    if want.any({ w => !w.trim().is_empty() }) && spans.len() >= want.len() {
+        for i in 0..spans.len() - want.len() + 1 {
+            let same = true
+            for k in 0..want.len() {
+                if text[spans[i + k].start..spans[i + k].end].trim() != want[k].trim() { same = false; break }
+            }
+            if same { hits.push(i) }
+        }
+    }
+    if hits.is_empty() { fail Failed { msg: "old_string isn't in the file. Read it again and copy the text exactly." } }
+    if hits.len() > 1 { fail Failed { msg: "old_string isn't there exactly, and ${hits.len()} places match apart from spaces. Copy the text exactly, with surrounding lines." } }
+    let shifts: Vec<Shift> = []
+    for k in 0..want.len() {
+        if want[k].trim().is_empty() { continue }
+        let s = Shift { from: indent_of(want[k]), to: indent_of(text[spans[hits[0] + k].start..spans[hits[0] + k].end]) }
+        if shifts.any({ x => x.from == s.from && x.to != s.to }) {
+            fail Failed { msg: "old_string's indentation doesn't fit the file's. Read the file again and copy the text exactly." }
+        }
+        shifts.push(s)
+    }
+    let last = spans[hits[0] + want.len() - 1]
+    let put: Vec<str> = []
+    for l in new.replace("\r\n", "\n").split("\n") { put.push(shift_line(l, shifts)?) }
+    "${text[0..spans[hits[0]].start]}${std.text.join(put, if text.contains("\r\n") { "\r\n" } else { "\n" })}${text[(if whole { last.next } else { last.end })..]}"
+}

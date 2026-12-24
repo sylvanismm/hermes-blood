@@ -73,12 +73,20 @@ pub struct Agent {
     pub jobs: view Jobs
     /// A subagent: it can't start others, change memory or skills, or save its chat.
     pub is_child: bool = false
+    /// Files changed by tools, for /rollback.
+    pub edits: Vec<FileEdit>
+    /// The last question, if it failed before anything came back.
+    pub unsent: str = ""
+    pub mcp: Vec<McpServer>
+    /// Whether slow servers have had their time before the first question.
+    pub mcp_waited: bool = false
 }
 
 /// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
 pub fn Agent.tool_list(a: Agent) -> str {
     let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL]
     if !a.is_child { groups.push(DELEGATE_TOOLS.trim()) }
+    for t in a.mcp_tools() { groups.push(t.clone()) }
     "[${std.text.join(groups, ",\n")}]"
 }
 
@@ -136,6 +144,10 @@ fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.
     say("${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim(if always.is_empty() { "[y/N]" } else { "[y/N, a = always this session: ${reveal(always)}]" })} ")
     match a.input.line(watch) {
         .Text { s } => {
+            if a.input.more_follows() {
+                a.input.forget()
+                fail Failed { msg: "the answer was pasted text of several lines, which doesn't count as a yes. Not done." }
+            }
             let yes = std.text.ascii_lower_str(s)
             if yes == "y" || yes == "yes" { return false }
             if !always.is_empty() && (yes == "a" || yes == "always") { return true }
@@ -184,7 +196,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
                 }
             }
             if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  write $path\n${squeeze(x.content, 20000)}", watch)? }
-            save(path, x.content)?
+            a.save_edit(path, x.content)?
             a.remember_file(path)
             "Wrote $path (${x.content.len()} bytes)."
         }
@@ -196,7 +208,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             let text = replace_text(read_text_file(path)?, x.old_string, x.new_string, x.replace_all)?
             let change = "${marked(x.old_string, "  - ")}${marked(x.new_string, "  + ")}"
             if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  change $path\n${squeeze(change, 20000)}", watch)? } else { say(a.ui.dim(clean(clip(change, 1200)))) }
-            save(path, text)?
+            a.save_edit(path, text)?
             a.remember_file(path)
             "Changed $path."
         }
@@ -257,6 +269,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             a.mark(name, x.image_path)
             a.look_at(x, watch)?
         }
+        _ if name.starts_with("mcp_") => a.run_mcp(name, raw, watch)?
         _ => fail Failed { msg: "there's no tool named '$name'" }
     }
 }
@@ -288,15 +301,16 @@ pub fn show_todos(list: Vec<Todo>) -> str {
     out
 }
 
-fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "nobody can be asked in this mode. Decide yourself, or say what you'd need to know." } }
     let out: str = ""
     for q in x.questions {
         say("${a.ui.red("?")} ${a.ui.white(clean(q.question))}\n")
         for i in 0..q.choices.len() { say("  ${i + 1}. ${clean(q.choices[i])}\n") }
         if !q.choices.is_empty() { say(a.ui.dim(if q.multi_select { "  numbers, or your own words\n" } else { "  a number, or your own words\n" })) }
+        a.input.forget()
         say(a.ui.red("❯ "))
-        match a.input.line(watch) {
+        match a.input.message(a.ui, watch) {
             .Text { s } => {
                 let answer = s.clone()
                 let n = std.text.parse_u64(s) ?? 0
