@@ -94,6 +94,8 @@ pub struct Agent {
     pub tasks: Vec<(str, str)>
     /// The Telegram chat this session is held in.
     pub phone: Option<Phone> = .None
+    /// The tools that worked in this turn, for the line that ends it.
+    pub done: Vec<str> = []
     /// Replies are read aloud.
     pub speaks: bool = false
     /// The open browser, if there is one.
@@ -160,10 +162,11 @@ pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWa
     let why = if a.cfg.hooks.is_empty() { "" } else { a.run_hooks("pre_tool_call", name, input, watch).0 }
     let out = try { if !why.is_empty() { fail Failed { msg: "a hook of the user's refused this $name call: $why" } }; a.dispatch(name, raw, watch)? } catch {
         Failed { msg } => {
-            say("  ${a.ui.dim(clean(one_line(msg, 200)))}\n")
+            say("${a.ui.red("✗")} ${a.ui.dim(clean(one_line(msg, 200)))}\n")
             "error: $msg"
         }
     }
+    if !out.starts_with("error: ") { a.done.push(name.clone()) }
     // Secrets must not reach the chat or the session file, however a tool came across them.
     if a.key.len() >= 8 { out = out.replace(a.key, "[api key hidden]") }
     for s in a.secrets { out = out.replace(s, "[secret hidden]") }
@@ -172,7 +175,7 @@ pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWa
 }
 
 fn Agent.mark(a: Agent, name: str, detail: str) needs { std.sys.Stdio } {
-    say("${a.ui.red("•")} ${a.ui.white(name)} ${a.ui.dim(clean(one_line(detail, 100)))}\n")
+    say(tool_row(a.ui, name, clean(one_line(detail, 100))))
 }
 
 /// Asks for a yes. Shows all of `what`, with anything invisible made visible.

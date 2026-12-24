@@ -73,7 +73,9 @@ fn box_rows(ui: Ui, home: str, jobs: Vec<CronJob>, cfg: Config, now: i64, width:
 
 /// Asks for the next message. While nothing is typed, the box is kept up to date.
 pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    let ask = a.ui.red(if a.yolo { "yolo ❯ " } else { "❯ " })
+    if a.ui.color { a.ui.width = screen_width() }
+    let ask = a.prompt_text()
+    let above = a.prompt_rows()
     for t in a.ended_tasks() { say("\n$t") }
     say("\n$ask")
     let height: u64 = 0
@@ -83,7 +85,7 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
     while a.input.buf.is_empty() && std.sys.Stdio.is_tty(0) {
         let texts = a.ended_tasks()
         if !texts.is_empty() {
-            say(if height > 0 { "\r\u{1b}[${height}A\u{1b}[J" } else { "\r\u{1b}[J" })
+            say(if height + above > 0 { "\r\u{1b}[${height + above}A\u{1b}[J" } else { "\r\u{1b}[J" })
             for t in texts { say("$t\n") }
             say(ask)
             shown = ""
@@ -109,7 +111,7 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
         }
         if text != shown {
             // Without colors, moving the cursor isn't on either, so the box is drawn once.
-            let back = if !a.ui.color { "\n" } else if height > 0 { "\r\u{1b}[${height}A\u{1b}[J" } else { "\r\u{1b}[J" }
+            let back = if !a.ui.color { "\n" } else { "\r\u{1b}[${height + above}A\u{1b}[J" }
             say("$back$text$ask")
             shown = text
             height = if rows.is_empty() { 0 } else { rows.len() + 2 }
@@ -125,5 +127,7 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
         if typed { break }
     }
     for e in ended { a.cron_told.push(e.clone()) }
-    a.input.message(a.ui, watch)
+    let got = a.input.message(a.ui, watch)
+    if got is .Text { s } && std.sys.Stdio.is_tty(0) { a.frame_message(s) }
+    got
 }

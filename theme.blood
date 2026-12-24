@@ -7,7 +7,7 @@ const DIM: str = "\u{1b}[2;37m"
 const RESET: str = "\u{1b}[0m"
 
 @derive(Copy)
-pub struct Ui { pub color: bool }
+pub struct Ui { pub color: bool, pub width: u64 = 80 }
 
 pub fn Ui.paint(u: Ui, code: str, s: str) -> str { if u.color { "$code$s$RESET" } else { s.clone() } }
 pub fn Ui.red(u: Ui, s: str) -> str { u.paint(RED, s) }

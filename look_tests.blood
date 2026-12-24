@@ -1,0 +1,25 @@
+namespace hermes
+
+test "Markdown signs go, and what only looks like them stays" {
+    assert plain_line("## A **bold** `x**y` word") == "A bold x**y word"
+    assert plain_line("src/**/*.ts and lib/**/x") == "src/**/*.ts and lib/**/x"
+    assert plain_line("2 ** 3 ** 4") == "2 ** 3 ** 4" && plain_line("a ` b") == "a ` b" && plain_line("---") == "" && plain_line("- item") == "- item"
+    assert plain_line("- **Name:** ~~old~~ new") == "- Name: old new" && plain_line("#tag") == "#tag"
+}
+
+test "rows break at spaces and line up" {
+    let r = wrap_row("- one two three four", 11)
+    assert r.len() == 3 && r[0] == "- one two" && r[1] == "  three" && r[2] == "  four"
+    let long = wrap_row("see https://example.com/very/long/address now", 12)
+    assert long.len() == 3 && long[1] == "https://example.com/very/long/address"
+    assert wrap_row("| a | b | c | d |", 5).len() == 1 && wrap_row("short", 20)[0] == "short"
+}
+
+test "counts, names and the line that ends a turn" {
+    assert short_count(999) == "999" && short_count(1234) == "1.2K" && short_count(128000) == "128K" && short_count(1_000_000) == "1M"
+    assert pack_names(["aaaa", "bbbb", "cccc"], 16) == "aaaa, +2 more" && pack_names(["a", "b"], 40) == "a, b"
+    let ui = Ui { color: false }
+    assert tool_row(ui, "read_file", "a.txt") == "• read_file a.txt\n"
+    assert turn_footer(ui, ["read_file", "read_file", "patch", "x"], 12400, "19:02") == "─ 12.4s · read 2 files · edited 1 file · called 1 tool · 19:02\n"
+    assert turn_footer(ui, [], 900, "19:02") == "─ 19:02\n"
+}

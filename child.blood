@@ -35,7 +35,8 @@ fn drive_child(mut c: std.sys.IoChild, input: str, timeout_s: u64, watch: std.sy
         let quiet = false
         if open {
             let n = try { c.read_stdout_within(mut buf, 50_000_000)? } catch { std.sys.IoError { kind: .TimedOut, .. } => { quiet = true; 0 }, _ => ? }
-            if n > 0 { on_bytes(buf) } else if !quiet { open = false }
+            // Also with nothing, about every 50 ms, which is what turns the spinner.
+            if n > 0 || quiet { on_bytes(buf) } else { open = false }
         }
         if std.sys.Signals.try_recv(watch)? is .Some(_) { return .Interrupted }
         // Something left running in the background can hold the pipe open: the program's own exit ends the run.

@@ -139,7 +139,7 @@ fn Agent.check_site(mut a: Agent, u: std.url.Url, watch: std.sys.SignalWatcher) 
 
 /// All of it on screen, unlike `Agent.mark`: what is sent out mustn't hide behind a "...".
 fn Agent.mark_sent(a: Agent, name: str, what: str) needs { std.sys.Stdio } {
-    say("${a.ui.red("•")} ${a.ui.white(name)} ${a.ui.dim(reveal(one_line(what, MAX_URL)))}\n")
+    say(tool_row(a.ui, name, reveal(one_line(what, MAX_URL))))
 }
 
 pub fn Agent.web_extract(mut a: Agent, x: ExtractArgs, watch: std.sys.SignalWatcher) -> str

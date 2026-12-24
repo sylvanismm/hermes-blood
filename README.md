@@ -14,6 +14,8 @@ In a chat, a pasted block is one message, and a line that ends in `\` goes on in
 
 ## In a chat
 
+The screen looks like the original Hermes command line, in red and white: the banner, a status line with how full the chat is, a row per tool, and bars around messages. In a window under 80 columns the banner is one line. With `NO_COLOR` set, or when the output goes to a file or another program, it's plain text.
+
 `/help` lists every command. Some to know:
 
 - `/goal TEXT` works on something turn after turn until another look says it's done, 20 turns at most. `/loop 10m TASK` repeats a task in this chat, `/bg TASK` runs one beside it.

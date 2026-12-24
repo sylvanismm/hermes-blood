@@ -1,0 +1,383 @@
+/// The look of the original's command line in red and white: banner, status line, tool rows, answers, spinner.
+/// All of it needs a color terminal. Piped output stays plain, so scripts can read it.
+namespace hermes
+
+/// Width of the bars around messages. Fixed, so making the window narrower never breaks them.
+const BAR: u64 = 40
+
+fn repeated(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+/// The emoji and word for a tool. Others go by their own name.
+pub fn tool_look(name: str) -> (str, str) {
+    for (n, emoji, verb) in [("read_file", "📖", "Read"), ("write_file", "📝", "Write"), ("patch", "🔧", "Patch"), ("search_files", "🔎", "Grep"), ("terminal", "💻", "$$"), ("process_manage", "📟", "Process"),
+        ("web_search", "🔍", "Search"), ("web_extract", "📄", "Fetch"), ("browser", "🌐", "Browser"), ("execute_code", "🐍", "Exec"), ("delegate_task", "🔀", "Delegate"), ("cronjob", "⏰", "Cron"), ("todo_list", "📋", "Plan"),
+        ("memory", "🧠", "Memory"), ("session_search", "🔍", "Recall"), ("skills_list", "📚", "Skills"), ("skill_view", "📚", "Skill"), ("skill_manage", "📚", "Skill"), ("vision_analyze", "👀", "Vision"), ("image_generate", "🎨", "Create"), ("text_to_speech", "🔊", "Speak")] {
+        if n == name { return (emoji.clone(), verb.clone()) }
+    }
+    ("⚡", name.clone())
+}
+
+pub fn tool_row(ui: Ui, name: str, detail: str) -> str {
+    // delegate_task finds a subagent's steps by this form.
+    if !ui.color { return "• $name $detail\n" }
+    let (emoji, verb) = tool_look(name)
+    "$emoji ${ui.white(clean(verb))} ${ui.dim(detail)}\n"
+}
+
+/// 1234 as 1.2K.
+pub fn short_count(n: u64) -> str {
+    let (unit, div) = if n >= 1_000_000 { ("M", 1_000_000u64) } else if n >= 1000 { ("K", 1000u64) } else { return "$n" }
+    let tenths = n * 10 / div
+    if tenths % 10 == 0 { "${tenths / 10}$unit" } else { "${tenths / 10}.${tenths % 10}$unit" }
+}
+
+/// Takes pairs of a Markdown sign away. A `**` in a path or a sum isn't one.
+fn unmark(s: str, sign: str) -> str {
+    let out: str = ""
+    let rest = s.clone()
+    while true {
+        let at = std.text.find(rest, sign) ?? rest.len()
+        if at == rest.len() { break }
+        let after = rest[at + sign.len()..].clone()
+        let end = std.text.find(after, sign) ?? 0
+        let before_ok = at == 0 || " ([\"'>*_:-".contains(rest[rest.floor_char_boundary(at - 1)..at])
+        if end > 0 && before_ok && !after.starts_with(" ") && !after.starts_with("/") && after[0..end].trim_end().len() == end {
+            out.push("${rest[0..at]}${after[0..end]}")
+            rest = after[end + sign.len()..].clone()
+        } else {
+            out.push("${rest[0..at]}$sign")
+            rest = after
+        }
+    }
+    "$out$rest"
+}
+
+/// A line of an answer without the Markdown signs a terminal can't show. Code keeps all of its own.
+pub fn plain_line(line: str) -> str {
+    let t = line.trim()
+    if t.len() >= 3 && (t.replace("-", "").is_empty() || t.replace("_", "").is_empty() || t == "***") { return "" }
+    let hashes = std.text.skip_bytes(t, 0) { b => b == '#' }
+    let text = if hashes >= 1 && hashes <= 6 && t[hashes..].starts_with(" ") { t[hashes..].trim() } else { line.clone() }
+    let parts = text.split("`")
+    let whole = parts.len() % 2 == 1
+    let out: str = ""
+    for i in 0..parts.len() {
+        let code = whole && i % 2 == 1
+        out.push(if code { parts[i].clone() } else { unmark(unmark(parts[i], "**"), "~~") })
+        if !whole && i + 1 < parts.len() { out.push("`") }
+    }
+    out
+}
+
+/// Breaks prose at spaces to fit `width` columns. Later rows line up under the first one's text.
+pub fn wrap_row(line: str, width: u64) -> Vec<str> {
+    if std.text.str_width(line) <= width || line.trim().starts_with("|") || line.contains(" | ") || line.starts_with("    ") { return [line.clone()] }
+    let lead = line.len() - line.trim_start().len()
+    let words = line[lead..].clone().split(" ")
+    let first = words[0].clone()
+    let is_item = first == "-" || first == "*" || first == "+" || first == ">" || (first.len() <= 4 && first.ends_with(".") && (std.text.parse_u64(first[0..first.len() - 1]) ?? 1000) < 1000)
+    let indent = repeated(" ", lead + (if is_item { first.len() + 1 } else { 0 }))
+    let out: Vec<str> = []
+    let row = line[0..lead].clone()
+    let used = lead
+    let any = false
+    for w in words {
+        let n = std.text.str_width(w)
+        if any && used + 1 + n > width {
+            out.push(row.clone())
+            row = indent.clone()
+            used = indent.len()
+            any = false
+        }
+        if any { row.push(" "); used += 1 }
+        row.push(w)
+        used += n
+        any = true
+    }
+    out.push(row)
+    out
+}
+
+const FACES: [(str, str); 8] = [("(◔_◔)", "pondering"), ("(¬‿¬)", "contemplating"), ("( •_•)", "musing"), ("(⌐■_■)", "reasoning"), ("(°ロ°)", "processing"), ("(⊙_⊙)", "analyzing"), ("(¬_¬)", "reflecting"), ("(•‿•)", "brainstorming")]
+const FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// What is on screen while an answer comes in: a spinner, and the lines that are complete.
+pub struct Screen {
+    ui: Ui
+    /// False for answers that aren't shown: then only the spinner is.
+    show: bool
+    begun: u64
+    drawn: u64 = 0
+    spins: bool = false
+    open: bool = false
+    code: bool = false
+    blank: bool = false
+    rest: str = ""
+}
+
+pub fn Screen.new(ui: Ui, show: bool) -> Screen needs { std.sys.Clock } { Screen { ui, show, begun: std.sys.Clock.now() } }
+
+pub fn Screen.spin(mut s: Screen) needs { std.sys.Stdio, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !s.ui.color || (now - s.drawn) / 1_000_000 < 100 { return }
+    s.drawn = now
+    let ran = (now - s.begun) / 1_000_000
+    // Quick answers need no spinner.
+    if ran < 300 { return }
+    let face = FACES[s.begun / 1_000_000 % FACES.len]
+    say("\r\u{1b}[K${s.ui.red(FRAMES[ran / 100 % FRAMES.len])} ${s.ui.dim("${face.0} ${face.1}... · ${ran / 1000}s")}")
+    s.spins = true
+}
+
+fn Screen.wipe(mut s: Screen) needs { std.sys.Stdio } {
+    if s.spins { say("\r\u{1b}[K") }
+    s.spins = false
+}
+
+pub fn Screen.text(mut s: Screen, added: str) needs { std.sys.Stdio } {
+    if !s.show || added.is_empty() { return }
+    if !s.ui.color { say(s.ui.white(clean(added))); return }
+    s.rest.push(added)
+    while s.rest.contains("\n") {
+        let parts = std.text.splitn(s.rest, "\n", 2)
+        s.rest = parts[1].clone()
+        s.line(parts[0])
+    }
+}
+
+fn Screen.line(mut s: Screen, raw: str) needs { std.sys.Stdio } {
+    let line = clean(raw).trim_end()
+    // A blank line waits for the next one with text, so none stands at either end of the answer.
+    if line.is_empty() && !s.code { s.blank = s.open; return }
+    s.wipe()
+    if !s.open { say("\n${s.ui.red(repeated("─", BAR))}\n${s.ui.red("☤ Hermes")}\n") }
+    s.open = true
+    if s.blank { say("\n") }
+    s.blank = false
+    if line.trim().starts_with("```") { s.code = !s.code; return }
+    if s.code { say("${s.ui.white(line)}\n"); return }
+    for row in wrap_row(plain_line(line), std.num.max(s.ui.width, 21) - 1) { say("${s.ui.white(row)}\n") }
+}
+
+/// Shows what is left and closes the answer.
+pub fn Screen.finish(mut s: Screen) needs { std.sys.Stdio } {
+    if s.show && s.ui.color && !s.rest.is_empty() {
+        let last = s.rest.clone()
+        s.rest = ""
+        s.line(last)
+    }
+    s.wipe()
+    if s.open { say("${s.ui.red(repeated("─", BAR))}\n") }
+    s.open = false
+}
+
+/// The line that ends a turn: how long it took and what was done.
+pub fn turn_footer(ui: Ui, done: Vec<str>, ms: u64, clock: str) -> str {
+    let kinds: Vec<(str, str, str, u64)> = []
+    let other: u64 = 0
+    for name in done {
+        let known = false
+        for (tool, verb, one, many) in [("write_file", "edited", "file", "files"), ("patch", "edited", "file", "files"), ("read_file", "read", "file", "files"), ("web_extract", "read", "page", "pages"), ("terminal", "ran", "command", "commands"), ("execute_code", "ran", "script", "scripts"),
+            ("search_files", "searched", "path", "paths"), ("web_search", "searched the web", "time", "times"), ("browser", "browsed", "step", "steps"), ("skill_view", "read", "skill", "skills"), ("delegate_task", "delegated", "task", "tasks")] {
+            if tool != name { continue }
+            known = true
+            let at = kinds.find_index({ k => k.0 == verb && k.2 == many }) ?? kinds.len()
+            if at < kinds.len() { kinds[at].3 += 1 } else { kinds.push((verb.clone(), one.clone(), many.clone(), 1u64)) }
+        }
+        if !known { other += 1 }
+    }
+    let parts: Vec<str> = []
+    if ms >= 2000 || !done.is_empty() { parts.push("${ms / 1000}.${ms / 100 % 10}s") }
+    for i in 0..std.num.min(kinds.len(), 4) { parts.push("${kinds[i].0} ${kinds[i].3} ${if kinds[i].3 == 1 { kinds[i].1.clone() } else { kinds[i].2.clone() }}") }
+    if kinds.len() > 4 { parts.push("+${kinds.len() - 4} more") }
+    if other > 0 { parts.push("called $other tool${if other == 1 { "" } else { "s" }}") }
+    parts.push(clock.clone())
+    "${ui.dim("─ ${std.text.join(parts, " · ")}")}\n"
+}
+
+fn git_branch(cwd: str) -> str needs { std.sys.Fs } {
+    let root = git_root(cwd)
+    if root.is_empty() { return "" }
+    let head = (read_if_exists(path_join(path_join(root, ".git"), "HEAD")) ?? "").trim()
+    if head.starts_with("ref: refs/heads/") { head[16..].clone() } else { "" }
+}
+
+/// `C:\Users\me\x` as `~\x`.
+fn short_path(p: str) -> str needs { std.sys.Env } {
+    let user = std.sys.Env.var_non_empty("USERPROFILE") ?? return p.clone()
+    if p == user || p.starts_with("$user\\") { "~${p[user.len()..]}" } else { p.clone() }
+}
+
+/// The status line above the prompt.
+fn Agent.status_line(a: Agent) -> str needs { std.sys.Fs, std.sys.Env } {
+    let used = a.used_tokens()
+    let percent = std.num.min(used * 100 / std.num.max(a.cfg.context_tokens, 1), 100)
+    let mark = if a.tokens == 0 { "~" } else { "" }
+    let full = (percent + 5) / 10
+    let text: str = "$mark${short_count(used)}/${short_count(a.cfg.context_tokens)} · [${repeated("█", full)}${repeated("░", 10 - full)}] $mark$percent%"
+    if a.tasks.len() > 0 { text.push(" · ▶ ${a.tasks.len()}") }
+    if !a.goal.is_empty() { text.push(" · ⊙ goal") }
+    let branch = git_branch(a.cwd)
+    text.push(" · ${short_path(a.cwd)}${if branch.is_empty() { "" } else { " ($branch)" }}")
+    let model = clip(clean(a.cfg.model), 40)
+    let yolo = if a.yolo { " ${a.ui.red("⚠ YOLO")} ·" } else { "" }
+    let room = std.num.max(a.ui.width, 40) - std.text.str_width(model) - (if a.yolo { 9 } else { 0 }) - 7
+    " ${a.ui.red("☤")} ${a.ui.white(model)} ·$yolo ${a.ui.dim(fit(clean(text), room).trim_end())}"
+}
+
+/// How many rows of the prompt stand above the one that is typed in.
+pub fn Agent.prompt_rows(a: Agent) -> u64 { if a.ui.color { 2 } else { 0 } }
+
+pub fn Agent.prompt_text(a: Agent) -> str needs { std.sys.Fs, std.sys.Env } {
+    let sign = a.ui.red(if a.yolo { "yolo ❯ " } else { "❯ " })
+    if !a.ui.color { return sign }
+    "${a.status_line()}\n${a.ui.red(repeated("─", BAR))}\n$sign"
+}
+
+/// Once a message is sent, its status line goes and bars frame it, as in the original. Only for a message that
+/// surely took one row: anything else would clear the wrong ones.
+pub fn Agent.frame_message(a: Agent, text: str) needs { std.sys.Stdio } {
+    if !a.ui.color || text.is_empty() || text.contains("\n") || text.contains("\t") || std.text.str_width(text) + 10 > a.ui.width { return }
+    let bar = a.ui.red(repeated("─", BAR))
+    say("\u{1b}[3A\r\u{1b}[J$bar\n${a.ui.red("❯")} ${a.ui.white(clean(text))}\n$bar\n")
+}
+
+fn tool_kind(name: str) -> str {
+    match name {
+        "read_file" | "write_file" | "patch" | "search_files" => "file"
+        "terminal" | "process_manage" => "terminal"
+        "web_search" | "web_extract" => "web"
+        "browser" => "browser"
+        "execute_code" => "code"
+        "memory" | "session_search" => "memory"
+        "skills_list" | "skill_view" | "skill_manage" => "skills"
+        "vision_analyze" | "image_generate" | "text_to_speech" => "media"
+        _ => "agent"
+    }
+}
+
+/// `names` in `room` columns, with "+N more" for the rest.
+pub fn pack_names(names: Vec<str>, room: u64) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        let left = names.len() - i
+        let more = if left > 1 { 10u64 } else { 0u64 }
+        if i > 0 && std.text.str_width(out) + 2 + std.text.str_width(names[i]) + more > room { return "$out, +$left more" }
+        if i > 0 { out.push(", ") }
+        out.push(names[i])
+    }
+    out
+}
+
+/// "kind: names" rows, sorted by kind.
+fn grouped(ui: Ui, list: Vec<(str, str)>, room: u64) -> Vec<str> {
+    let kinds: Vec<str> = []
+    for (k, _) in list { if !kinds.contains(k) { kinds.push(k.clone()) } }
+    kinds.sort()
+    let out: Vec<str> = []
+    for k in kinds {
+        let names = [n.clone() for (x, n) in list if x == k]
+        names.sort()
+        out.push("${ui.dim("$k:")} ${ui.white(pack_names(names, std.num.max(room, std.text.str_width(k) + 22) - std.text.str_width(k) - 2))}")
+    }
+    out
+}
+
+/// Columns `s` takes, without its color codes.
+fn seen_width(s: str) -> u64 {
+    let n = std.text.str_width(s)
+    for code in [RED, WHITE, DIM, RESET] { n -= (s.split(code).len() - 1) * std.text.str_width(code) }
+    n
+}
+
+pub fn Agent.show_banner(a: Agent) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let ui = a.ui
+    let model = clean(a.cfg.model)
+    let place = clean(short_path(a.cwd))
+    if !ui.color || ui.width < 80 {
+        say("${ui.red("☤ Hermes")}  ${ui.dim("$model  $place")}\n${ui.dim("/help for commands")}\n")
+        return
+    }
+    let width = ui.width - 1
+    say("\n")
+    if width >= 103 {
+        for i in 0..LOGO.len { say("${if i < 2 { ui.white(LOGO[i]) } else { ui.red(LOGO[i]) }}\n") }
+        say("\n")
+    }
+    let half = std.num.max(30, std.num.min(width / 3, 46))
+    let room = width - half - 8
+    let left: Vec<str> = [""]
+    for i in 0..CADUCEUS.len { left.push(if i >= 4 && i < 8 { ui.white(CADUCEUS[i]) } else { ui.red(CADUCEUS[i]) }) }
+    left.push("")
+    left.push(ui.white(fit("$model · ${short_count(a.cfg.context_tokens)} context", half).trim_end()))
+    left.push(ui.dim(fit(place, half).trim_end()))
+    left.push(ui.dim(fit("Session: ${a.id}", half).trim_end()))
+    let tools = tool_names(a.tool_list())
+    let right: Vec<str> = ["", ui.red("Available Tools")]
+    for r in grouped(ui, [(tool_kind(t), t.clone()) for t in tools], room) { right.push(r.clone()) }
+    let servers: Vec<str> = []
+    for i in 0..a.mcp.len_linear() { servers.push(clean(a.mcp[i].name)) }
+    if !servers.is_empty() { right.push(""); right.push(ui.red("MCP Servers")); right.push(ui.white(pack_names(servers, room))) }
+    let skills = find_skills(a.home)
+    right.push("")
+    right.push(ui.red("Available Skills"))
+    if skills.is_empty() { right.push(ui.dim("none yet. See what there is: hermes skills")) }
+    for r in grouped(ui, [(if s.category.is_empty() { "general" } else { clean(s.category) }, clean(s.name)) for s in skills], room) { right.push(r.clone()) }
+    right.push("")
+    right.push(ui.dim("${tools.len()} tools · ${skills.len()} skills · /help for commands"))
+    let title = " Hermes Agent v$VERSION "
+    let side = (width - 2 - title.len()) / 2
+    say("${ui.red("╭${repeated("─", side)}")}${ui.white(title)}${ui.red("${repeated("─", width - 2 - title.len() - side)}╮")}\n")
+    let edge = ui.red("│")
+    for i in 0..std.num.max(left.len(), right.len()) {
+        let l = if i < left.len() { left[i].clone() } else { "" }
+        let r = if i < right.len() { right[i].clone() } else { "" }
+        say("$edge  $l${repeated(" ", half + 2 - std.num.min(seen_width(l), half + 2))}$r${repeated(" ", room - std.num.min(seen_width(r), room))}  $edge\n")
+    }
+    say("${ui.red("╰${repeated("─", width - 2)}╯")}\n\n${ui.white("Welcome to Hermes Agent!")} ${ui.dim("Type your message or /help for commands.")}\n")
+}
+
+/// /help, with the commands standing out.
+pub fn show_help(ui: Ui) needs { std.sys.Stdio } {
+    say("${ui.red("(^_^)? Available Commands")}\n\n")
+    for line in HELP.trim().split("\n") {
+        let at = std.text.find(line, "  ") ?? line.len()
+        say("${ui.white(line[0..at].clone())}${ui.dim(line[at..].clone())}\n")
+    }
+}
+
+pub fn Agent.goodbye(a: Agent) needs { std.sys.Stdio } {
+    if a.saved == 0 { if a.ui.color { say("${a.ui.red("Goodbye! ☤")}\n") }; return }
+    say("\n${a.ui.dim("Resume this session with:")}\n  ${a.ui.white("hermes --resume ${a.id}")}\n\n${a.ui.dim("Messages: ${a.msgs.len()}")}\n")
+}
+
+/// Both pictures are the original's (MIT, Nous Research).
+const LOGO: [str; 6] = [
+    "██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗",
+    "██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝",
+    "███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║",
+    "██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║",
+    "██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║",
+    "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝"
+]
+const CADUCEUS: [str; 15] = [
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⣀⣀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣇⠸⣿⣿⠇⣸⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀",
+    "⠀⢀⣠⣴⣶⠿⠋⣩⡿⣿⡿⠻⣿⡇⢠⡄⢸⣿⠟⢿⣿⢿⣍⠙⠿⣶⣦⣄⡀⠀",
+    "⠀⠀⠉⠉⠁⠶⠟⠋⠀⠉⠀⢀⣈⣁⡈⢁⣈⣁⡀⠀⠉⠀⠙⠻⠶⠈⠉⠉⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣿⡿⠛⢁⡈⠛⢿⣿⣦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠿⣿⣦⣤⣈⠁⢠⣴⣿⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠻⢿⣿⣦⡉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⢷⣦⣈⠛⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣴⠦⠈⠙⠿⣦⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣤⡈⠁⢤⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠷⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⠑⢶⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠁⢰⡆⠈⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠳⠈⣡⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀"
+]

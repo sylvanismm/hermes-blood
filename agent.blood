@@ -70,6 +70,19 @@ pub fn Agent.drop_reasoning(mut a: Agent) -> bool {
 /// One user message, through to the final answer. False when it failed or was interrupted.
 pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    a.done = []
+    let start = std.sys.Clock.now()
+    let ok = a.work(text, watch)
+    if a.ui.color {
+        let now = show_time(unix_now())
+        let clock = if now.len() > 11 { now[11..].clone() } else { now }
+        say(turn_footer(a.ui, a.done, (std.sys.Clock.now() - start) / 1_000_000, clock))
+    }
+    ok
+}
+
+fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     a.stop = false
     a.use_main()
     a.unsent = ""
@@ -99,7 +112,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             }
             if a.fall_back(msg) { shrunk = false; continue }
         }
-        if !r.content.is_empty() && !r.content.ends_with("\n") { say("\n") }
+        if !a.ui.color && !r.content.is_empty() && !r.content.ends_with("\n") { say("\n") }
         let calls = if end is .Done { r.calls.clone() } else { [] }
         for i in 0..calls.len() { if calls[i].id.is_empty() { calls[i].id = "call_${a.msgs.len()}_$i" } }
         if !r.content.is_empty() || !calls.is_empty() {

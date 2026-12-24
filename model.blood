@@ -99,6 +99,7 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, ui:
     cmd.args = ["-q", "-sS", "-N", "-K", "-"]
     let line = std.bytes.Bytes.new()
     let status: u64 = 0
+    let screen = Screen.new(ui, show)
     let end = try {
         run_child(cmd, curl_config(cfg.base_url, key, body), 3600, watch) { bytes =>
             for i in 0..bytes.len {
@@ -111,11 +112,13 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, ui:
                     asked = std.text.parse_u64(parts.get(1) ?? "") ?? 0
                 } else {
                     let added = r.feed(text)
-                    if show && !added.is_empty() { say(ui.white(clean(added))) }
+                    screen.text(added)
                 }
             }
+            screen.spin()
         }?
-    } catch { e => return .Broken { msg: "couldn't run curl.exe: ${io_text(e)}" } }
+    } catch { e => { screen.finish(); return .Broken { msg: "couldn't run curl.exe: ${io_text(e)}" } } }
+    screen.finish()
     match end {
         .Interrupted => return .Interrupted
         .TimedOut => return .Broken { msg: "the server took over an hour" }

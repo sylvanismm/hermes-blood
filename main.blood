@@ -145,7 +145,8 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
         return if ok { 0 } else { 1 }
     }
 
-    say("${ui.red("hermes")}  ${ui.dim("${clean(cfg.model)}  $cwd")}\n${ui.dim("/help for commands")}\n")
+    if ui.color { a.ui.width = screen_width() }
+    a.show_banner()
     a.cron_told = tell_results(ui, home)
     if !resume.is_empty() { a.resume(resume)? }
     let last_ctrl_c = false
@@ -166,7 +167,7 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
             }
         }
     }
-    if a.saved > 0 { say("${ui.dim("continue later with: hermes --resume ${a.id}")}\n") }
+    a.goodbye()
     0
 }
 
@@ -272,7 +273,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
     match parts[0] {
         "/quit" => return false
         "/exit" => return false
-        "/help" => say("${HELP.trim()}\n")
+        "/help" => show_help(a.ui)
         "/new" => {
             a.msgs = []
             a.saved = 0

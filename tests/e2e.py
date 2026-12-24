@@ -6,7 +6,8 @@ import base64, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile,
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
-EXE = str(HERE.parent / "hermes.exe")
+# HERMES_EXE: another build, for when hermes.exe is open and can't be replaced.
+EXE = os.environ.get("HERMES_EXE") or str(HERE.parent / "hermes.exe")
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); PORT = s.getsockname()[1]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="hermes-e2e-"))
 LOG = TMP / "requests.jsonl"
@@ -688,6 +689,16 @@ def gateway():
     (b.home / "gateway.json").write_text("secret-junk"); out = b.run("cron", "run", cron_jobs(b)[0]["id"]); has(out, "You said: hello"); hasnt(out + b.run("cron"), "secret-junk")
     has(b.drive("type:https://evil.org/hook", "wait:0.4", args=("gateway",)), "Nothing saved")
 
+JOB_BOX = "╭" + "─" * 73 + "╮"
+
+def look():
+    """The banner, bars and rows in a color terminal, less of it in a narrow one, none without colors."""
+    b = Box("look"); (b.cwd / "a.txt").write_text("alpha"); bar = "─" * 40
+    out = b.drive("type:" + tool("read_file", path="a.txt"), "wait:1.2", "type:slow", "wait:4", "type:/quit")
+    has(out, "Available Tools", "21 tools", "Welcome to Hermes Agent!", "128K context", "📖 Read a.txt", "☤ Hermes", "read 1 file", "⠹", "word0 word1", "Resume this session with", bar)
+    c = Box("looknarrow"); out = c.drive("type:one two three four five six seven", "wait:0.8", "type:/quit", env={"DRIVE_COLUMNS": "50"}); hasnt(out, "Available Tools"); has(out, "/help for commands", "You said: one two three four five six seven")
+    c = Box("lookplain"); out = c.drive("type:hi", "wait:0.8", "type:/quit", env={"NO_COLOR": "1"}); hasnt(out, bar, "Available Tools", "⠹"); has(out, "You said: hi")
+
 def cron_box():
     """The box follows a job of this chat while nothing is typed, and typing still works."""
     b = Box("cronbox")
@@ -696,8 +707,8 @@ def cron_box():
         end = time.time() + 10
         while not cron_file(b).exists() and time.time() < end: time.sleep(0.05)
         time.sleep(1.5); job = cron_jobs(b)[0]; assert job["chat"]; make_due(b); b.run("cron", "tick", str(b.home)); out = chat.result()
-    has(out, "● running 0:0", "✓ done 20", "word", f"all of it: /cron show {job['id']}", "╭─", "You said: hello"); after = out.split("You said: hello")[1]; hasnt(after, "✓ done", "● running")
-    hasnt(b.drive("wait:1", "type:/quit"), "╭─"); b.run("cron", "tick", str(b.home))
+    has(out, "● running 0:0", "✓ done 20", "word", f"all of it: /cron show {job['id']}", JOB_BOX, "You said: hello"); after = out.split("You said: hello")[1]; hasnt(after, "✓ done", "● running")
+    hasnt(b.drive("wait:1", "type:/quit"), JOB_BOX); b.run("cron", "tick", str(b.home))
     out = b.drive("wait:0.5", "ctrlc", "wait:0.5", "ctrlc", 'type:/cron add "every 1h" x'); has(out, "press Ctrl+C again", "[exit 0]")
     c = Box("cronboxc"); out = c.drive('type:/cron add "every 1h" x', "wait:1.5", "ctrlc", "wait:0.6", "ctrlc", "wait:0.5"); has(out, "press Ctrl+C again", "[exit 0]")
     c = Box("cronboxn"); out = c.drive('type:/cron add "every 1h" x', "wait:1", "type:hey", "wait:0.6", "type:/quit", env={"NO_COLOR": "1"}); has(out, "You said: hey", "[exit 0]")
@@ -849,7 +860,7 @@ def browser_files():
     told = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"]; has(told[0], "said no"); has(told[1], "a script of the page failed", "nothere", "# Local"); has(told[2], "didn't open file:", "# Peek"); has(out, "can use the internet")
 
 
-ALL = [telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
+ALL = [telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, look, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:
