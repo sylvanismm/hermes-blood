@@ -1,0 +1,19 @@
+namespace hermes
+
+const PY: str = "def f():  \n    if a:\n        b()\n    return 1\n"
+
+test "patch accepts other indentation and trailing spaces, and keeps the file's" {
+    assert replace_text(PY, "def f():\n    if a:", "def g():\n    if a:", false)? == "def g():\n    if a:\n        b()\n    return 1\n"
+    // The model left the indentation out, or used tabs.
+    assert replace_text(PY, "if a:\n    b()", "if a:\n    c()\n    b()", false)? == "def f():  \n    if a:\n        c()\n        b()\n    return 1\n"
+    assert replace_text(PY, "\tif a:\n\t\tb()\n", "\tb()\n", false)? == "def f():  \n    b()\n    return 1\n"
+    assert replace_text("a\r\n  b \r\nc\r\n", "a\n b\n", "a\n b\n b2\n", false)? == "a\r\n  b\r\n  b2\r\nc\r\n"
+}
+
+test "patch refuses anything looser" {
+    for (text, old) in [("x\n a\ny\n  a\n", "\ta"), (PY, "if  a:"), (PY, "IF a:\n"), (PY, "\n\n"), (PY, "return"), ("  a\n   b\n", "\ta\n\tb")] {
+        assert (try replace_text(text, old, "z", false)) is .Err(_) || std.text.count(text, old) == 1
+    }
+    // Tabs in the file and new, deeper spaces: a guess could change what the code does.
+    assert (try replace_text("\tif a:\n", "    if a:\n", "    if a:\n        b()\n", false)) is .Err(_)
+}

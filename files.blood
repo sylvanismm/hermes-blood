@@ -61,7 +61,7 @@ pub fn read_file(path: str, offset: i64, limit: u64) -> str needs { std.sys.Fs }
     out
 }
 
-/// `text` with `old` replaced. `old` must be there exactly once unless `all`.
+/// `text` with `old` replaced. `old` must be there exactly once unless `all`; see `loose_replace` for near misses.
 pub fn replace_text(text: str, old: str, new: str, all: bool) -> str fails { Failed } {
     if old.is_empty() { fail Failed { msg: "old_string is empty" } }
     let find = old.clone()
@@ -73,7 +73,7 @@ pub fn replace_text(text: str, old: str, new: str, all: bool) -> str fails { Fai
         put = new.replace("\r\n", "\n").replace("\n", "\r\n")
     }
     let n = std.text.count(text, find)
-    if n == 0 { fail Failed { msg: "old_string isn't in the file. Read it again and copy the text exactly." } }
+    if n == 0 { return loose_replace(text, old, new)? }
     if n > 1 && !all { fail Failed { msg: "old_string is there $n times. Add surrounding lines, or set replace_all." } }
     text.replace(find, put)
 }
