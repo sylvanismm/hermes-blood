@@ -1,0 +1,54 @@
+/// Runs a program while watching for Ctrl+C.
+namespace hermes
+
+@derive(Copy, Eq)
+pub enum Ending { Exited { ok: bool, code: u64 }, Interrupted, TimedOut }
+
+/// Windows' own programs by full path, so a file of the same name in the current folder never runs instead.
+pub fn system32(rest: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"
+    "$root\\System32\\$rest"
+}
+
+/// Runs `cmd` with `input` on its stdin and hands each piece of its output (stderr included) to `on_bytes`.
+/// Whatever it started is gone when this returns.
+pub fn run_child(cmd: std.sys.Command, input: str, timeout_s: u64, watch: std.sys.SignalWatcher, on_bytes: |[u8]|) -> Ending
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false })?
+    let end = try { drive_child(mut c, input, timeout_s, watch, on_bytes)? } catch {
+        std.sys.IoError { kind, path } => { c.abort(); fail std.sys.IoError { kind, path } }
+    }
+    c.abort()
+    end
+}
+
+fn drive_child(mut c: std.sys.IoChild, input: str, timeout_s: u64, watch: std.sys.SignalWatcher, on_bytes: |[u8]|) -> Ending
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    // A program that quits without reading its input says why on its output.
+    try { c.write_all(input)? } catch { std.sys.IoError { kind: .BrokenPipe, .. } => {}, _ => ? }
+    c.close_stdin()
+    let start = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    let open = true
+    while true {
+        buf.clear()
+        let quiet = false
+        if open {
+            let n = try { c.read_stdout_within(mut buf, 50_000_000)? } catch { std.sys.IoError { kind: .TimedOut, .. } => { quiet = true; 0 }, _ => ? }
+            if n > 0 { on_bytes(buf) } else if !quiet { open = false }
+        }
+        if std.sys.Signals.try_recv(watch)? is .Some(_) { return .Interrupted }
+        // Something left running in the background can hold the pipe open: the program's own exit ends the run.
+        if quiet || !open {
+            let done = if open { c.try_wait()? } else { c.wait_within(50_000_000)? }
+            if done is .Some(x) {
+                return match x {
+                    .Code { code } => .Exited { ok: code == 0, code: code.to_u64() }
+                    _ => .Exited { ok: false, code: 255 }
+                }
+            }
+        }
+        if (std.sys.Clock.now() - start) / 1_000_000_000 >= timeout_s { return .TimedOut }
+    }
+    .TimedOut
+}

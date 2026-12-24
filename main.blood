@@ -1,0 +1,211 @@
+/// The `hermes` command: arguments, first-run setup, the prompt and its slash commands.
+namespace hermes
+
+const USAGE: str = """
+hermes                 start a chat
+hermes -q "question"   ask one question and exit
+hermes --resume ID     continue a past session
+hermes setup           set the server, model and API key
+"""
+
+const HELP: str = """
+/new              start a new session
+/model [name]     show or change the model
+/memory           show what is remembered
+/skills           list skills; /skill-name uses one
+/resume [id]      list past sessions, or continue one
+/compress         summarize older messages now
+/usage            show how full the context is
+/quit             leave (also /exit, or Ctrl+Z then Enter)
+Ctrl+C            stop the current reply or command
+"""
+
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys, std.os.Libc } {
+    let ui = Ui.detect()
+    let args = std.os.args()
+    let watch = try { std.sys.Signals.open([std.sys.Signal.Int])? } catch { e => { say_error(ui, io_text(e)); return 1 } }
+    let code = try { provide { ConsoleInput } { run(ui, args, watch)? } } catch { Failed { msg } => { say_error(ui, msg); 1 } }
+    std.sys.Signals.close(move watch) ?? ()
+    code
+}
+
+fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys } fails { Failed } {
+    let question: str = ""
+    let resume: str = ""
+    let setup = false
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") { say("${USAGE.trim()}\n"); return 0 }
+    if args.len() == 1 && args[0] == "setup" { setup = true }
+    else if args.len() == 2 && args[0] == "-q" && !args[1].trim().is_empty() { question = args[1].clone() }
+    else if args.len() == 2 && args[0] == "--resume" { resume = args[1].clone() }
+    else if !args.is_empty() { fail Failed { msg: "unknown arguments\n${USAGE.trim()}" } }
+
+    let home = data_dir()
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let input = Input { buf: std.bytes.Bytes.new() }
+    let cfg = load_config(home)?
+    if setup || cfg.base_url.is_empty() || cfg.model.is_empty() {
+        if !tty || !question.is_empty() { fail Failed { msg: "not set up yet. Run: hermes setup" } }
+        if !ask_setup(ui, home, cfg, mut input, watch)? { return 1 }
+        if setup { return 0 }
+        cfg = load_config(home)?
+    }
+    let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
+    let a = Agent {
+        ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty(), input,
+        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new()
+    }
+    if !question.is_empty() { return if a.turn(question, watch) { 0 } else { 1 } }
+
+    say("${ui.red("hermes")}  ${ui.dim("${clean(cfg.model)}  $cwd")}\n${ui.dim("/help for commands")}\n")
+    if !resume.is_empty() { a.resume(resume)? }
+    let last_ctrl_c = false
+    while true {
+        say("\n${ui.red("❯ ")}")
+        match a.input.line(watch) {
+            .End => { say("\n"); break }
+            .CtrlC => {
+                if last_ctrl_c { say("\n"); break }
+                last_ctrl_c = true
+                say("\n${ui.dim("press Ctrl+C again to leave")}\n")
+            }
+            .Text { s } => {
+                last_ctrl_c = false
+                if s.is_empty() { continue }
+                if !s.starts_with("/") { let _ = a.turn(s, watch); continue }
+                let more = try { a.command(s, watch)? } catch { Failed { msg } => { say_error(ui, msg); true } }
+                if !more { break }
+            }
+        }
+    }
+    if a.saved > 0 { say("${ui.dim("continue later with: hermes --resume ${a.id}")}\n") }
+    0
+}
+
+/// Asks for the server, model and key. False when the user leaves.
+fn ask_setup(ui: Ui, home: str, old: Config, mut input: Input, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
+    say("${ui.red("hermes")}  ${ui.dim("setup")}\n${ui.dim("Any OpenAI-compatible server works, for example https://openrouter.ai/api/v1 or http://localhost:1234/v1")}\n")
+    let answers: Vec<str> = []
+    for q in [("server URL", old.base_url.clone()), ("model", old.model.clone())] {
+        say("${q.0}${if q.1.is_empty() { "" } else { " ${ui.dim("[${q.1}]")}" }}: ")
+        let got = input.line(watch)
+        let .Text { s } = got else { say("\n"); return false }
+        let v = if s.is_empty() { q.1.clone() } else { s }
+        if v.is_empty() { fail Failed { msg: "${q.0} can't be empty" } }
+        answers.push(v)
+    }
+    say("context window in tokens ${ui.dim("[${old.context_tokens}]")}: ")
+    let .Text { s: size } = input.line(watch) else { say("\n"); return false }
+    let context = if size.is_empty() { old.context_tokens } else { std.text.parse_u64(size.replace(",", "")) ?? 0 }
+    if context < 4000 { fail Failed { msg: "the context window must be a number of at least 4000. Nothing saved." } }
+    let bytes = try { std.sys.Tty.prompt_no_echo("API key (hidden, empty for none): ", 4096)? } catch { e => fail Failed { msg: "couldn't read the key: ${io_text(e)}" } }
+    say("\n")
+    let key = std.text.from_utf8_lossy(bytes).trim()
+    for c in key.chars() { if c <= 32 || c >= 127 { fail Failed { msg: "that key has spaces or unusual characters in it. Nothing saved." } } }
+    let why = check_url(answers[0], key)
+    if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
+    // Emptied first, so a failure halfway never pairs a key with the wrong server.
+    save(key_path(home), "")?
+    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context })?
+    save(key_path(home), key)?
+    say("${ui.dim("saved in $home. The key is in api_key.txt there, as plain text.")}\n")
+    if std.sys.Env.var_non_empty("HERMES_API_KEY") is .Some(_) { say("${ui.dim("HERMES_API_KEY is set, and is used instead of that file.")}\n") }
+    true
+}
+
+fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let msgs = load_session(a.home, id)?
+    // A session that stopped mid-call has calls without answers, which servers refuse.
+    a.msgs = repair(msgs)
+    a.saved = a.msgs.len()
+    a.id = id.clone()
+    a.tokens = 0
+    say("${a.ui.dim("resumed $id: ${clean(session_title(a.msgs))} (${a.msgs.len()} messages)")}\n")
+}
+
+/// Drops the end of a chat from the first tool call that never got its answers.
+pub fn repair(msgs: Vec<Msg>) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    let i: u64 = 0
+    while i < msgs.len() {
+        let n = msgs[i].tool_calls.len()
+        for k in 0..n {
+            if i + 1 + k >= msgs.len() || msgs[i + 1 + k].tool_call_id != msgs[i].tool_calls[k].id { return out }
+        }
+        for k in 0..n + 1 { out.push(msgs[i + k].clone()) }
+        i += n + 1
+    }
+    out
+}
+
+/// Runs a slash command. False means leave.
+fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let parts = std.text.splitn(line, " ", 2)
+    let rest = if parts.len() > 1 { parts[1].trim() } else { "" }
+    match parts[0] {
+        "/quit" => return false
+        "/exit" => return false
+        "/help" => say("${HELP.trim()}\n")
+        "/new" => {
+            a.msgs = []
+            a.saved = 0
+            a.tokens = 0
+            a.todos = []
+            a.seen = Map.new()
+            a.id = fresh_id(a.home)
+            a.system = system_prompt(a.home, a.cwd)?
+            say("${a.ui.dim("new session")}\n")
+        }
+        "/model" => {
+            if !rest.is_empty() {
+                a.cfg.model = rest
+                // Reasoning belongs to the model that wrote it.
+                a.drop_reasoning()
+                a.tokens = 0
+                save_config(a.home, a.cfg)?
+            }
+            say("${clean(a.cfg.model)} ${a.ui.dim("at ${clean(a.cfg.base_url)}")}\n")
+        }
+        "/memory" => {
+            let any = false
+            for t in ["memory", "user"] {
+                let block = memory_block(a.home, t)?
+                if !block.is_empty() { say("${clean(block)}\n"); any = true }
+            }
+            if !any { say("${a.ui.dim("nothing remembered yet")}\n") }
+        }
+        "/skills" => {
+            let list = find_skills(a.home)
+            for s in list { say("/${clean(s.name)}  ${a.ui.dim(clean(s.description))}\n") }
+            if list.is_empty() { say("${a.ui.dim("no skills yet. Put folders with a SKILL.md in ${skills_dir(a.home)}")}\n") }
+        }
+        "/resume" => {
+            if !rest.is_empty() { a.resume(rest)?; return true }
+            let ids = list_sessions(a.home)
+            for i in 0..ids.len() {
+                if i == 15 { break }
+                say("${ids[i]}  ${a.ui.dim(clean(session_title(load_session(a.home, ids[i]) ?? [])))}\n")
+            }
+            say("${a.ui.dim(if ids.is_empty() { "no sessions yet" } else { "/resume ID continues one" })}\n")
+        }
+        "/compress" => {
+            a.stop = false
+            let done = a.compress(watch)
+            say("${a.ui.dim(if done { "summarized; about ${thousands(a.used_tokens())} tokens now" } else if a.stop { "interrupted" } else { "nothing was summarized" })}\n")
+        }
+        "/usage" => {
+            let used = a.used_tokens()
+            let kind = if a.tokens == 0 { "about " } else { "" }
+            say("$kind${thousands(used)} of ${thousands(a.cfg.context_tokens)} tokens (${used * 100 / std.num.max(a.cfg.context_tokens, 1)}%), ${a.msgs.len()} messages\n${a.ui.dim("summarized automatically at 50%. The limit is context_tokens in ${path_join(a.home, "config.json")}")}\n")
+        }
+        _ => {
+            let name = parts[0][1..].clone()
+            if skill_dir(a.home, name).is_empty() { fail Failed { msg: "there's no command or skill '${parts[0]}'. Try /help" } }
+            let text = view_skill(a.home, name, "")?
+            let _ = a.turn("Use the skill '$name' below.${if rest.is_empty() { "" } else { " Request: $rest" }}\n\n$text", watch)
+        }
+    }
+    true
+}

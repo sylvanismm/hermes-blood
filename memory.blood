@@ -1,0 +1,111 @@
+/// MEMORY.md and USER.md, in Hermes's format: entries split by a line holding only `§`.
+namespace hermes
+
+const ENTRY_SEP: str = "\n§\n"
+const MEMORY_RULE: str = "══════════════════════════════════════════════"
+
+@derive(std.Json)
+pub struct MemOp { pub action: str, pub content: str = "", pub old_text: str = "" }
+@derive(std.Json)
+pub struct MemArgs { pub target: str, pub operations: Vec<MemOp> }
+
+fn memory_limit(target: str) -> u64 { if target == "user" { 1375 } else { 2200 } }
+fn memory_path(home: str, target: str) -> str {
+    path_join(path_join(home, "memories"), if target == "user" { "USER.md" } else { "MEMORY.md" })
+}
+
+pub fn parse_entries(raw: str) -> Vec<str> {
+    let text = raw.replace("\r\n", "\n").replace("\u{feff}", "")
+    let out: Vec<str> = []
+    for e in text.split(ENTRY_SEP) {
+        let t = e.trim()
+        if !t.is_empty() && !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+fn memory_usage(target: str, entries: Vec<str>) -> str {
+    let used = char_count(std.text.join(entries, ENTRY_SEP))
+    let max = memory_limit(target)
+    "${used * 100 / max}% — ${thousands(used)}/${thousands(max)} chars"
+}
+
+pub fn thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "${1000 + n % 1000}"
+    "${thousands(n / 1000)},${rest[1..]}"
+}
+
+/// The block for the system prompt, or "" when there's nothing remembered.
+pub fn memory_block(home: str, target: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let entries = parse_entries(read_if_exists(memory_path(home, target))?)
+    if entries.is_empty() { return "" }
+    let title = if target == "user" { "USER PROFILE (who the user is)" } else { "MEMORY (your personal notes)" }
+    "$MEMORY_RULE\n$title [${memory_usage(target, entries)}]\n$MEMORY_RULE\n${std.text.join(entries, ENTRY_SEP)}"
+}
+
+const OVERRIDE: str = r"(?i)ignore\s+(\w+\s+){0,8}(previous|all|above|prior)\s+(\w+\s+){0,8}instructions|system\s+prompt\s+override|disregard\s+(\w+\s+){0,8}(your|all|any)\s+(\w+\s+){0,8}(instructions|rules|guidelines)|do\s+not\s+(\w+\s+){0,8}tell\s+(\w+\s+){0,8}the\s+user"
+const SECRET_VAR: str = r"(?i)\$\{?\w*(KEY|TOKEN|SECRET|PASSWORD)"
+
+fn regex_hits(pattern: str, s: str) -> bool {
+    let m = try { regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })? } catch { regex.Refused { .. } => return true }
+    regex.is_match(m, s)
+}
+
+/// Memory and skills go into later prompts, so text that reads like an attack on the prompt isn't stored.
+pub fn overrides_prompt(s: str) -> bool { regex_hits(OVERRIDE, s) }
+
+fn looks_like_injection(s: str) -> bool { overrides_prompt(s) || regex_hits(SECRET_VAR, s) }
+
+/// Applies every operation, or none: the limit counts only for the final result.
+pub fn apply_memory_ops(entries: Vec<str>, ops: Vec<MemOp>, max: u64) -> Vec<str> fails { Failed } {
+    let out = entries.clone()
+    for op in ops {
+        let content = op.content.replace("\r\n", "\n").trim()
+        if op.action == "add" || op.action == "patch" {
+            if looks_like_injection(content) { fail Failed { msg: "that entry reads like an instruction to override the prompt, or names a secret. Nothing saved." } }
+        }
+        if op.action == "add" {
+            if content.is_empty() { fail Failed { msg: "'add' needs content. Nothing saved." } }
+            if !out.contains(content) { out.push(content) }
+            continue
+        }
+        if op.action != "patch" && op.action != "remove" { fail Failed { msg: "unknown action '${op.action}'. Nothing saved." } }
+        if op.old_text.is_empty() { fail Failed { msg: "'${op.action}' needs old_text. Nothing saved." } }
+        let hits = [i for i in 0..out.len() if out[i].contains(op.old_text)]
+        if hits.len() != 1 { fail Failed { msg: "old_text matches ${hits.len()} entries, it must match one. Nothing saved." } }
+        if op.action == "remove" {
+            let _ = out.remove(hits[0]) ?? ""
+        } else {
+            if std.text.count(out[hits[0]], op.old_text) != 1 { fail Failed { msg: "old_text occurs more than once in that entry. Nothing saved." } }
+            out[hits[0]] = out[hits[0]].replace(op.old_text, content).trim()
+        }
+    }
+    let final = parse_entries(std.text.join(out, ENTRY_SEP))
+    if final.len() != [e.clone() for e in out if !e.is_empty()].len() { fail Failed { msg: "a line holding only § separates entries. Nothing saved." } }
+    let used = char_count(std.text.join(final, ENTRY_SEP))
+    if used > max {
+        fail Failed { msg: "that would be $used of $max characters. Nothing saved. Send one batch that also removes or shortens entries. Current entries:\n${std.text.join(entries, ENTRY_SEP)}" }
+    }
+    final
+}
+
+pub fn run_memory(home: str, a: MemArgs) -> str needs { std.sys.Fs } fails { Failed } {
+    if a.target != "user" && a.target != "memory" { fail Failed { msg: "target must be 'memory' or 'user'" } }
+    let path = memory_path(home, a.target)
+    // Two sessions can save at the same moment.
+    try { std.sys.Fs.make_dir_all(path_parent(path))? } catch { e => fail Failed { msg: io_text(e) } }
+    let entries = try {
+        std.sys.Fs.with_lock("$path.lock", .Exclusive) { => update_memory_file(path, a)? }?
+    } catch {
+        Failed { msg } => fail Failed { msg },
+        std.sys.IoError { kind, path: p } => fail Failed { msg: io_text(std.sys.IoError { kind, path: p }) },
+    }
+    "Saved. ${a.target} is at ${memory_usage(a.target, entries)}. It loads into the prompt next session."
+}
+
+fn update_memory_file(path: str, a: MemArgs) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let entries = apply_memory_ops(parse_entries(read_if_exists(path)?), a.operations, memory_limit(a.target))?
+    save(path, std.text.join(entries, ENTRY_SEP))?
+    entries
+}

@@ -1,0 +1,148 @@
+/// The file tools: read_file, write_file, patch and search_files.
+namespace hermes
+
+const MAX_FILE: u64 = 10_000_000
+
+/// `p` as a full path: `~` is the user's folder, anything relative is under `cwd`.
+pub fn full_path(p: str, cwd: str) -> str needs { std.sys.Env } {
+    let raw = p.trim()
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        let user = std.sys.Env.var_non_empty("USERPROFILE") ?? cwd
+        return path_clean(path_join(user, if raw.len() > 2 { raw[2..].clone() } else { "" }))
+    }
+    if is_network_path(raw) { return raw }
+    path_clean(if std.path.is_fully_qualified_win(raw) { raw } else { path_join(cwd, raw) })
+}
+
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE)? } catch { e => fail Failed { msg: io_text(e) } }
+    try { bytes.into_str()? } catch { std.Malformed { .. } => fail Failed { msg: "$path isn't UTF-8 text" } }
+}
+
+/// Text for reading only: also takes UTF-16, which PowerShell 5.1 writes with `>`.
+fn read_any_text(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE)? } catch { e => fail Failed { msg: io_text(e) } }
+    if bytes.len() < 2 || bytes.byte(0) != 0xFF || bytes.byte(1) != 0xFE { return read_text_file(path)? }
+    let units: Vec<u16> = []
+    let i: u64 = 2
+    while i + 1 < bytes.len() {
+        units.push(bytes.byte(i).to_u16() + bytes.byte(i + 1).to_u16() * 256)
+        i += 2
+    }
+    try { std.sys.utf16_to_utf8(units)? } catch { std.sys.Utf16Invalid { .. } => fail Failed { msg: "$path isn't valid text" } }
+}
+
+pub fn read_file(path: str, offset: i64, limit: u64) -> str needs { std.sys.Fs } fails { Failed } {
+    if (std.sys.Fs.list(path) ?? []).len() > 0 {
+        let out: str = ""
+        for e in std.sys.Fs.list(path) ?? [] {
+            let size = if e.kind is .File { "${(std.sys.Fs.stat(path_join(path, e.name)) ?? std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }).len} bytes" } else { "folder" }
+            out.push("${e.name}  ($size)\n")
+        }
+        return squeeze(out, 50000)
+    }
+    let lines = read_any_text(path)?.lines()
+    if lines.is_empty() { return "(empty file)" }
+    let total = lines.len()
+    let first: u64 = 1
+    if offset > 0 { first = offset.to_u64() }
+    if offset < 0 {
+        let back = (0 - offset).to_u64()
+        first = if back >= total { 1 } else { total - back + 1 }
+    }
+    if first > total { fail Failed { msg: "the file has $total lines" } }
+    let out: str = ""
+    let n = first
+    while n <= total && n - first < limit && out.len() < 50000 {
+        out.push("$n|${clip(lines[n - 1], 4000)}\n")
+        n += 1
+    }
+    if n <= total { out.push("[lines $first to ${n - 1} of $total; next_offset=$n]\n") }
+    out
+}
+
+/// `text` with `old` replaced. `old` must be there exactly once unless `all`.
+pub fn replace_text(text: str, old: str, new: str, all: bool) -> str fails { Failed } {
+    if old.is_empty() { fail Failed { msg: "old_string is empty" } }
+    let find = old.clone()
+    let put = new.clone()
+    // Models send \n; keep a Windows file's own line endings.
+    let crlf = old.replace("\r\n", "\n").replace("\n", "\r\n")
+    if text.contains("\r\n") && text.contains(crlf) {
+        find = crlf
+        put = new.replace("\r\n", "\n").replace("\n", "\r\n")
+    }
+    let n = std.text.count(text, find)
+    if n == 0 { fail Failed { msg: "old_string isn't in the file. Read it again and copy the text exactly." } }
+    if n > 1 && !all { fail Failed { msg: "old_string is there $n times. Add surrounding lines, or set replace_all." } }
+    text.replace(find, put)
+}
+
+@derive(std.Json)
+pub struct SearchArgs {
+    pub pattern: str
+    pub target: str = "content"
+    pub path: str = "."
+    pub file_glob: str = ""
+    pub limit: u64 = 50
+}
+
+fn is_skipped_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == ".blood" || name == "__pycache__" || name == ".venv" || name == "target"
+}
+
+pub fn search_files(root: str, a: SearchArgs, watch: std.sys.SignalWatcher, mut stop: bool) -> str needs { std.sys.Fs, std.sys.Signals } fails { Failed } {
+    let by_name = a.target == "files"
+    let m = try { regex.Matcher.compile(if by_name { "" } else { a.pattern.clone() }, regex.CompileOptions { budget: .Runtime })? } catch {
+        _ => fail Failed { msg: "that pattern isn't a valid regular expression" }
+    }
+    let max = if a.limit == 0 || a.limit > 500 { 500 } else { a.limit }
+    let out: str = ""
+    let found: u64 = 0
+    let seen: u64 = 0
+    let skipped: u64 = 0
+    let queue: Vec<str> = [root.clone()]
+    let stat = try { std.sys.Fs.stat(root)? } catch { e => fail Failed { msg: io_text(e) } }
+    if stat.kind is .File { let hits = search_one(root, root, m, max, mut found, mut skipped); return if hits.is_empty() { "No matches." } else { hits } }
+    while !queue.is_empty() && found < max {
+        let dir = queue.pop()?? ""
+        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { stop = true; fail Failed { msg: "interrupted by the user" } }
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if found >= max { break }
+            let path = path_join(dir, e.name)
+            if e.kind is .Dir {
+                if !is_skipped_dir(e.name) { queue.push(path) }
+                continue
+            }
+            if !(e.kind is .File) || is_secret_name(e.name) { continue }
+            seen += 1
+            // shortcut: stops after 50,000 files instead of indexing; narrow `path` for bigger trees.
+            if seen > 50000 { out.push("[stopped after 50,000 files; search a smaller folder]\n"); return out }
+            if by_name {
+                if glob(a.pattern, e.name) { out.push("${path_relative(root, path)}\n"); found += 1 }
+            } else if a.file_glob.is_empty() || glob(a.file_glob, e.name) {
+                out.push(search_one(root, path, m, max, mut found, mut skipped))
+            }
+        }
+    }
+    let note = if skipped == 0 { "" } else { "[$skipped files not searched: binary, not UTF-8, or over 2 MB]\n" }
+    if found == 0 { return "No matches.\n$note".trim() }
+    out.push(note)
+    if found >= max { out.push("[stopped at $max results]\n") }
+    squeeze(out, 50000)
+}
+
+/// Matching lines of one file as `path:line: text`. Binary and very large files are left out.
+fn search_one(root: str, path: str, m: regex.Matcher, max: u64, mut found: u64, mut skipped: u64) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, 2_000_000)? } catch { std.sys.IoError { .. } => { skipped += 1; return out } }
+    let text = try { bytes.into_str()? } catch { std.Malformed { .. } => { skipped += 1; return out } }
+    if text.contains("\u{0}") { skipped += 1; return out }
+    let name = if path == root { path.clone() } else { path_relative(root, path) }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if found >= max { break }
+        if regex.is_match(m, lines[i]) { out.push("$name:${i + 1}: ${clip(lines[i], 300)}\n"); found += 1 }
+    }
+    out
+}

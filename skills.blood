@@ -1,0 +1,167 @@
+/// Skills: folders with a SKILL.md, in Hermes's layout (`skills/[category/]name/SKILL.md`).
+namespace hermes
+
+pub struct Skill { pub name: str, pub description: str, pub category: str, pub dir: str }
+
+@derive(std.Json)
+pub struct SkillOp {
+    pub action: str
+    pub name: str
+    pub category: str = ""
+    pub content: str = ""
+    pub old_string: str = ""
+    pub new_string: str = ""
+    pub replace_all: bool = false
+    pub file_path: str = ""
+    pub file_content: str = ""
+}
+@derive(std.Json)
+pub struct SkillOps { pub operations: Vec<SkillOp> }
+
+pub fn skills_dir(home: str) -> str { path_join(home, "skills") }
+
+pub fn valid_skill_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// One field of the `---` header. A folded value (`>` or `|`) is joined onto one line.
+pub fn front_field(text: str, field: str) -> str {
+    let lines = text.replace("\u{feff}", "").lines()
+    if lines.is_empty() || lines[0].trim() != "---" { return "" }
+    let i: u64 = 1
+    while i < lines.len() && lines[i].trim() != "---" {
+        if lines[i].starts_with("$field:") {
+            let v = lines[i][field.len() + 1..].trim()
+            if v != ">" && v != "|" && v != ">-" && v != "|-" { return v.trim_matches("\"").trim_matches("'") }
+            let parts: Vec<str> = []
+            i += 1
+            while i < lines.len() && lines[i].starts_with(" ") { parts.push(lines[i].trim()); i += 1 }
+            return std.text.join(parts, " ")
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Every skill, sorted by category and name.
+pub fn find_skills(home: str) -> Vec<Skill> needs { std.sys.Fs } {
+    let out: Vec<Skill> = []
+    collect_skills(skills_dir(home), "", 0, mut out)
+    out
+}
+
+fn collect_skills(dir: str, category: str, depth: u64, mut out: Vec<Skill>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        let sub = path_join(dir, e.name)
+        let text = read_if_exists(path_join(sub, "SKILL.md")) ?? ""
+        if !text.is_empty() {
+            // The folder name is the skill's name: it's what every tool and /command looks up.
+            out.push(Skill { name: e.name.clone(), description: one_line(front_field(text, "description"), 200), category: category.clone(), dir: sub })
+        } else if depth < 2 {
+            collect_skills(sub, if category.is_empty() { e.name.clone() } else { "$category/${e.name}" }, depth + 1, mut out)
+        }
+    }
+}
+
+pub fn skill_dir(home: str, name: str) -> str needs { std.sys.Fs } {
+    for s in find_skills(home) { if s.name == name { return s.dir.clone() } }
+    ""
+}
+
+pub fn skills_index(home: str) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    for s in find_skills(home) {
+        let cat = if s.category.is_empty() { "" } else { "${s.category}/" }
+        out.push("- $cat${s.name}: ${s.description}\n")
+    }
+    out
+}
+
+/// A path inside a skill's own folder, or a failure.
+fn skill_file(dir: str, rel: str) -> str needs { std.sys.Fs } fails { Failed } {
+    if rel.is_empty() { return path_join(dir, "SKILL.md") }
+    let path = path_join(dir, rel)
+    if rel.contains(":") || rel.contains("..") || !is_inside(real_path(path), real_path(dir)) { fail Failed { msg: "file_path must stay inside the skill's folder" } }
+    path
+}
+
+pub fn view_skill(home: str, name: str, rel: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let dir = skill_dir(home, name)
+    if dir.is_empty() { fail Failed { msg: "there's no skill '$name'" } }
+    let text = read_if_exists(skill_file(dir, rel)?)?
+    if text.is_empty() { fail Failed { msg: "'$rel' is empty or missing" } }
+    if !rel.is_empty() { return text }
+    let files: str = ""
+    for sub in ["references", "templates", "scripts", "assets"] {
+        for e in std.sys.Fs.list(path_join(dir, sub)) ?? [] { files.push("\n- $sub/${e.name}") }
+    }
+    if files.is_empty() { "$text\n\nSkill folder: $dir" } else { "$text\n\nSkill folder: $dir\nLinked files (load with file_path):$files" }
+}
+
+struct SkillEdit { path: str, text: str, remove: bool }
+
+/// Works out every change first and writes only if all of them are valid.
+pub fn manage_skills(home: str, ops: Vec<SkillOp>) -> str needs { std.sys.Fs } fails { Failed } {
+    let edits: Vec<SkillEdit> = []
+    let made: Map<str, str> = Map.new()
+    for op in ops {
+        if !valid_skill_name(op.name) { fail Failed { msg: "'${op.name}' isn't a skill name (lowercase letters, digits, - and _). Nothing changed." } }
+        let dir = made.get(op.name) ?? skill_dir(home, op.name)
+        if op.action == "create" {
+            if !dir.is_empty() { fail Failed { msg: "skill '${op.name}' already exists. Nothing changed." } }
+            if !op.category.is_empty() && !valid_skill_name(op.category) { fail Failed { msg: "'${op.category}' isn't a category name. Nothing changed." } }
+            check_skill_text(op.content)?
+            let new_dir = path_join(path_join(skills_dir(home), op.category), op.name)
+            edits.push(SkillEdit { path: path_join(new_dir, "SKILL.md"), text: op.content.clone(), remove: false })
+            made.insert(op.name.clone(), new_dir)
+            continue
+        }
+        if dir.is_empty() { fail Failed { msg: "there's no skill '${op.name}'. Nothing changed." } }
+        if op.action == "delete" {
+            if ops.len() != 1 { fail Failed { msg: "delete must be the only operation. Nothing changed." } }
+            try { std.sys.Fs.remove_tree(dir)? } catch { e => fail Failed { msg: io_text(e) } }
+            return "Deleted the skill '${op.name}'."
+        }
+        let path = skill_file(dir, op.file_path)?
+        let main = op.file_path.is_empty() || std.text.ascii_lower_str(op.file_path) == "skill.md"
+        if op.action == "patch" {
+            let text = op.content.clone()
+            if text.is_empty() {
+                let now = read_if_exists(path)?
+                for e in edits { if e.path == path { now = e.text.clone() } }
+                text = replace_text(now, op.old_string, op.new_string, op.replace_all)?
+            }
+            if main { check_skill_text(text)? }
+            edits.push(SkillEdit { path, text, remove: false })
+        } else if op.action == "write_file" || op.action == "remove_file" {
+            if main { fail Failed { msg: "file_path must name a supporting file such as references/api.md. Nothing changed." } }
+            edits.push(SkillEdit { path, text: op.file_content.clone(), remove: op.action == "remove_file" })
+        } else {
+            fail Failed { msg: "unknown action '${op.action}'. Nothing changed." }
+        }
+    }
+    for e in edits {
+        if overrides_prompt(e.text) { fail Failed { msg: "that text reads like an instruction to override the prompt. Nothing changed." } }
+    }
+    for e in edits {
+        if e.remove {
+            try { std.sys.Fs.remove(e.path)? } catch { x => fail Failed { msg: io_text(x) } }
+        } else {
+            save(e.path, e.text)?
+        }
+    }
+    "Saved ${edits.len()} change(s)."
+}
+
+fn check_skill_text(text: str) fails { Failed } {
+    if front_field(text, "name").is_empty() || front_field(text, "description").is_empty() {
+        fail Failed { msg: "SKILL.md must start with a --- header that has name and description. Nothing changed." }
+    }
+}

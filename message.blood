@@ -1,0 +1,149 @@
+/// Chat messages in the OpenAI shape, which is also how sessions are stored.
+namespace hermes
+
+@derive(std.Json, Eq)
+pub struct CallFn { pub name: str = "", pub arguments: str = "" }
+
+@derive(std.Json, Eq)
+pub struct Call {
+    pub id: str = ""
+    @std.Json(rename: "type") pub kind: str = "function"
+    pub function: CallFn
+    /// Provider data that must go back unchanged, such as Gemini's signatures.
+    @std.Json(raw: true, omit_empty: true) pub extra_content: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Msg {
+    pub role: str
+    pub content: str = ""
+    @std.Json(omit_empty: true) pub tool_calls: Vec<Call>
+    @std.Json(omit_empty: true) pub tool_call_id: str = ""
+    /// Some reasoning models refuse the next request unless their reasoning comes back.
+    @std.Json(omit_empty: true) pub reasoning_content: str = ""
+    @std.Json(raw: true, omit_empty: true) pub reasoning_details: str = ""
+}
+
+pub fn Msg.text(role: str, content: str) -> Msg { Msg { role: role.clone(), content: content.clone(), tool_calls: [] } }
+pub fn Msg.tool(id: str, content: str) -> Msg {
+    Msg { role: "tool", content: content.clone(), tool_calls: [], tool_call_id: id.clone() }
+}
+
+/// A rough size in tokens, for when the server hasn't reported one.
+pub fn estimate_tokens(msgs: Vec<Msg>) -> u64 {
+    let bytes: u64 = 0
+    for m in msgs {
+        bytes += m.content.len() + m.reasoning_content.len() + m.reasoning_details.len() + 16
+        for c in m.tool_calls { bytes += c.function.name.len() + c.function.arguments.len() + 16 }
+    }
+    bytes / 4
+}
+
+/// One streamed reply as it builds up from server-sent event lines.
+pub struct Reply {
+    pub content: str = ""
+    pub calls: Vec<Call>
+    pub finish: str = ""
+    pub tokens: u64 = 0
+    /// Lines that weren't events: an error body, usually.
+    pub other: str = ""
+    pub failure: str = ""
+    /// The HTTP-like code of an error sent inside the stream, or 0.
+    pub code: u64 = 0
+    pub reasoning: str = ""
+    /// `reasoning_details` items as JSON text, in the order they came.
+    pub details: Vec<str>
+    /// The stream index each call was sent under.
+    pub index: Vec<u64>
+}
+
+pub fn Reply.new() -> Reply { Reply { calls: [], details: [], index: [] } }
+
+/// Takes one line and returns the text it added to the reply.
+pub fn Reply.feed(mut r: Reply, line: str) -> str {
+    let l = line.trim()
+    if l.is_empty() || l.starts_with(":") || l.starts_with("event:") || l.starts_with("id:") || l.starts_with("retry:") { return "" }
+    if !l.starts_with("data:") {
+        if r.other.len() < 8000 { r.other.push(l); r.other.push("\n") }
+        return ""
+    }
+    let data = l[5..].trim()
+    if data == "[DONE]" {
+        if r.finish.is_empty() { r.finish = "stop" }
+        return ""
+    }
+    try { r.event(data)? } catch {
+        std.json.Bad { .. } => {
+            r.failure = "the server sent a reply that isn't valid JSON"
+            ""
+        }
+    }
+}
+
+fn Reply.event(mut r: Reply, data: str) -> str fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(data)?
+    let root = doc.root()
+    if root.get("error") is .Some(e) && !e.is_null() { 
+        r.failure = error_text(data)
+        if e.get("code") is .Some(c) { r.code = c.as_u64() ?? 0 }
+    }
+    if root.get("usage") is .Some(u) && u.get("total_tokens") is .Some(t) { r.tokens = t.as_u64() ?? r.tokens }
+    let .Some(choices) = root.get("choices") else { return "" }
+    let .Some(choice) = choices.at(0) else { return "" }
+    if choice.get("finish_reason") is .Some(f) && f.as_str() is .Some(why) { r.finish = why }
+    let .Some(delta) = choice.get("delta") else { return "" }
+    if delta.get("tool_calls") is .Some(calls) {
+        for i in 0..calls.len() {
+            if calls.at(i) is .Some(c) { r.add_call(c, i) }
+        }
+    }
+    for key in ["reasoning_content", "reasoning"] {
+        if delta.get(key) is .Some(t) && t.as_str() is .Some(s) && !s.is_empty() { r.reasoning.push(s); break }
+    }
+    if delta.get("reasoning_details") is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(d) { r.details.push(d.to_value().encode()) } }
+    }
+    let .Some(text) = delta.get("content") else { return "" }
+    let added = text.as_str() ?? ""
+    r.content.push(added)
+    added
+}
+
+/// Some servers send every call under index 0. A new id marks a new call once the one before is complete.
+fn Reply.starts_new_call(r: Reply, c: std.json.DocNode, at: u64) -> bool {
+    let .Some(id) = c.get("id") else { return false }
+    let new_id = id.as_str() ?? ""
+    if new_id.is_empty() || r.calls[at].id.is_empty() || new_id == r.calls[at].id { return false }
+    is_json_object(r.calls[at].function.arguments)
+}
+
+pub fn is_json_object(s: str) -> bool {
+    try { std.json.Doc.parse(s)?.root().is_object() } catch { std.json.Bad { .. } => false }
+}
+
+/// Tool calls arrive in pieces: the id and name first, then the arguments a few bytes at a time.
+fn Reply.add_call(mut r: Reply, c: std.json.DocNode, position: u64) {
+    let idx = position
+    if c.get("index") is .Some(n) { idx = n.as_u64() ?? position }
+    let at = r.calls.len()
+    for i in 0..r.index.len() { if r.index[i] == idx { at = i } }
+    if at < r.calls.len() && r.starts_new_call(c, at) { at = r.calls.len() }
+    if at == r.calls.len() { r.calls.push(Call { function: CallFn {} }); r.index.push(idx) }
+    if c.get("extra_content") is .Some(x) && !x.is_null() { r.calls[at].extra_content = x.to_value().encode() }
+    if c.get("id") is .Some(id) && id.as_str() is .Some(s) && !s.is_empty() { r.calls[at].id = s }
+    let .Some(f) = c.get("function") else { return }
+    if f.get("name") is .Some(n) && n.as_str() is .Some(s) && !s.is_empty() { r.calls[at].function.name = s }
+    if f.get("arguments") is .Some(a) && a.as_str() is .Some(s) { r.calls[at].function.arguments.push(s) }
+}
+
+/// The readable part of an error body: `{"error":{"message":..}}`, `{"error":".."}`, or the text itself.
+pub fn error_text(body: str) -> str {
+    try {
+        let doc = std.json.Doc.parse(body.trim())?
+        if doc.root().get("error") is .Some(e) {
+            if e.as_str() is .Some(s) { return s }
+            if e.get("message") is .Some(m) && m.as_str() is .Some(s) { return s }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    one_line(body, 300)
+}

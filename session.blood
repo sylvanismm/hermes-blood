@@ -1,0 +1,125 @@
+/// Sessions: one JSONL file each, one message a line, appended as the chat goes.
+namespace hermes
+
+pub fn sessions_dir(home: str) -> str { path_join(home, "sessions") }
+pub fn session_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.jsonl") }
+
+/// Ids are UTC times, so names sort by age. The random part keeps two started together apart.
+pub fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.wall()
+    let tail = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(4) ?? [] { tail.push_hex(b.to_u64(), 2, .Lower) }
+    let t = std.time.format_rfc3339(now)
+    "${t[0..19]}-${tail.into_str_lossy()}".replace(":", "").replace("T", "-")
+}
+
+/// Digits, letters and dashes only: an id becomes a file name.
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+pub fn append_messages(home: str, id: str, msgs: Vec<Msg>, from: u64) needs { std.sys.Fs } fails { Failed } {
+    if from >= msgs.len() { return }
+    let out: str = ""
+    for i in from..msgs.len() {
+        out.push(std.json.encode(msgs[i]))
+        out.push("\n")
+    }
+    try {
+        std.sys.Fs.make_dir_all(sessions_dir(home))?
+        // A crash can leave half a line; the next message mustn't be glued to it.
+        if !ends_with_newline(session_path(home, id))? { out = "\n$out" }
+        let fd = std.sys.Fs.open(session_path(home, id), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, out)?
+    } catch { e => fail Failed { msg: io_text(e) } }
+}
+
+fn ends_with_newline(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return true }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size == 0 { return true }
+    let last = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, size - 1, 1, mut last)?
+    last.len() == 1 && last.byte(0) == '\n'
+}
+
+/// The messages of a session. A line cut short by a crash is skipped.
+pub fn load_session(home: str, id: str) -> Vec<Msg> needs { std.sys.Fs } fails { Failed } {
+    if !valid_id(id) { fail Failed { msg: "'$id' isn't a session id" } }
+    // Lossy, so a line torn inside a character spoils that line only.
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(session_path(home, id))?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => "",
+        std.sys.IoError { kind, path } => fail Failed { msg: io_text(std.sys.IoError { kind, path }) },
+    }
+    if text.is_empty() { fail Failed { msg: "there's no session '$id'" } }
+    let out: Vec<Msg> = []
+    for line in text.lines() {
+        if (try std.json.decode<Msg>(line)) is .Ok(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// Session ids, newest first.
+pub fn list_sessions(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(sessions_dir(home)) ?? []
+    for e in entries {
+        if e.name.ends_with(".jsonl") { out.push(e.name[0..e.name.len() - 6].clone()) }
+    }
+    out.sort()
+    out.reverse()
+    out
+}
+
+/// What a session is about: its first user message.
+pub fn session_title(msgs: Vec<Msg>) -> str {
+    for m in msgs {
+        if m.role == "user" { return one_line(m.content, 70) }
+    }
+    "(empty)"
+}
+
+/// `session_search`: recent sessions, one session's text, or messages holding every word.
+// shortcut: reads every session file on each search, fine for thousands; index them when it gets slow.
+pub fn search_sessions(home: str, query: str, id: str, limit: u64) -> str needs { std.sys.Fs } fails { Failed } {
+    if !id.is_empty() {
+        let out: str = ""
+        for m in load_session(home, id)? {
+            if m.role != "tool" && !m.content.is_empty() { out.push("${m.role}: ${clip(m.content, 1500)}\n\n") }
+        }
+        return squeeze(out, 30000)
+    }
+    let words = [w.clone() for w in std.text.ascii_lower_str(query).split(" ") if !w.is_empty()]
+    let out: str = ""
+    let found: u64 = 0
+    for sid in list_sessions(home) {
+        if found >= limit { break }
+        let msgs = load_session(home, sid) ?? []
+        let hits: str = ""
+        let shown: u64 = 0
+        if !words.is_empty() {
+            for m in msgs {
+                if shown == 3 { break }
+                if m.role != "user" && m.role != "assistant" { continue }
+                let low = std.text.ascii_lower_str(m.content)
+                if !words.all({ w => low.contains(w) }) { continue }
+                let at = std.text.find(low, words[0]) ?? 0
+                let start = m.content.floor_char_boundary(if at > 120 { at - 120 } else { 0 })
+                hits.push("  ${m.role}: ${one_line(m.content[start..], 400)}\n")
+                shown += 1
+            }
+            if shown == 0 { continue }
+        }
+        out.push("[$sid] ${session_title(msgs)}\n$hits")
+        found += 1
+    }
+    if out.is_empty() { "No matching sessions." } else { out }
+}

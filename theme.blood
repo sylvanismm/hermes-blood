@@ -1,0 +1,47 @@
+/// Red, white and dim: the only colors the program prints.
+namespace hermes
+
+const RED: str = "\u{1b}[38;2;229;57;53m"
+const WHITE: str = "\u{1b}[97m"
+const DIM: str = "\u{1b}[2;37m"
+const RESET: str = "\u{1b}[0m"
+
+@derive(Copy)
+pub struct Ui { pub color: bool }
+
+pub fn Ui.paint(u: Ui, code: str, s: str) -> str { if u.color { "$code$s$RESET" } else { s.clone() } }
+pub fn Ui.red(u: Ui, s: str) -> str { u.paint(RED, s) }
+pub fn Ui.white(u: Ui, s: str) -> str { u.paint(WHITE, s) }
+pub fn Ui.dim(u: Ui, s: str) -> str { u.paint(DIM, s) }
+
+/// Colors need a terminal that wants them (https://no-color.org).
+pub fn Ui.detect() -> Ui needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    Ui { color: std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None && std.sys.enable_vt_fd(1) }
+}
+
+/// Characters that could move the cursor, or reorder text so it reads as something else.
+fn is_hidden_char(c: u32) -> bool {
+    (c < 32 && c != 10 && c != 9) || (c >= 127 && c < 160) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// Text from a model, a file or a program, made safe to print.
+pub fn clean(s: str) -> str { without_hidden(s, "") }
+
+/// The same for something the user has to judge: what was taken out leaves a mark.
+pub fn reveal(s: str) -> str { without_hidden(s, "\u{fffd}") }
+
+fn without_hidden(s: str, mark: str) -> str {
+    let out = std.text.Builder.new()
+    for c in s.chars() { if is_hidden_char(c) { out.push_str(mark) } else { let _ = out.push_scalar(c) } }
+    out.finish()
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } {
+    // A closed stdout has no one left to tell.
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn say_error(ui: Ui, s: str) needs { std.sys.Stdio } {
+    let label = ui.red("error:")
+    say("$label ${clean(s)}\n")
+}
