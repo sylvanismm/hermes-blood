@@ -7,7 +7,7 @@ pub struct Config {
     pub model: str = ""
     /// The model's context window in tokens. Long chats are summarized at half of it.
     pub context_tokens: u64 = 128000
-    /// Commands that run without asking, such as `npm test` or `git log *`. Only the user edits this, by hand.
+    /// Commands that run without asking, such as `npm test` or `cargo build *`. Only the user edits this, by hand.
     @std.Json(omit_empty: true) pub allow_commands: Vec<str>
     /// How many subagents run at the same time, and how long each may take.
     pub subagents: u64 = 3

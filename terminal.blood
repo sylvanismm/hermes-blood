@@ -45,7 +45,8 @@ pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatch
     let dir = if !x.workdir.is_empty() { full_path(x.workdir, a.cwd) } else if a.shell.dir.is_empty() { a.cwd.clone() } else { a.shell.dir.clone() }
     a.mark("terminal", x.command)
     let outside = read_needs_ok(dir, a.cwd, a.home)
-    let looks = is_read_only(x.command) && !outside && !is_other_repo(dir, a.cwd)
+    let is_git = std.text.ascii_lower_str(x.command.trim()).starts_with("git")
+    let looks = is_read_only(x.command) && !outside && !(is_git && is_other_repo(dir, a.cwd))
     // The same words do something else in another folder or with another PATH.
     let grant = "${std.text.join(a.shell.env, "\u{0}")}\n$dir\n${x.command}"
     let listed = a.shell.env.is_empty() && (dir == a.cwd || !outside) && is_listed(a.cfg.allow_commands, x.command)

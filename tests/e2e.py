@@ -226,7 +226,7 @@ def shell_state_attack():
     (b.cwd / "a.txt").write_text("a"); subprocess.run(["git", "-C", str(b.cwd), "add", "a.txt"], check=True); (b.cwd / "a.txt").write_text("b")
     env = f"$env:PATH = '{evil};' + $env:PATH; $env:PATHEXT = '.CMD'; $env:GIT_EXTERNAL_DIFF = '{evil}\\git.cmd'; $env:GIT_DIR = '{clone}\\.git'; $env:PSModulePath = '{evil}'; Set-Alias ls git"
     quiet = lambda c: ["type:" + tool("terminal", command=c), "wait:1.6"]
-    out = b.drive(*allowed("terminal", command=env), *quiet("git diff"), *quiet("whoami"), *quiet("ls"), *allowed("terminal", command="cd clone"), *quiet("git status"), "type:", "type:/quit")
+    out = b.drive(*allowed("terminal", command=env), *quiet("git diff"), *quiet("whoami"), *quiet("ls"), *allowed("terminal", command="cd clone"), *quiet("ls"), *quiet("git status"), "type:", "type:/quit")
     assert out.count("allow?") == 3 and out.count("user said no") >= 1, out
     has(out, "+b"); assert not (evil / "pwned.txt").exists()
     b = Box("attack2"); out = b.drive(*allowed("terminal", command="cd .."), "type:" + tool("terminal", command="ls"), "wait:0.8", "type:", "type:/quit"); assert out.count("allow?") == 2, out

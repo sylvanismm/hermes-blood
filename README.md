@@ -8,6 +8,18 @@ A small command-line AI agent for Windows, written in [Blood](https://github.com
 
 It works in the folder you start it from and asks before it changes anything outside it, reads outside it, or runs a command that does more than look. Settings, sessions, memory and skills live in `%LOCALAPPDATA%\hermes-blood`.
 
+## Commands, jobs and subagents
+
+- `cd` and `$env:` changes carry over from one command to the next, until `/new`. Commands that run without asking never get changed variables.
+- At a prompt, `a` allows that exact command, or reading or writing in the folder shown, until `/new`. It isn't offered for files that hold secrets, `.git` or hermes's own folder.
+- Background commands and subagents end when hermes does, even if its window is closed or it crashes.
+
+Settings to add by hand in `config.json`:
+
+- `allow_commands`: commands that run without asking, also with `-q` and in subagents: `["npm test", "cargo build *"]`. Everything must match; `*` stands for plain arguments, never for `;`, `|`, `$`, quotes or a new line. It also matches any option of that program, so don't use it for programs that can run others. Not used while a command has changed variables.
+- `subagents`: how many run at once (3).
+- `subagent_seconds`: how long each may take (900).
+
 ## Build and test
 
 Needs Blood 0.0.21, LLVM and the Visual Studio C++ build tools.
