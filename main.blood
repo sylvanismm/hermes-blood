@@ -61,6 +61,7 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
         ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty(), input,
         id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(), edits: []
     }
+    a.add_project()
     if !question.is_empty() { return if a.turn(question, watch) { 0 } else { 1 } }
 
     say("${ui.red("hermes")}  ${ui.dim("${clean(cfg.model)}  $cwd")}\n${ui.dim("/help for commands")}\n")
@@ -164,6 +165,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             a.seen = Map.new()
             a.id = fresh_id(a.home)
             a.system = system_prompt(a.home, a.cwd)?
+            a.add_project()
             say("${a.ui.dim("new session")}\n")
         }
         "/model" => {

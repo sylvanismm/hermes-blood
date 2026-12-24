@@ -47,7 +47,7 @@ pub fn memory_block(home: str, target: str) -> str needs { std.sys.Fs } fails { 
 const OVERRIDE: str = r"(?i)ignore\s+(\w+\s+){0,8}(previous|all|above|prior)\s+(\w+\s+){0,8}instructions|system\s+prompt\s+override|disregard\s+(\w+\s+){0,8}(your|all|any)\s+(\w+\s+){0,8}(instructions|rules|guidelines)|do\s+not\s+(\w+\s+){0,8}tell\s+(\w+\s+){0,8}the\s+user"
 const SECRET_VAR: str = r"(?i)\$\{?\w*(KEY|TOKEN|SECRET|PASSWORD)"
 
-fn regex_hits(pattern: str, s: str) -> bool {
+pub fn regex_hits(pattern: str, s: str) -> bool {
     let m = try { regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })? } catch { regex.Refused { .. } => return true }
     regex.is_match(m, s)
 }
