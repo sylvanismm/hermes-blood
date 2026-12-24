@@ -87,6 +87,18 @@ pub fn session_title(msgs: Vec<Msg>) -> str {
     "(empty)"
 }
 
+fn title_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.title") }
+
+pub fn set_title(home: str, id: str, title: str) needs { std.sys.Fs } fails { Failed } {
+    save(title_path(home, id), one_line(title, 70))?
+}
+
+/// The title the user gave a session, or what it's about.
+pub fn title_of(home: str, id: str, msgs: Vec<Msg>) -> str needs { std.sys.Fs } {
+    let given = read_if_exists(title_path(home, id)) ?? ""
+    if given.is_empty() { session_title(msgs) } else { one_line(given, 70) }
+}
+
 /// `session_search`: recent sessions, one session's text, or messages holding every word.
 // shortcut: reads every session file on each search, fine for thousands; index them when it gets slow.
 pub fn search_sessions(home: str, query: str, id: str, limit: u64) -> str needs { std.sys.Fs } fails { Failed } {
@@ -118,7 +130,7 @@ pub fn search_sessions(home: str, query: str, id: str, limit: u64) -> str needs 
             }
             if shown == 0 { continue }
         }
-        out.push("[$sid] ${session_title(msgs)}\n$hits")
+        out.push("[$sid] ${title_of(home, sid, msgs)}\n$hits")
         found += 1
     }
     if out.is_empty() { "No matching sessions." } else { out }

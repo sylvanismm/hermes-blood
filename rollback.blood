@@ -1,0 +1,86 @@
+/// `/rollback`: the files as they were before write_file and patch changed them.
+namespace hermes
+
+const KEEP_BYTES: u64 = 100_000_000
+
+pub struct FileEdit {
+    pub path: str
+    /// Nothing when the edit made the file.
+    pub before: Option<Vec<u8>>
+    pub after: str
+}
+
+fn bytes_now(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Failed } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        let b = std.sys.Fs.read_regular_bounded(path, MAX_FILE)?
+        .Some(std.bytes.Bytes.into_vec(move b))
+    } catch { e => fail Failed { msg: io_text(e) } }
+}
+
+/// Writes `text` to `path` and remembers what was there.
+// shortcut: copies live in memory and end with the program; keep them in the data folder if edits must outlive it.
+pub fn Agent.save_edit(mut a: Agent, path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    let before = bytes_now(path)?
+    save(path, text)?
+    a.edits.push(FileEdit { path: path.clone(), before, after: text.clone() })
+    let size: u64 = 0
+    for e in a.edits { size += e.after.len() + (if e.before is .Some(b) { b.len() } else { 0 }) }
+    if size > KEEP_BYTES && a.edits.len() > 1 { let _ = a.edits.try_remove(0) }
+}
+
+/// The edits, newest first, as `/rollback` shows them.
+pub fn list_edits(edits: Vec<FileEdit>) -> str {
+    let out: str = ""
+    for i in 0..edits.len() {
+        let e = edits[edits.len() - 1 - i]
+        out.push("${i + 1}. ${if e.before is .None { "made" } else { "changed" }} ${e.path}\n")
+    }
+    out
+}
+
+/// Takes back the newest `n` edits. A file that changed since is left alone, with its older edits.
+pub fn undo_edits(mut edits: Vec<FileEdit>, n: u64) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let skip: Vec<str> = []
+    let from = edits.len() - std.num.min(n, edits.len())
+    let i = edits.len()
+    while i > from {
+        i -= 1
+        let path = edits[i].path.clone()
+        if skip.contains(path) { continue }
+        let why = try {
+            let same = false
+            if bytes_now(path)? is .Some(b) { same = std.text.from_utf8_lossy(b) == edits[i].after }
+            if !same { "it has changed since" } else {
+                match edits[i].before {
+                    .Some(b) => std.sys.Fs.write_atomic(path, b)?
+                    .None => std.sys.Fs.remove(path)?
+                }
+                ""
+            }
+        } catch {
+            Failed { msg } => msg,
+            std.sys.IoError { kind, path: p } => io_text(std.sys.IoError { kind, path: p }),
+        }
+        if why.is_empty() {
+            out.push("${if edits[i].before is .None { "removed" } else { "restored" }} $path\n")
+            let _ = edits.try_remove(i)
+        } else {
+            out.push("left alone: $path ($why)\n")
+            skip.push(path)
+        }
+    }
+    out
+}
+
+pub fn Agent.rollback(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if a.edits.is_empty() { say("${a.ui.dim("no file edits to undo")}\n"); return }
+    if rest.is_empty() {
+        say("${clean(list_edits(a.edits))}${a.ui.dim("/rollback N undoes the newest N edits")}\n")
+        return
+    }
+    let n = std.text.parse_u64(rest) ?? 0
+    if n == 0 { fail Failed { msg: "use /rollback N, with a number from the list" } }
+    say(clean(undo_edits(mut a.edits, n)))
+}

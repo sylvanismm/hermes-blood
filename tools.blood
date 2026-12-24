@@ -63,6 +63,10 @@ pub struct Agent {
     pub seen: Map<str, i64>
     /// Set when the user presses Ctrl+C, so the turn ends.
     pub stop: bool = false
+    /// Files changed by tools, for /rollback.
+    pub edits: Vec<FileEdit>
+    /// The last question, if it failed before anything came back.
+    pub unsent: str = ""
 }
 
 /// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
@@ -163,7 +167,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
                 }
             }
             if write_needs_ok(path, a.cwd, a.home) { a.approve("  write $path\n${squeeze(x.content, 20000)}", watch)? }
-            save(path, x.content)?
+            a.save_edit(path, x.content)?
             a.remember_file(path)
             "Wrote $path (${x.content.len()} bytes)."
         }
@@ -175,7 +179,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             let text = replace_text(read_text_file(path)?, x.old_string, x.new_string, x.replace_all)?
             let change = "${marked(x.old_string, "  - ")}${marked(x.new_string, "  + ")}"
             if write_needs_ok(path, a.cwd, a.home) { a.approve("  change $path\n${squeeze(change, 20000)}", watch)? } else { say(a.ui.dim(clean(clip(change, 1200)))) }
-            save(path, text)?
+            a.save_edit(path, text)?
             a.remember_file(path)
             "Changed $path."
         }

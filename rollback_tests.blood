@@ -1,0 +1,22 @@
+namespace hermes
+
+fn edit(path: str, before: str, after: str) -> FileEdit {
+    FileEdit { path: path.clone(), before: if before.is_empty() { .None } else { .Some(std.bytes.of_str(before)) }, after: after.clone() }
+}
+
+test "rollback restores in order, removes new files and keeps later changes" {
+    provide { std.sys.MemFs } {
+        for (p, t) in [("/a", "three"), ("/new", "n"), ("/b", "someone else")] { std.sys.write_text(p, t)? }
+        let edits: Vec<FileEdit> = [edit("/b", "zero", "one"), edit("/a", "one", "two"), edit("/new", "", "n"), edit("/a", "two", "three"), edit("/b", "one", "two")]
+        assert list_edits(edits).starts_with("1. changed /b\n2. changed /a\n3. made /new\n")
+        assert undo_edits(mut edits, 2) == "left alone: /b (it has changed since)\nrestored /a\n"
+        assert std.sys.Fs.read_text("/a")? == "two" && std.sys.Fs.read_text("/b")? == "someone else"
+        assert edits.len() == 4
+        // The file's older edit stays blocked too, even if its text matched.
+        assert undo_edits(mut edits, 99) == "left alone: /b (it has changed since)\nremoved /new\nrestored /a\n"
+        assert std.sys.Fs.read_text("/a")? == "one" && !(std.sys.Fs.exists("/new")?)
+        assert edits.len() == 2
+        std.sys.Fs.remove("/b")?
+        assert undo_edits(mut edits, 1).starts_with("left alone: /b") && !(std.sys.Fs.exists("/b")?)
+    }
+}

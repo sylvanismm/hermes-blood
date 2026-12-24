@@ -205,8 +205,39 @@ def background_child():
     out = b.drive("type:" + tool("terminal", command="Start-Process -NoNewWindow ping '-n 25 127.0.0.1'; 'started'"), "wait:0.8", "type:y", "wait:3.5", "type:/quit")
     has(out, "started", "exit code 0", "[exit 0]"); assert time.time() - t < 20
 
+def lines(path): return [json.loads(l) for l in path.read_text("utf-8").splitlines()]
+def session(b, n=0): return sorted((b.home / "sessions").glob("*.jsonl"))[n]
 
-ALL = [plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child]
+def undo_retry():
+    b = Box("undo")
+    out = b.drive("type:one", "wait:0.6", "type:two", "wait:0.6", "type:/undo", "type:three", "wait:0.6", "type:/undo x", "type:/title  Good name", "type:/quit")
+    has(out, "took back: two", "use /undo", "Good name"); sid = session(b).stem
+    said = lambda ms: [m["content"] for m in ms if m["role"] == "user"]
+    assert said(b.requests()[-1]["body"]["messages"]) == ["one", "three"] == said(lines(session(b)))
+    out = b.drive("type:/retry", "wait:0.6", "type:/undo 9", "type:four", "wait:0.6", "type:/quit", args=("--resume", sid))
+    has(out, f"resumed {sid}: Good name (4 messages)", "asking again: three", "took back: one")
+    assert said(b.requests()[-2]["body"]["messages"]) == ["one", "three"] and said(lines(session(b))) == ["four"]
+    out = b.drive("type:hello", "wait:0.6", "type:bad", "wait:0.6", "type:/retry", "wait:0.6", "type:/quit"); has(out, "asking again: bad")
+    assert [said(r["body"]["messages"]) for r in b.requests()[-2:]] == [["hello", "bad"]] * 2
+
+def branch_save():
+    b = Box("branch"); (b.cwd / "taken.md").write_text("mine")
+    out = b.drive("type:one", "wait:0.6", "type:/branch other way", "type:two", "wait:0.6", "type:/save", "type:/save taken.md", "type:/save chat.txt", "type:/resume", "type:/quit")
+    has(out, "this is now a copy", "exists already", "other way"); old, new = session(b, 0), session(b, 1)
+    texts = sorted(["one"] + ["one", "two"]); assert sorted(m["content"] for p in (old, new) for m in lines(p) if m["role"] == "user") == texts
+    has(next(b.cwd.glob("hermes-*.md")).read_text("utf-8"), "# other way", "## User\n\ntwo"); has((b.cwd / "chat.txt").read_text("utf-8"), "\nUser\n\ntwo")
+    assert (b.cwd / "taken.md").read_text() == "mine"
+
+def rollback():
+    b = Box("rollback"); (b.cwd / "a.txt").write_bytes(b"one\r\n\xc3\xa9\r\n"); (b.cwd / "b.txt").write_text("b")
+    ask = lambda name, **args: ("type:" + tool(name, **args), "wait:0.8")
+    out = b.drive(*ask("patch", path="b.txt", old_string="b", new_string="c"), *ask("patch", path="a.txt", old_string="one", new_string="two"), *ask("write_file", path="new.txt", content="n"),
+        *ask("terminal", command="Set-Content b.txt someone"), "type:y", "wait:2.5", "type:/rollback", "type:/rollback 9", "type:/rollback", "type:/quit")
+    has(out, "1. made", "2. changed", "3. changed", "removed", "restored", "left alone", "changed since")
+    assert (b.cwd / "a.txt").read_bytes() == b"one\r\n\xc3\xa9\r\n" and not (b.cwd / "new.txt").exists(); has((b.cwd / "b.txt").read_text(), "someone")
+
+
+ALL = [undo_retry, branch_save, rollback, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:

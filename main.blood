@@ -15,6 +15,12 @@ const HELP: str = """
 /skills           list skills; /skill-name uses one
 /resume [id]      list past sessions, or continue one
 /compress         summarize older messages now
+/undo [N]         take back the last question, or the last N
+/retry            ask the last question again
+/branch [title]   go on in a copy of this session
+/title [title]    show or set the session's title
+/save [file]      export the chat, as text if the name ends in .txt, else Markdown
+/rollback [N]     list file edits, or undo the newest N
 /usage            show how full the context is
 /quit             leave (also /exit, or Ctrl+Z then Enter)
 Ctrl+C            stop the current reply or command
@@ -53,7 +59,7 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
     let a = Agent {
         ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty(), input,
-        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new()
+        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(), edits: []
     }
     if !question.is_empty() { return if a.turn(question, watch) { 0 } else { 1 } }
 
@@ -118,10 +124,12 @@ fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio } fails
     let msgs = load_session(a.home, id)?
     // A session that stopped mid-call has calls without answers, which servers refuse.
     a.msgs = repair(msgs)
+    // What is said next must not land behind the broken part, where the next resume would drop it.
+    if a.msgs.len() < msgs.len() { rewrite_session(a.home, id, a.msgs)? }
     a.saved = a.msgs.len()
     a.id = id.clone()
     a.tokens = 0
-    say("${a.ui.dim("resumed $id: ${clean(session_title(a.msgs))} (${a.msgs.len()} messages)")}\n")
+    say("${a.ui.dim("resumed $id: ${clean(title_of(a.home, id, a.msgs))} (${a.msgs.len()} messages)")}\n")
 }
 
 /// Drops the end of a chat from the first tool call that never got its answers.
@@ -186,7 +194,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             let ids = list_sessions(a.home)
             for i in 0..ids.len() {
                 if i == 15 { break }
-                say("${ids[i]}  ${a.ui.dim(clean(session_title(load_session(a.home, ids[i]) ?? [])))}\n")
+                say("${ids[i]}  ${a.ui.dim(clean(title_of(a.home, ids[i], load_session(a.home, ids[i]) ?? [])))}\n")
             }
             say("${a.ui.dim(if ids.is_empty() { "no sessions yet" } else { "/resume ID continues one" })}\n")
         }
@@ -195,6 +203,15 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             let done = a.compress(watch)
             say("${a.ui.dim(if done { "summarized; about ${thousands(a.used_tokens())} tokens now" } else if a.stop { "interrupted" } else { "nothing was summarized" })}\n")
         }
+        "/undo" => a.undo(rest)?
+        "/retry" => {
+            let text = a.retry_text()?
+            let _ = a.turn(text, watch)
+        }
+        "/branch" => a.branch(rest)?
+        "/title" => a.title(rest)?
+        "/save" => a.export(rest)?
+        "/rollback" => a.rollback(rest)?
         "/usage" => {
             let used = a.used_tokens()
             let kind = if a.tokens == 0 { "about " } else { "" }

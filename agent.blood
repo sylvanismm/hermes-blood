@@ -71,6 +71,7 @@ pub fn Agent.drop_reasoning(mut a: Agent) -> bool {
 pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     a.stop = false
+    a.unsent = ""
     a.msgs.push(Msg.text("user", text))
     let compress_ok = true
     let shrunk = false
@@ -104,6 +105,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
         } else if step == 0 && !(end is .Done) && a.saved < a.msgs.len() {
             // Nothing came back: drop the question, so asking again doesn't send it twice.
             a.msgs.truncate(a.msgs.len() - 1)
+            a.unsent = text.clone()
         }
         if end is .Done && r.tokens > 0 { a.tokens = r.tokens; a.tokens_at = a.msgs.len() }
         match end {
@@ -166,12 +168,15 @@ pub fn Agent.compress(mut a: Agent, watch: std.sys.SignalWatcher) -> bool
     }
     if r.content.trim().is_empty() || r.finish == "length" { say_error(a.ui, "couldn't summarize: the summary came back empty or cut off"); return false }
     a.save()
-    let kept: Vec<Msg> = [Msg.text("user", "[Summary of the earlier conversation]\n${r.content.trim()}")]
+    let kept: Vec<Msg> = [Msg.text("user", "$SUMMARY_MARK\n${r.content.trim()}")]
     // Some servers insist on user and assistant taking turns.
     if a.msgs[cut].role == "user" { kept.push(Msg.text("assistant", "Understood.")) }
     for i in cut..a.msgs.len() { kept.push(a.msgs[i].clone()) }
+    let title = title_of(a.home, a.id, a.msgs)
     a.msgs = kept
     a.id = fresh_id(a.home)
+    // Otherwise the new session would be named after the summary.
+    set_title(a.home, a.id, title) ?? ()
     a.saved = 0
     a.tokens = 0
     a.save()
