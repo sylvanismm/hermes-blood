@@ -1,0 +1,73 @@
+namespace hermes
+
+fn first_run(text: str, now: i64) -> i64 needs { std.sys.Clock } fails { Failed } { next_run(parse_schedule(text, now)?, now / 60 * 60, now)? }
+
+test "schedules mean what they say" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_800_000_030
+        assert first_run("30m", now)? == 1_800_001_800 && first_run("every 2 hours", now)? == 1_800_007_200 && first_run("Every Hour", now)? == 1_800_003_600
+        assert first_run("in 45m", now)? == 1_800_002_760
+        for (phrase, line) in [("every monday 9am", "0 9 * * 1"), ("mon, fri at 6:30pm", "30 18 * * MON,5"), ("weekdays at 18:30", "30 18 * * 1-5"), ("daily noon", "0 12 * * *"), ("sunday 12am", "0 0 * * 7"), ("tues and thurs 7", "0 7 * * tue,thu"), ("weekend 23:05", "5 23 * * sat-sun")] {
+            let a = first_run(phrase, now)?
+            assert a > now && a == first_run(line, now)?
+        }
+        let t = now
+        for _ in 0..12 {
+            t = first_run("*/20 8-9 * * 1-5", t)?
+            let d = local_at(t)?
+            let day = std.time.weekday(d.date)
+            assert (d.time.hour == 8 || d.time.hour == 9) && d.time.minute.to_u64() % 20 == 0 && d.time.second == 0 && day != .Sat && day != .Sun
+        }
+        assert t - now < 5 * 86400
+        // The 13th or any Friday, not only a Friday the 13th.
+        assert first_run("0 0 13 * 5", now)? - now <= 7 * 86400 + 3600
+        assert show_time(first_run("0 0 29 2 *", now)?) == "2028-02-29 00:00" && first_run("0 0 30 2 *", now)? == 0
+        assert show_time(first_run("2027-02-03 14:00", now)?) == "2027-02-03 14:00" && first_run("2027-02-03T14:00:00Z", now)? == 1801663200
+        assert first_run("2020-02-03 14:00", now)? == 0
+        for bad in ["", "every", "every 0m", "in 0m", "in", "60 * * * *", "* * * *", "5-1 * * * *", "*/0 * * * *", "* * 0 * *", "1,,2 * * * *", "every monday", "monday 25:00", "monday 13pm", "every * * * * *", "2027-13-01 10:00", "99999999999999999999m", "soon"] {
+            assert (try parse_schedule(bad, now)) is .Err(_)
+        }
+    }
+}
+
+test "every 30m keeps its rhythm, and missed runs become one" {
+    provide { std.sys.Host } {
+        let plan = parse_schedule("30m", 0)?
+        assert next_run(plan, 1800, 1803)? == 3600 && next_run(plan, 1800, 3600)? == 5400 && next_run(plan, 1800, 99_999)? == 100_800
+    }
+}
+
+fn test_job(id: str, next: i64, once: bool) -> CronJob { CronJob { id: id.clone(), schedule: if once { "in 5m" } else { "1h" }, task: "x", cwd: ".", next, once } }
+
+test "a due job is taken once, and only as many run as allowed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cron")?
+        defer t.close()?
+        let home = t.path().clone()
+        let cfg = Config { subagents: 2 }
+        change_cron(home) { mut list => for j in [test_job("a", 60, false), test_job("b", 60, true), test_job("c", 60, true), test_job("d", 9_000_000_000, false)] { list.push(j.clone()) } }?
+        let a = claim_job(home, cfg, "")?
+        let b = claim_job(home, cfg, "")?
+        assert a is .Some(x) && x.id == "a" && b is .Some(y) && y.id == "b" && claim_job(home, cfg, "")? is .None
+        let list = load_cron(home)?
+        assert list[0].next > unix_now() && list[0].next % 3600 == 60 && list[1].next == 0 && list[2].running == 0
+        // A run that was killed gives its place back after a while, but isn't repeated.
+        change_cron(home) { mut l => l[0].running = 1; l[1].running = 1 }?
+        assert claim_job(home, cfg, "")? is .Some(z) && z.id == "c" && claim_job(home, cfg, "")? is .None
+        assert claim_job(home, cfg, "c")? is .None && claim_job(home, cfg, "d")? is .Some(_)
+    }
+}
+
+test "/cron add takes the schedule in quotes" {
+    assert cron_words("add \"every 2h\" say \"hi\" now") == ["add", "every 2h", "say \"hi\" now"] && cron_words("add \"1h\" \"say hi\"") == ["add", "1h", "say hi"]
+    assert cron_words("add 1h say hi") == ["add"] && cron_words("show  x") == ["show", "x"] && cron_words("").is_empty()
+}
+
+test "the task for Windows is valid XML around any path" {
+    provide { std.sys.Host } {
+        let x = task_xml("C:\\a&b\\hermes.exe", "C:\\it's <x>")
+        assert x.contains("&quot;C:\\a&amp;b\\hermes.exe&quot; cron tick &quot;C:\\it's &lt;x&gt;&quot;")
+        let doc = std.json.Doc.parse(CRON_TOOL)?
+        assert !doc.is_empty()
+    }
+}

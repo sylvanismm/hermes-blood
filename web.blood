@@ -94,12 +94,16 @@ pub fn page_config(u: std.url.Url, ips: Vec<str>) -> str {
 struct Fetched { status: u64, kind: str, next: str, body: Vec<u8>, cut: bool }
 
 fn Agent.fetch(mut a: Agent, config: str, watch: std.sys.SignalWatcher) -> Fetched
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } { curl_fetch(config, watch, mut a.stop)? }
+
+/// `stop` is set when the user pressed Ctrl+C.
+pub fn curl_fetch(config: str, watch: std.sys.SignalWatcher, mut stop: bool) -> Fetched
     needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let cmd = std.sys.command(system32("curl.exe"))
     cmd.args = ["-q", "-s", "-N", "-K", "-"]
     let got = std.bytes.Bytes.new()
     let end = try { run_child(cmd, config, 40, watch) { bytes => if got.len() < 6_000_000 { got.push_bytes(bytes) } }? } catch { e => fail Failed { msg: "couldn't run curl.exe: ${io_text(e)}" } }
-    if end is .Interrupted { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+    if end is .Interrupted { stop = true; fail Failed { msg: "interrupted by the user" } }
     let .Exited { code, .. } = end else { fail Failed { msg: "the site took too long" } }
     // curl's own lines come last, and none of them can hold a line break.
     let from = std.num.max(got.len(), 20000) - 20000
@@ -121,11 +125,15 @@ fn untrusted(what: str, text: str) -> str needs { std.sys.Random } {
 }
 
 /// Asks before a site is contacted for the first time in this session.
-fn Agent.check_site(mut a: Agent, u: std.url.Url, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.check_site(mut a: Agent, u: std.url.Url, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let site = site_of(u)
     if a.web_ok.contains(site) || a.cfg.web_hosts.any({ h => std.text.ascii_lower_str(h) == site }) { return }
-    if !a.can_ask { fail Failed { msg: "$site needs the user's approval, and nobody can be asked in this mode. Only sites listed under web_hosts in config.json can be read. Not done." } }
-    a.approve("  open ${u.text}\n  yes allows $site for the rest of this session", watch)?
+    let want = Want { site: true, what: site.clone() }
+    if !a.can_ask {
+        a.refused.push(want)
+        fail Failed { msg: "$site needs the user's approval, and nobody can be asked in this mode. Only sites listed under web_hosts in config.json can be read. Not done." }
+    }
+    if a.ask_user("  open ${u.text}\n  yes allows $site for the rest of this session", "", "every chat and scheduled job may open $site", watch)? is .Saved { a.allow_for_good(want)? }
     a.web_ok.push(site)
 }
 
@@ -135,7 +143,7 @@ fn Agent.mark_sent(a: Agent, name: str, what: str) needs { std.sys.Stdio } {
 }
 
 pub fn Agent.web_extract(mut a: Agent, x: ExtractArgs, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Failed } {
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Failed } {
     a.mark_sent("web_extract", x.url)
     let u = web_url(x.url)?
     for _ in 0..MAX_HOPS {

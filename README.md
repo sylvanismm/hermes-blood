@@ -34,6 +34,17 @@ Settings to add by hand in `config.json`:
 
 `context_tokens` there is the model's context window. Setup fills it in when the server says what it is.
 
+## Scheduled jobs
+
+    hermes cron add "weekdays at 9am" "Read notes.md and list what is due today"
+    hermes cron on
+
+Jobs run in the folder they were added in; `hermes cron help` lists the rest, and in a chat it's `/cron`. `on` adds a task to Windows that looks for due jobs every minute while you're signed in; run it again if you move `hermes.exe`. A job gets a fresh chat without MCP servers and is refused whatever would need your approval, except `allow_commands` and `web_hosts`. `/cron allow ID` shows which commands and sites its last run was refused, and after your yes adds them to those lists for good. It may take `subagent_seconds`. Results are kept in the data folder, the newest 20 of each job, and the next chat says when there are new ones. Runs missed while the PC was off are made up for with one.
+
+The chat a job was made in shows a small box above the prompt while the job runs, and how it ended. The box stands still while you type.
+
+`hermes gateway` also sends each result to a Discord or Slack webhook or through a Telegram bot. It only sends: nothing written there reaches hermes. The webhook or token is in `gateway.json` in the data folder, as plain text.
+
 ## MCP servers
 
 Add them to `config.json` in the data folder. A project can't add any.
@@ -53,3 +64,4 @@ Needs Blood 0.0.21, LLVM and the Visual Studio C++ build tools.
     blood test
     blood build hermes.main --release -o hermes.exe
     python tests/e2e.py    # drives hermes.exe against a fake model server
+    python tests/e2e.py cron_windows    # adds a real Windows task for a minute

@@ -6,6 +6,8 @@ hermes                 start a chat
 hermes -q "question"   ask one question and exit
 hermes --resume ID     continue a past session
 hermes setup           add or change a provider, its model and API key
+hermes cron            scheduled jobs; hermes cron help shows how
+hermes gateway         send their results to Discord, Slack or Telegram
 """
 
 const HELP: str = """
@@ -23,6 +25,7 @@ const HELP: str = """
 /save [file]      export the chat, as text if the name ends in .txt, else Markdown
 /rollback [N]     list file edits, or undo the newest N
 /mcp              list the MCP servers and their tools
+/cron             list scheduled jobs; /cron help shows how to add them
 /usage            show how full the context is
 /quit             leave (also /exit, or Ctrl+Z then Enter)
 Ctrl+C            stop the current reply or command
@@ -50,6 +53,13 @@ pub fn main() -> u8 needs { std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Env
 
 fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys } fails { Failed } {
+    if args.len() == 3 && args[0] == "cron" && args[1] == "tick" { cron_tick(args[2], watch)?; return 0 }
+    if !args.is_empty() && args[0] == "cron" {
+        let here = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
+        cron_command(ui, data_dir(), here, "", [args[i].clone() for i in 1..args.len()], watch)?
+        return 0
+    }
+    if !args.is_empty() && args[0] == "gateway" { gateway_command(ui, data_dir(), [args[i].clone() for i in 1..args.len()], watch)?; return 0 }
     let question: str = ""
     let resume: str = ""
     let setup = false
@@ -79,10 +89,11 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     let secrets = env_secrets()
     // Short ones would blank out ordinary text.
     for p in providers { if p.key.len() >= 8 { secrets.push(p.key.clone()) } }
+    if (try load_gateway(home)) is .Ok(.Some(g)) { secrets.push(g.secret.clone()) }
     let a = Agent {
         ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: now.active_key(), providers, secrets, can_ask: tty && question.is_empty() && !is_child, input,
         id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(),
-        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear()
+        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear(), refused: [], cron_told: []
     }
     defer close_agent(move a)
     a.add_project()
@@ -90,16 +101,17 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     if !is_child { a.start_mcp() }
     if !question.is_empty() {
         let ok = a.turn(question, watch)
+        if is_child { for w in a.refused { say("\n$mark${std.json.encode(w)}\n") } }
         if is_child && ok { say("\n$mark\n${a.msgs[a.msgs.len() - 1].content}\n") }
         return if ok { 0 } else { 1 }
     }
 
     say("${ui.red("hermes")}  ${ui.dim("${clean(cfg.model)}  $cwd")}\n${ui.dim("/help for commands")}\n")
+    a.cron_told = tell_results(ui, home)
     if !resume.is_empty() { a.resume(resume)? }
     let last_ctrl_c = false
     while true {
-        say("\n${ui.red("❯ ")}")
-        match a.input.message(ui, watch) {
+        match a.prompt(watch) {
             .End => { say("\n"); break }
             .CtrlC => {
                 if last_ctrl_c { say("\n"); break }
@@ -280,6 +292,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
         "/save" => a.export(rest)?
         "/rollback" => a.rollback(rest)?
         "/mcp" => a.show_mcp(watch)
+        "/cron" => { cron_command(a.ui, a.home, a.cwd, a.id, cron_words(rest), watch)?; a.reload_allowed()? }
         "/usage" => {
             let used = a.used_tokens()
             let kind = if a.tokens == 0 { "about " } else { "" }

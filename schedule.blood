@@ -1,0 +1,185 @@
+/// When a scheduled job runs. Times are unix seconds; hours and days are those of this PC's clock.
+namespace hermes
+
+/// The minutes, hours and so on a cron line allows, by number.
+pub struct CronLine { minutes: Vec<bool>, hours: Vec<bool>, days: Vec<bool>, months: Vec<bool>, weekdays: Vec<bool>, any_day: bool, any_weekday: bool }
+
+pub enum Plan { Every { seconds: i64 }, Once { at: i64 }, Cron { line: CronLine } }
+
+const SCHEDULE_HELP: str = "Use '30m', 'every 2h', 'every monday 9am', 'weekdays at 18:30', '0 9 * * 1-5', 'in 45m' or '2027-02-03 14:00'."
+const WEEKDAYS: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+const MONTHS: [str; 13] = ["", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+fn local_at(t: i64) -> std.time.DateTime needs { std.sys.Clock } fails { Failed } {
+    try { std.time.local(std.time.Timestamp { ns: t * 1_000_000_000 })? } catch { e => fail Failed { msg: "couldn't read the time zone: ${io_text(e)}" } }
+}
+
+pub fn show_time(t: i64) -> str needs { std.sys.Clock } {
+    let d = local_at(t) ?? return "?"
+    let s = "$d".replace("T", " ")
+    s[0..16].clone()
+}
+
+fn wall_seconds(d: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(d.date) * 86400 + d.time.hour.to_i64() * 3600 + d.time.minute.to_i64() * 60 + d.time.second.to_i64()
+}
+
+/// "30m", "2 hours", "day" in seconds, or 0.
+fn duration_of(s: str) -> i64 {
+    let digits = std.text.skip_bytes(s, 0) { b => b >= '0' && b <= '9' }
+    let n = if digits == 0 { 1 } else { std.text.parse_u64(s[0..digits]) ?? 0 }
+    let unit = match s[digits..].trim() {
+        "m" => 60, "min" => 60, "mins" => 60, "minute" => 60, "minutes" => 60
+        "h" => 3600, "hr" => 3600, "hrs" => 3600, "hour" => 3600, "hours" => 3600
+        "d" => 86400, "day" => 86400, "days" => 86400
+        _ => 0
+    }
+    if n > 100_000 { 0 } else { n.to_i64() * unit }
+}
+
+/// "9am", "9:30 pm", "14:00", "7" or "noon" as (hour, minute).
+fn clock_of(s: str) -> Option<(u64, u64)> {
+    let t = s.replace(" ", "")
+    if t == "noon" || t == "midday" { return .Some((12, 0)) }
+    if t == "midnight" { return .Some((0, 0)) }
+    let pm = t.ends_with("pm")
+    let half = pm || t.ends_with("am")
+    if half { t = t[0..t.len() - 2].clone() }
+    let parts = t.split(":")
+    if parts.len() > 2 || (parts.len() == 2 && parts[1].len() != 2) { return .None }
+    let h = std.text.parse_u64(parts[0]) ?? 99
+    let m = if parts.len() == 2 { std.text.parse_u64(parts[1]) ?? 99 } else { 0 }
+    if m > 59 || h > 23 || (half && (h == 0 || h > 12)) { return .None }
+    .Some((if half { h % 12 + (if pm { 12 } else { 0 }) } else { h }, m))
+}
+
+/// "weekdays at 9am" or "monday, friday 18:30" as a cron line, or "".
+fn phrase_to_cron(s: str) -> str {
+    let words = std.text.split_whitespace(s.replace(",", " "))
+    let days: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]
+        let day = match w {
+            "day" => "*", "daily" => "*", "everyday" => "*"
+            "weekday" => "1-5", "weekdays" => "1-5", "weekend" => "0,6", "weekends" => "0,6"
+            "and" => ""
+            _ => {
+                // "mon", "monday" and what lies between, such as "tues".
+                let n = WEEKDAYS.len
+                for k in 0..7 { if w.len() >= 3 && ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][k].starts_with(w) { n = k } }
+                if n == WEEKDAYS.len { break }
+                "$n"
+            }
+        }
+        if !day.is_empty() { days.push(day) }
+        i += 1
+    }
+    if days.is_empty() { return "" }
+    if i < words.len() && words[i] == "at" { i += 1 }
+    let rest = [words[k].clone() for k in i..words.len()]
+    let .Some(c) = clock_of(std.text.join(rest, " ")) else { return "" }
+    "${c.1} ${c.0} * * ${if days.contains("*") { "*" } else { std.text.join(days, ",") }}"
+}
+
+fn cron_number(s: str, names: Vec<str>) -> u64 fails { Failed } {
+    for i in 0..names.len() { if !names[i].is_empty() && names[i] == s { return i } }
+    std.text.parse_u64(s) ?? fail Failed { msg: "'$s' isn't a value a cron line can hold" }
+}
+
+/// One field, such as `*/15`, `1-5` or `mon,fri`.
+fn cron_field(field: str, low: u64, high: u64, names: Vec<str>) -> Vec<bool> fails { Failed } {
+    let out = [false for _ in 0..high + 1]
+    for part in field.split(",") {
+        let halves = part.split("/")
+        let ends = halves[0].split("-")
+        if halves.len() > 2 || ends.len() > 2 { fail Failed { msg: "'$part' isn't a value a cron line can hold" } }
+        let from = low
+        let to = high
+        if halves[0] != "*" {
+            from = cron_number(ends[0], names)?
+            to = if ends.len() == 2 { cron_number(ends[1], names)? } else if halves.len() == 2 { high } else { from }
+            // Sunday is 0 and 7, so `fri-sun` works.
+            if high == 7 && to == 0 && from > 0 { to = 7 }
+        }
+        let step = if halves.len() == 2 { std.text.parse_u64(halves[1]) ?? 0 } else { 1 }
+        if from < low || to > high || from > to || step == 0 { fail Failed { msg: "'$part' is outside $low to $high" } }
+        let i = from
+        while i <= to { out[i] = true; i += step }
+    }
+    out
+}
+
+fn cron_line(fields: Vec<str>) -> CronLine fails { Failed } {
+    let weekdays = cron_field(fields[4], 0, 7, [w.clone() for w in WEEKDAYS])?
+    if weekdays[7] { weekdays[0] = true }
+    CronLine {
+        minutes: cron_field(fields[0], 0, 59, [])?, hours: cron_field(fields[1], 0, 23, [])?, days: cron_field(fields[2], 1, 31, [])?,
+        months: cron_field(fields[3], 1, 12, [m.clone() for m in MONTHS])?, weekdays, any_day: fields[2].starts_with("*"), any_weekday: fields[4].starts_with("*")
+    }
+}
+
+/// A date and time as unix seconds: this PC's clock, unless it ends in Z or an offset.
+fn moment_of(s: str) -> i64 needs { std.sys.Clock } fails { Failed } {
+    let t = std.text.ascii_upper_str(s).replace(" ", "T")
+    if t.len() == 16 { t.push(":00") }
+    let exact = if t.len() == 19 { "${t}Z" } else { t }
+    let at = try { std.time.parse_rfc3339(exact)?.ns / 1_000_000_000 } catch { _ => fail Failed { msg: "'$s' isn't a date and time. $SCHEDULE_HELP" } }
+    if t.len() != 19 { return at }
+    let wall = at
+    // The offset depends on the date, and the date on the offset: the second round settles it.
+    for _ in 0..2 { at = wall - (wall_seconds(local_at(at)?) - at) }
+    at
+}
+
+pub fn parse_schedule(text: str, now: i64) -> Plan needs { std.sys.Clock } fails { Failed } {
+    let s = std.text.ascii_lower_str(text.trim())
+    let every = s.starts_with("every ")
+    let rest = if every { s[6..].trim() } else { s }
+    let phrase = phrase_to_cron(rest)
+    if !phrase.is_empty() { return .Cron { line: cron_line(std.text.split_whitespace(phrase))? } }
+    if s.starts_with("in ") {
+        let d = duration_of(s[3..].trim())
+        // Up to the next full minute, since that's when jobs start: never too early.
+        if d > 0 { return .Once { at: (now + d + 59) / 60 * 60 } }
+    }
+    let d = duration_of(rest)
+    if d > 0 { return .Every { seconds: d } }
+    let fields = std.text.split_whitespace(rest)
+    if !every && fields.len() == 5 { return .Cron { line: cron_line(fields)? } }
+    if !every && s.len() >= 16 && s.byte(4) == '-' { return .Once { at: moment_of(s)? } }
+    fail Failed { msg: "'${one_line(text, 100)}' isn't a schedule. $SCHEDULE_HELP" }
+}
+
+fn CronLine.has_day(c: CronLine, d: std.time.Date) -> bool {
+    if !c.months[d.month.to_u64()] { return false }
+    let week = c.weekdays[((std.time.days_from_civil(d) + 4) % 7 + 7).to_u64() % 7]
+    let day = c.days[d.day.to_u64()]
+    // Cron's own rule: with both given, either one is enough.
+    if c.any_day || c.any_weekday { day && week } else { day || week }
+}
+
+/// The first run after `now`, or 0 when there's none. `last` is the run before it, which keeps "every 30m" in step.
+// shortcut: when the clock goes back in autumn, a fixed time in the repeated hour runs twice; compare local times if that matters.
+pub fn next_run(plan: Plan, last: i64, now: i64) -> i64 needs { std.sys.Clock } fails { Failed } {
+    match plan {
+        .Once { at } => if at > now { at } else { 0 }
+        .Every { seconds } => last + (std.num.max(now - last, 0) / seconds + 1) * seconds
+        .Cron { line } => {
+            let t = (now / 60 + 1) * 60
+            while t < now + 5 * 366 * 86400 {
+                let d = local_at(t)?
+                let hour = d.time.hour.to_u64()
+                let past = d.time.minute.to_i64() * 60
+                // Steps are over a day or an hour at a time, but never over midnight at once: a day can have 23 hours.
+                if !line.has_day(d.date) { t += (if hour < 22 { 22 - hour.to_i64() } else { 1 }) * 3600 - past; continue }
+                if !line.hours[hour] { t += 3600 - past; continue }
+                if line.minutes[d.time.minute.to_u64()] { return t }
+                t += 60
+            }
+            0
+        }
+    }
+}

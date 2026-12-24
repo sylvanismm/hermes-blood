@@ -52,7 +52,15 @@ pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatch
     let listed = a.shell.env.is_empty() && (dir == a.cwd || !outside) && is_listed(a.cfg.allow_commands, x.command)
     if !looks && !listed && !a.grants.commands.contains(grant) {
         let place = if dir == a.cwd { "" } else { "  in $dir\n" }
-        if a.approve_or_always("$place  ${x.command.replace("\n", "\n  ")}", "this exact command", watch)? { a.grants.commands.push(grant) }
+        // Only where the saved list would count too. A `*` in it would stand for more than this command.
+        let can_save = a.shell.env.is_empty() && (dir == a.cwd || !outside) && !x.command.contains("*")
+        let want = Want { site: false, what: x.command.clone() }
+        if can_save && !a.can_ask { a.refused.push(want.clone()) }
+        match a.ask_user("$place  ${x.command.replace("\n", "\n  ")}", "this exact command", if can_save { "every chat and scheduled job may run it, in any folder" } else { "" }, watch)? {
+            .Once => {}
+            .Session => a.grants.commands.push(grant)
+            .Saved => a.allow_for_good(want)?
+        }
     }
     let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
     cmd.cwd = dir

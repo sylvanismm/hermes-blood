@@ -66,6 +66,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.partition("?")[0].endswith("/models"): return self.models()
         self.note_web()
+        if self.path.endswith("/getUpdates"): return self.give("application/json", json.dumps({"ok": True, "result": [{"update_id": 1, "message": {"message_id": 1, "text": "hi", "chat": {"id": -1001234567890, "type": "private", "first_name": "Kim", "username": "kim1"}}}, {"update_id": 2, "poll": {}}]}))
         if "/api.search.brave.com/" in self.path: return self.give("application/json", json.dumps({"web": {"results": [HIT]}}))
         if self.path == "/drip":
             self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers()
@@ -87,6 +88,11 @@ class H(BaseHTTPRequestHandler):
         if "/search.parallel.ai/" in self.path:
             self.note_web(query=body["params"]["arguments"]["objective"])
             return self.give("application/json", json.dumps({"result": {"content": [{"type": "text", "text": json.dumps({"results": [HIT]})}]}}))
+        for app in ("hooks.slack.com", "discord.com", "api.telegram.org"):
+            if f"/{app}/" not in self.path: continue
+            self.note_web(post=body)
+            if "/broken" in self.path: return self.refuse(404, why=f"no such hook {self.path}")
+            return self.give("application/json", "{}")
         self.note(body)
         if re.match(r"\d{3}-", body["model"]): return self.refuse(int(body["model"][:3]))
         if self.path == "/anthropic/v1/messages": return self.claude(body)

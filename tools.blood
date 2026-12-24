@@ -80,12 +80,16 @@ pub struct Agent {
     pub mcp: Vec<McpServer>
     /// Whether slow servers have had their time before the first question.
     pub mcp_waited: bool = false
+    /// What was refused because nobody could be asked, for the scheduled job this may be.
+    pub refused: Vec<Want>
+    /// Runs of scheduled jobs whose end the user has seen here.
+    pub cron_told: Vec<str>
 }
 
 /// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
 pub fn Agent.tool_list(a: Agent) -> str {
     let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL]
-    if !a.is_child { groups.push(DELEGATE_TOOLS.trim()) }
+    if !a.is_child { groups.push(DELEGATE_TOOLS.trim()); groups.push(CRON_TOOL.clone()) }
     for t in a.mcp_tools() { groups.push(t.clone()) }
     "[${std.text.join(groups, ",\n")}]"
 }
@@ -139,26 +143,21 @@ fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { 
 
 /// The same, also offering to stop asking about `always` this session. True when the user takes that.
 fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.ask_user(what, always, "", watch)? is .Session
+}
+
+/// A yes, and for how long. `.Saved` is only offered with `forever`, which says what saving it would mean.
+fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "this needs the user's approval, and nobody can be asked in this mode. Not done." } }
-    a.input.forget()
-    say("${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim(if always.is_empty() { "[y/N]" } else { "[y/N, a = always this session: ${reveal(always)}]" })} ")
-    match a.input.line(watch) {
-        .Text { s } => {
-            if a.input.more_follows() {
-                a.input.forget()
-                fail Failed { msg: "the answer was pasted text of several lines, which doesn't count as a yes. Not done." }
-            }
-            let yes = std.text.ascii_lower_str(s)
-            if yes == "y" || yes == "yes" { return false }
-            if !always.is_empty() && (yes == "a" || yes == "always") { return true }
-            fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." }
-        }
-        _ => {
-            say("\n")
-            a.stop = true
-            fail Failed { msg: "interrupted by the user. Not done." }
-        }
+    let choices = "[y/N${if always.is_empty() { "" } else { ", a = always this session: ${reveal(always)}" }}${if forever.is_empty() { "" } else { ", s = save it: ${reveal(forever)}" }}]"
+    let .Some(yes) = read_answer(a.ui, mut a.input, "${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim(choices)} ", watch)? else {
+        a.stop = true
+        fail Failed { msg: "interrupted by the user. Not done." }
     }
+    if yes == "y" || yes == "yes" { return .Once }
+    if !always.is_empty() && (yes == "a" || yes == "always") { return .Session }
+    if !forever.is_empty() && (yes == "s" || yes == "save") { return .Saved }
+    fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." }
 }
 
 fn Agent.check_read(mut a: Agent, path: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
@@ -174,7 +173,7 @@ fn Agent.remember_file(mut a: Agent, path: str) needs { std.sys.Fs } {
 
 fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage") { fail Failed { msg: "a subagent can't use $name" } }
+    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob") { fail Failed { msg: "a subagent can't use $name" } }
     match name {
         "read_file" => {
             let x = decode_args<ReadArgs>(raw)?
@@ -262,6 +261,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             for op in x.operations { if op.action == "delete" { a.approve("  delete the skill ${op.name}", watch)? } }
             manage_skills(a.home, x.operations)?
         }
+        "cronjob" => a.cronjob(decode_args<CronArgs>(raw)?, watch)?
         "web_search" => a.web_search(decode_args<WebSearchArgs>(raw)?, watch)?
         "web_extract" => a.web_extract(decode_args<ExtractArgs>(raw)?, watch)?
         "vision_analyze" => {

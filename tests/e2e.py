@@ -26,6 +26,10 @@ class Box:
         p = subprocess.run([EXE, "-q", q], cwd=self.cwd, env=self.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=40)
         return p.returncode, (p.stdout + p.stderr).decode()
 
+    def run(self, *args):
+        p = subprocess.run([EXE, *args], cwd=self.cwd, env=self.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+        return (p.stdout + p.stderr).decode()
+
     def drive(self, *steps, args=(), env={}):
         p = subprocess.run([sys.executable, str(HERE / "console_drive.py"), EXE, *args, "--", *steps], cwd=self.cwd, env=self.env | env, capture_output=True, timeout=60)
         assert p.returncode == 0, p.stderr.decode()
@@ -47,7 +51,7 @@ def plain_question():
     b = Box("plain"); code, out = b.ask("hi")
     assert (code, out.strip()) == (0, "You said: hi ❯ café 你好"), out
     r = b.requests()[0]
-    assert r["auth"] and len(r["body"]["tools"]) == 17 and str(b.cwd) in r["body"]["messages"][0]["content"]
+    assert r["auth"] and len(r["body"]["tools"]) == 18 and str(b.cwd) in r["body"]["messages"][0]["content"]
 
 def files():
     b = Box("files"); (b.cwd / "a.txt").write_text("alpha\nbeta\n")
@@ -619,14 +623,104 @@ def together():
     # Project files, MCP settings and keys stay behind an approval.
     for p in ("config.json", "api_key.txt", "api_keys.json"): has(b.ask(tool("write_file", path=str(b.home / p), content="{}"))[1], "approval")
 
+def cron_file(b): return b.home / "cron" / "jobs.json"
+def make_due(b, **more): cron_file(b).write_text(json.dumps([j | {"next": 60} | more for j in json.loads(cron_file(b).read_text())]))
+def cron_jobs(b): return json.loads(cron_file(b).read_text())
+
+def cron_runs():
+    b = Box("cronruns"); (b.cwd / "a.txt").write_text("alpha"); tick = lambda: b.run("cron", "tick", str(b.home))
+    out = b.run("cron", "add", "every 2h", tool("read_file", path="a.txt")); has(out, "every 2h", "next 20", "don't start yet"); job = cron_jobs(b)[0]["id"]
+    assert tick() == "" and not b.requests() if LOG.exists() else True  # nothing is due yet
+    make_due(b)
+    with ThreadPoolExecutor(3) as pool: list(pool.map(lambda _: tick(), range(3)))
+    assert len(b.requests()) == 2 and cron_jobs(b)[0]["next"] > time.time(), b.requests()  # one run: the question and the tool's answer
+    msgs = b.requests()[0]["body"]["messages"]; has(msgs[1]["content"], "This is a scheduled job"); assert not (b.home / "sessions").exists()
+    out = b.drive("type:/cron", "wait:0.6", f"type:/cron show {job}", "type:/quit"); has(out, f"scheduled job {job} has a new result", "new result", "1|alpha"); hasnt(b.drive("type:/quit"), "has a new result")
+    has(b.run("cron", "run", job), "1|alpha"); assert len(list((b.home / "cron" / job).iterdir())) >= 1
+    b.run("cron", "pause", job); make_due(b); n = len(b.requests()); tick(); assert len(b.requests()) == n; has(b.run("cron"), "paused")
+    b.run("cron", "resume", job); assert cron_jobs(b)[0]["next"] > time.time(); b.run("cron", "remove", job); has(b.run("cron"), "No scheduled jobs"); assert not (b.home / "cron" / job).exists()
+    has(b.run("cron", "add", "soonish", "x"), "isn't a schedule"); has(b.run("cron", "add", "2020-01-01 10:00", "x"), "has passed"); has(b.run("cron", "help"), "hermes cron add"); has(b.run("cron", "show", "../x"), "no job")
+
+def cron_limits():
+    """A job can do no more than -q, can't make others, and ends in time."""
+    b = Box("cronlimits", subagent_seconds=2); gone = b.cwd / "gone"; gone.mkdir()
+    for task in [tool("terminal", command="New-Item no.txt"), tool("cronjob", action="create", schedule="1h", task="more"), tool("memory", target="user", operations=[{"action": "add", "content": "x"}]), "slow", "bad", "fine"]: b.run("cron", "add", "in 5m", task)
+    jobs = cron_jobs(b); jobs[5]["cwd"] = str(gone); cron_file(b).write_text(json.dumps(jobs)); gone.rmdir(); make_due(b); b.run("cron", "tick", str(b.home))
+    for j, w in zip(cron_jobs(b), ["needs the user's approval", "can't use cronjob", "can't use memory", "stopped after 2 seconds", "HTTP 400", "couldn't start in"]): has(b.run("cron", "show", j["id"]), w)
+    assert len(cron_jobs(b)) == 6 and all(j["next"] == 0 and j["running"] == 0 for j in cron_jobs(b)) and not (b.cwd / "no.txt").exists(); has(b.run("cron"), "done, last", "failed: stopped after")
+
+def cron_tool():
+    b = Box("crontool"); make = tool("cronjob", action="create", schedule="weekdays at 9am", task="check\u202ethe news")
+    has(b.ask(make)[1], "needs the user's approval"); assert not cron_file(b).exists()
+    out = b.drive("type:" + make, "wait:0.8", "type:n", "wait:0.6", "type:" + make, "wait:0.8", "type:a", "wait:0.6", "type:" + make, "wait:0.8", "type:y", "wait:1", "type:" + tool("cronjob", action="list"), "wait:1", "type:/quit")
+    has(out, "add a scheduled job: weekdays at 9am, first at 20", "check\ufffdthe news", str(b.cwd), "/cron on"); hasnt(out, "always this session"); assert len(cron_jobs(b)) == 1, out
+    job = cron_jobs(b)[0]["id"]; has(b.ask(tool("cronjob", action="remove", id=job))[1], "needs the user's approval"); assert len(cron_jobs(b)) == 1
+
+def save_yes():
+    """"s" at a question goes into config.json, and counts for later chats without anyone there."""
+    b = WebBox("saveyes"); cmd = tool("terminal", command="New-Item made.txt"); site = f"good.test:{PORT}"; star = tool("terminal", command="Get-Item *.nothing")
+    out = b.drive("type:" + cmd, "wait:0.8", "type:s", "wait:2.5", "type:" + tool("web_extract", url=f"http://{site}/plain"), "wait:0.8", "type:s", "wait:1.5", "type:" + star, "wait:0.8", "type:s", "wait:0.8", "type:/quit")
+    has(out, "s = save it: every chat and scheduled job may run it, in any folder", f"may open {site}", "saved in", "the user said no"); assert out.count("s = save it") == 2, out
+    cfg = json.loads((b.home / "config.json").read_text()); assert cfg["allow_commands"] == ["New-Item made.txt"] and cfg["web_hosts"] == [site] and cfg["model"] == "saveyes", cfg
+    (b.cwd / "made.txt").unlink(); b.ask(cmd); assert (b.cwd / "made.txt").exists(); hasnt(b.ask(tool("web_extract", url=f"http://{site}/plain"))[1], "approval")
+    has(b.ask(tool("terminal", command="New-Item made.txt; pwd"))[1], "approval"); has(b.ask(tool("terminal", command="Remove-Item made.txt", workdir=".."))[1], "approval")
+
+def cron_allow():
+    b = Box("cronallow"); b.run("cron", "add", "every 1h", tool("terminal", command="New-Item made.txt")); job = cron_jobs(b)[0]["id"]; tick = lambda: (make_due(b), b.run("cron", "tick", str(b.home)))
+    has(b.run("cron", "allow", job), "refused nothing"); tick(); assert cron_jobs(b)[0]["wants"] == [{"site": False, "what": "New-Item made.txt"}]
+    has(b.run("cron", "show", job), "Refused, since nobody could be asked", "run New-Item made.txt", f"cron allow {job}"); has(b.run("cron"), "was refused something"); has(b.run("cron", "allow", job), "in a terminal")
+    b.drive("type:n", "wait:0.4", args=("cron", "allow", job)); tick(); assert not (b.cwd / "made.txt").exists() and "allow_commands" not in json.loads((b.home / "config.json").read_text())
+    has(b.drive(f"type:/cron allow {job}", "wait:0.6", "type:y", "wait:0.6", "type:/quit"), "run New-Item made.txt", "saved in"); tick(); assert (b.cwd / "made.txt").exists() and "wants" not in cron_jobs(b)[0]
+
+def posts(name): return [r for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if "post" in r and name in r["web"]]
+
+def gateway():
+    long = "x" * 25; tick = lambda b: (make_due(b), b.run("cron", "tick", str(b.home)))
+    for kind, secret, path, field in [("Discord", f"https://discord.com/api/webhooks/1/{long}", f"/discord.com/api/webhooks/1/{long}", "content"), ("Slack", f"https://hooks.slack.com/services/T/B/{long}", f"/hooks.slack.com/services/T/B/{long}", "text")]:
+        b = WebBox("gate" + kind.lower()); assert secret not in b.drive(f"type:{secret}", "wait:1", args=("gateway",)); has(b.run("gateway"), f"go to {kind}"); has(posts(path)[0]["post"][field], "connected")
+        b.run("cron", "add", "every 1h", "tell <me>"); tick(b); has(posts(path)[1]["post"][field], "hermes: tell", "You said: tell"); hasnt(b.run("cron"), "not sent")
+    b.run("gateway", "off"); tick(b); assert len(posts(path)) == 2; has(b.run("gateway"), "only saved here")
+    b = WebBox("gatetele"); token = "123456:" + "A" * 35
+    out = b.drive(f"type:{token}", "wait:0.4", "type:", "wait:1", "type:n", "wait:0.4", args=("gateway",)); has(out, "Send results to Kim @kim1?", "nothing saved"); hasnt(out, token); assert not (b.home / "gateway.json").exists()
+    b.drive(f"type:{token}", "wait:0.4", "type:", "wait:1", "type:y", "wait:1", args=("gateway",)); got = posts("bot" + token); assert got[0]["post"]["chat_id"] == "-1001234567890", got
+    b.run("cron", "add", "every 1h", "hello"); (b.home / "gateway.json").write_text(json.dumps({"kind": "Slack", "secret": "https://hooks.slack.com/services/broken"})); tick(b)
+    out = b.run("cron"); has(out, "not sent: Slack answered HTTP 404"); hasnt(out, "services/broken"); has(b.run("cron", "show", cron_jobs(b)[0]["id"]), "You said: hello")
+    (b.home / "gateway.json").write_text("secret-junk"); out = b.run("cron", "run", cron_jobs(b)[0]["id"]); has(out, "You said: hello"); hasnt(out + b.run("cron"), "secret-junk")
+    has(b.drive("type:https://evil.org/hook", "wait:0.4", args=("gateway",)), "Nothing saved")
+
+def cron_box():
+    """The box follows a job of this chat while nothing is typed, and typing still works."""
+    b = Box("cronbox")
+    with ThreadPoolExecutor(1) as pool:
+        chat = pool.submit(b.drive, 'type:/cron add "every 1h" slow', "wait:9", "key:he", "wait:0.3", "type:llo", "wait:1", "type:/quit")
+        end = time.time() + 10
+        while not cron_file(b).exists() and time.time() < end: time.sleep(0.05)
+        time.sleep(1.5); job = cron_jobs(b)[0]; assert job["chat"]; make_due(b); b.run("cron", "tick", str(b.home)); out = chat.result()
+    has(out, "● running 0:0", "✓ done 20", "word", f"all of it: /cron show {job['id']}", "╭─", "You said: hello"); after = out.split("You said: hello")[1]; hasnt(after, "✓ done", "● running")
+    hasnt(b.drive("wait:1", "type:/quit"), "╭─"); b.run("cron", "tick", str(b.home))
+    out = b.drive("wait:0.5", "ctrlc", "wait:0.5", "ctrlc", 'type:/cron add "every 1h" x'); has(out, "press Ctrl+C again", "[exit 0]")
+    c = Box("cronboxc"); out = c.drive('type:/cron add "every 1h" x', "wait:1.5", "ctrlc", "wait:0.6", "ctrlc", "wait:0.5"); has(out, "press Ctrl+C again", "[exit 0]")
+    c = Box("cronboxn"); out = c.drive('type:/cron add "every 1h" x', "wait:1", "type:hey", "wait:0.6", "type:/quit", env={"NO_COLOR": "1"}); has(out, "You said: hey", "[exit 0]")
+
+def cron_windows():
+    """Not in the normal run, since it adds a real task to Windows for a minute or two: python tests/e2e.py cron_windows"""
+    b = Box("cronwindows"); b.run("cron", "add", "1m", "tick tock"); has(b.run("cron"), "don't start yet")
+    try:
+        has(b.run("cron", "on"), "on: Windows starts"); hasnt(b.run("cron"), "don't start yet")
+        end = time.time() + 150
+        while time.time() < end and not cron_jobs(b)[0]["unread"]: time.sleep(2)
+        has(b.run("cron", "show", cron_jobs(b)[0]["id"]), "You said:", "tick tock")
+    finally: out = b.run("cron", "off")
+    has(out, "off: no job"); has(b.run("cron"), "don't start yet")
 
 
-ALL = [together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
+
+ALL = [save_yes, cron_allow, gateway, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:
     with ThreadPoolExecutor(4) as pool:
-        jobs = [(f.__name__, pool.submit(f)) for f in ALL if not sys.argv[1:] or f.__name__ in sys.argv[1:]]
+        jobs = [(f.__name__, pool.submit(f)) for f in ([globals()[n] for n in sys.argv[1:]] or ALL)]
         for name, job in jobs:
             e = job.exception(); bad += e is not None
             print("ok  " if e is None else "FAIL", name, "" if e is None else f"{type(e).__name__}: {str(e)[:1800]}", flush=True)

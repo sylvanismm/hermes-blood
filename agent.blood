@@ -185,7 +185,9 @@ pub fn Agent.compress(mut a: Agent, watch: std.sys.SignalWatcher) -> bool
     }
     let title = title_of(a.home, a.id, a.msgs)
     a.msgs = kept
+    let old_id = a.id.clone()
     a.id = fresh_id(a.home)
+    move_jobs(a.home, old_id, a.id)
     // Otherwise the new session would be named after the summary.
     set_title(a.home, a.id, title) ?? ()
     a.saved = 0

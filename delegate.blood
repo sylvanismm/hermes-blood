@@ -34,7 +34,7 @@ fn Worker.read(mut w: Worker, mark: str, ui: Ui) needs { std.sys.Process, std.sy
         w.line.clear()
         if w.has_answer { w.answer.push("$l\n") }
         else if l == mark { w.has_answer = true }
-        else {
+        else if !l.starts_with(mark) {
             if l.starts_with("• ") { say("  ${ui.dim(clean(one_line("${w.n} $l", 110)))}\n") }
             if !l.trim().is_empty() { w.last = l }
         }

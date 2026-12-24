@@ -144,6 +144,8 @@ pub extern service ConsoleInput {
     fn flush(handle: u64) -> i32 = "FlushConsoleInputBuffer";
     fn module_file(module: u64, mut path: [u16]) -> u32 = "GetModuleFileNameW";
     fn peek(handle: u64, @ptr mut records: [std.sys.WinInputRecord], len: u32, mut got: u32) -> i32 = "PeekConsoleInputW";
+    fn take(handle: u64, @ptr mut records: [std.sys.WinInputRecord], len: u32, mut got: u32) -> i32 = "ReadConsoleInputW";
+    fn screen(handle: u64, @ptr mut info: [u16]) -> i32 = "GetConsoleScreenBufferInfo";
 }
 
 /// Forgets what was typed or pasted before now, so it can't answer a question nobody has seen yet.
