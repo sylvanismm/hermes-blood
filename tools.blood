@@ -124,6 +124,10 @@ fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { 
     say("${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim("[y/N]")} ")
     match a.input.line(watch) {
         .Text { s } => {
+            if a.input.more_follows() {
+                a.input.forget()
+                fail Failed { msg: "the answer was pasted text of several lines, which doesn't count as a yes. Not done." }
+            }
             let yes = std.text.ascii_lower_str(s)
             if yes == "y" || yes == "yes" { return }
             fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." }
@@ -298,15 +302,16 @@ pub fn show_todos(list: Vec<Todo>) -> str {
     out
 }
 
-fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "nobody can be asked in this mode. Decide yourself, or say what you'd need to know." } }
     let out: str = ""
     for q in x.questions {
         say("${a.ui.red("?")} ${a.ui.white(clean(q.question))}\n")
         for i in 0..q.choices.len() { say("  ${i + 1}. ${clean(q.choices[i])}\n") }
         if !q.choices.is_empty() { say(a.ui.dim(if q.multi_select { "  numbers, or your own words\n" } else { "  a number, or your own words\n" })) }
+        a.input.forget()
         say(a.ui.red("❯ "))
-        match a.input.line(watch) {
+        match a.input.message(a.ui, watch) {
             .Text { s } => {
                 let answer = s.clone()
                 let n = std.text.parse_u64(s) ?? 0

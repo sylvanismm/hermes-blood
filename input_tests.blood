@@ -1,0 +1,6 @@
+namespace hermes
+
+test "a message of several lines keeps its shape" {
+    assert join_lines(["  hi  "]) == "hi" && join_lines(["", " "]) == "" && join_lines([]) == ""
+    assert join_lines(["", "    if a:", "", "        b  ", ""]) == "    if a:\n\n        b"
+}

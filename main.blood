@@ -24,6 +24,7 @@ const HELP: str = """
 /usage            show how full the context is
 /quit             leave (also /exit, or Ctrl+Z then Enter)
 Ctrl+C            stop the current reply or command
+A line that ends in \\ goes on in the next one. A pasted block is one message.
 """
 
 pub fn main() -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys, std.os.Libc } {
@@ -69,7 +70,7 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     let last_ctrl_c = false
     while true {
         say("\n${ui.red("❯ ")}")
-        match a.input.line(watch) {
+        match a.input.message(ui, watch) {
             .End => { say("\n"); break }
             .CtrlC => {
                 if last_ctrl_c { say("\n"); break }

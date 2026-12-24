@@ -246,8 +246,27 @@ def instructions():
     c = Box("projectlink"); subprocess.run(["cmd", "/c", "mklink", "/J", str(c.cwd / ".cursor"), str(secret)], check=True, capture_output=True)
     (secret / "rules").mkdir(); (secret / "rules/a.mdc").write_text("far away"); has(c.ask("hi")[1], "skipped .cursor"); hasnt(LOG.read_text("utf-8"), "far away")
 
+def said(b): return [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "user"]
 
-ALL = [instructions, undo_retry, branch_save, rollback, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child]
+def pasted_block():
+    b = Box("paste"); block = ["def f():", "    if a:", "", "        b() \\", "é 你好"]
+    out = b.drive("key:" + "\r".join(block), "wait:0.3", "type:", "wait:0.6", "key:\r  one\r two\r\r", "wait:0.8", "key:helo\x1b[Dl", "type:", "wait:0.6", "type:/quit")
+    assert said(b) == ["\n".join(block), "  one\n two", "hello"], said(b); has(out, "[exit 0]"); assert out.count("You said") == 3
+    big = [f"line {i} " + "x" * 60 for i in range(400)]; b.drive("key:" + "\r".join(big), "wait:1.5", "type:", "wait:1", "type:/quit")
+    assert said(b) == ["\n".join(big)], [len(m) for m in said(b)]
+
+def typed_lines():
+    b = Box("typed"); out = b.drive("type:first\\", "type:  second", "wait:0.6", "type:look in C:\\dev\\", "type:", "wait:0.6", "type:lost\\", "ctrlc", "wait:0.4", "type:end", "wait:0.6", "key:\x1a\r", "wait:0.4")
+    assert said(b) == ["first\n  second", "look in C:\\dev\\", "end"], said(b); has(out, "...", "press Ctrl+C again", "[exit 0]")
+
+def paste_at_approval():
+    b = Box("pasteapprove"); ask = "type:" + tool("terminal", command="New-Item made.txt")
+    out = b.drive(ask, "wait:0.8", "key:y\ry\r", "wait:1", ask, "wait:0.8", "key:y\rrest", "wait:1", "type:", "wait:0.8", "type:/quit")
+    has(out, "doesn't count as a yes", "[exit 0]"); assert not (b.cwd / "made.txt").exists() and out.count("doesn't count as a yes. Not") >= 2
+    out = b.drive("type:" + tool("clarify", questions=[{"question": "Which?"}]), "wait:0.8", "key:one\rtwo", "wait:0.2", "type:", "wait:0.8", "type:/quit"); has(b.requests()[-1]["body"]["messages"][-1]["content"], "A: one\ntwo")
+
+
+ALL = [pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:

@@ -16,16 +16,20 @@ fn ctrl_c_arrived(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals,
     false
 }
 
-/// One line of input without its ending.
-// shortcut: a pasted block arrives as one message per line; needs a raw-mode editor, with the TUI.
+/// One line of input, without its ending and the spaces around it.
 pub fn Input.line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+    let got = inp.raw_line(watch)
+    if got is .Text { s } { .Text { s: s.trim() } } else { got }
+}
+
+pub fn Input.raw_line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
     try {
         let from: u64 = 0
         while true {
             for i in from..inp.buf.len() {
                 if inp.buf.byte(i) == '\n' {
                     let all: [u8] = inp.buf
-                    let s = std.text.from_utf8_lossy(all[0..i]).trim()
+                    let s = std.text.from_utf8_lossy(all[0..i]).trim_matches("\r")
                     inp.buf.consume(i + 1)
                     return .Text { s }
                 }
@@ -34,7 +38,7 @@ pub fn Input.line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { 
             if std.sys.Stdio.read_in(mut inp.buf)? == 0 {
                 if ctrl_c_arrived(watch)? { inp.buf.clear(); return .CtrlC }
                 if inp.buf.is_empty() { return .End }
-                let s = std.text.from_utf8_lossy(inp.buf).trim()
+                let s = std.text.from_utf8_lossy(inp.buf)
                 inp.buf.clear()
                 return .Text { s }
             }
@@ -133,10 +137,14 @@ pub fn is_network_path(p: str) -> bool { p.replace("/", "\\").starts_with("\\\\"
 pub extern service ConsoleInput {
     fn get_std_handle(id: i32) -> u64 = "GetStdHandle";
     fn flush(handle: u64) -> i32 = "FlushConsoleInputBuffer";
+    fn peek(handle: u64, @ptr mut records: [std.sys.WinInputRecord], len: u32, mut got: u32) -> i32 = "PeekConsoleInputW";
 }
 
 /// Forgets what was typed or pasted before now, so it can't answer a question nobody has seen yet.
-pub fn Input.forget(mut inp: Input) needs { std.sys.Stdio, ConsoleInput } {
+pub fn Input.forget(mut inp: Input) needs { std.sys.Stdio, std.sys.Clock, ConsoleInput } {
     inp.buf.clear()
-    if std.sys.Stdio.is_tty(0) { let _ = ConsoleInput.flush(ConsoleInput.get_std_handle(-10)) }
+    if !std.sys.Stdio.is_tty(0) { return }
+    // Until it's quiet: the rest of a paste may still be on its way.
+    let _ = ConsoleInput.flush(ConsoleInput.get_std_handle(-10))
+    while inp.more_follows() { let _ = ConsoleInput.flush(ConsoleInput.get_std_handle(-10)) }
 }
