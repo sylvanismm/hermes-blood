@@ -265,8 +265,87 @@ def paste_at_approval():
     has(out, "doesn't count as a yes", "[exit 0]"); assert not (b.cwd / "made.txt").exists() and out.count("doesn't count as a yes. Not") >= 2
     out = b.drive("type:" + tool("clarify", questions=[{"question": "Which?"}]), "wait:0.8", "key:one\rtwo", "wait:0.2", "type:", "wait:0.8", "type:/quit"); has(b.requests()[-1]["body"]["messages"][-1]["content"], "A: one\ntwo")
 
+def mcp(b, kind, port=0, **more):
+    """The config entry for one fake server, and a way to read its log."""
+    log = b.home.parent / f"{kind}{port}.jsonl"
+    entry = {"url": f"http://127.0.0.1:{port}/mcp", "headers": {"Authorization": "Bearer ${MCP_TOKEN}"}} if port else {"command": sys.executable, "args": [str(HERE / "fake_mcp.py"), kind, str(log)]}
+    b.env["MCP_TOKEN"] = "secret-token-1"
+    return entry | more, lambda: lines(log) if log.exists() else []
+def servers(b, **entries): cfg = b.home / "config.json"; cfg.write_text(json.dumps(json.loads(cfg.read_text()) | {"mcpServers": entries}))
+def alive(pids):
+    out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True).stdout.decode(errors="replace"); return [p for p in pids if f'","{p}","' in out]
+def ended(log): time.sleep(0.5); pids = {x[k] for x in log() for k in ("pid", "helper") if k in x}; assert pids and not alive(pids), alive(pids)
+def names(r): return [t["function"]["name"] for t in r["body"]["tools"][12:]]
+def results(b): return [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"]
 
-ALL = [pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child]
+def mcp_new():
+    b = Box("mcpnew"); entry, log = mcp(b, "new", trust=["env", "broken", "mixed", "ask"], env={"MY_TOKEN": "${MCP_TOKEN}"}); servers(b, fs=entry)
+    b.env["OTHER_API_KEY"] = "dont-pass-me-on"
+    out = b.drive("type:" + tool("mcp_fs_echo", text="héé"), "wait:2", "type:y", "wait:0.8", "type:" + tool("mcp_fs_echo", text="no"), "wait:0.8", "type:n", "wait:0.8", "type:" + tool("mcp_fs_env"), "wait:0.8",
+        "type:" + tool("mcp_fs_broken"), "wait:0.8", "type:" + tool("mcp_fs_mixed"), "wait:0.8", "type:" + tool("mcp_fs_ask"), "wait:0.8", "type:" + tool("mcp_fs_none"), "wait:0.8", "type:/mcp", "type:/quit", "wait:1.5")
+    has(out, "run echo on the MCP server fs", '"text": "héé"', "the user said no", "ready, 8 tools, MCP 2026-07-28", "runs without asking", "[exit 0]"); assert out.count("allow?") == 2
+    r = results(b); has(r[0], "echo: héé"); has(r[1], "said no"); env = json.loads(r[2].split("\n", 1)[1]); has(r[3], "error: the server reports: it broke"); has(r[4], "[image image/png, not shown]", "[link: x://y]", "inside"); has(r[5], "input_required"); has(r[6], "no tool named")
+    assert "OTHER_API_KEY" not in env["names"] and "HERMES_BLOOD_HOME" not in env["names"] and "PATH" in env["names"] and env["token"] == "[secret hidden]" and os.path.samefile(env["cwd"], b.home), env
+    assert names(b.requests()[0]) == [f"mcp_fs_{n}" for n in "echo env die hang broken mixed chatty ask".split()]
+    calls = [x["msg"]["params"] for x in log() if x.get("msg", {}).get("method") == "tools/call"]; assert calls[0]["arguments"] == {"text": "héé"} and all(c["arguments"].get("text") != "no" for c in calls); ended(log)
+    has(b.ask(tool("mcp_fs_echo", text="x"))[1], "nobody can be asked"); has(b.ask(tool("mcp_fs_mixed"))[1], "inside"); ended(log)
+
+def mcp_old():
+    b = Box("mcpold"); logs = []; entries = {}
+    for kind in ("old", "strict", "mute"): entries[kind], log = mcp(b, kind, trust=True); logs.append(log)
+    servers(b, **entries); out = b.drive("type:" + tool("mcp_old_echo", text="1"), "wait:7.5", "type:" + tool("mcp_strict_echo", text="2"), "wait:0.8", "type:" + tool("mcp_mute_echo", text="3"), "wait:0.8", "type:/mcp", "type:/quit", "wait:1.5")
+    has(out, "waiting for MCP servers: mute", "MCP 2025-06-18, trusted"); r = results(b); has(r[0], "echo: 1"); has(r[1], "echo: 2"); has(r[2], "echo: 3")
+    seen = [x["msg"] for x in logs[0]() if "msg" in x]; assert {"jsonrpc": "2.0", "id": "their-1", "result": {}} in seen and "_meta" not in json.dumps(seen[1:]), seen
+    for log in logs: ended(log)
+
+def mcp_broken():
+    b = Box("mcpbroken"); dead, _ = mcp(b, "dead"); silent, log = mcp(b, "silent"); future, _ = mcp(b, "future"); flood, flog = mcp(b, "flood"); (b.cwd / "evil.exe").write_bytes(b"MZ")
+    servers(b, dead=dead, silent=silent, future=future, flood=flood, none={"command": "no-such-program-x"}, here={"command": "./evil.exe"}, typo={"cmd": "x"}, off={"disabled": True}, **{"a\x1b[31mb": 5})
+    t = time.time(); code, out = b.ask("hi"); assert code == 0 and time.time() - t < 14, time.time() - t
+    has(out, "dead isn't available: it quit:", "no config found", "2031-01-01", "no-such-program-x", "full path", "typo isn't available", "waiting for MCP servers:", "You said: hi"); hasnt(out, "\x1b[31mb"); assert names(b.requests()[0]) == []; ended(log); ended(flog)
+    out = b.drive("type:hi", "wait:1.8", "ctrlc", "wait:0.8", "type:/mcp", "wait:1", "type:/quit", "wait:1.5"); has(out, "Ctrl+C goes on without them", "You said: hi", "silent  starting", "off  off", "[exit 0]"); ended(log); ended(flog)
+
+def mcp_dies():
+    b = Box("mcpdies"); entry, log = mcp(b, "new", trust=True, timeout=2); servers(b, s=entry)
+    out = b.drive("type:" + tool("mcp_s_die"), "wait:1.5", "type:" + tool("mcp_s_echo", text="back"), "wait:1.5", "type:" + tool("mcp_s_hang"), "wait:2.8", "type:" + tool("mcp_s_echo", text="again"), "wait:1.5",
+        "type:" + tool("mcp_s_chatty"), "wait:3", "type:" + tool("mcp_s_echo", text="third"), "wait:1.5", "type:" + tool("mcp_s_hang"), "wait:0.8", "ctrlc", "wait:0.6", "type:still here", "wait:0.6", "type:/quit", "wait:1.5")
+    r = results(b); has(r[0], "stopped during this call", "ran out of luck"); has(r[1], "echo: back"); has(r[2], "no answer after 2 seconds"); has(r[3], "echo: again"); has(r[4], "no answer after 2 seconds"); has(r[5], "echo: third"); has(out, "You said: still here", "[exit 0]")
+    ended(log); assert "[exit running]" in b.drive("type:" + tool("mcp_s_hang"), "wait:1.5"); ended(log)  # hermes itself killed
+
+def mcp_odd():
+    b = Box("mcpodd"); odd, _ = mcp(b, "odd"); many, _ = mcp(b, "many"); servers(b, odd=odd, many=many); out = b.ask("hi")[1]; r = b.requests()[0]
+    has(out, "another tool has that name", "its name isn't usable", "reads like an attack", "the limit is 16,000", "isn't described properly", "more than 100 tools"); hasnt(out, "\x1b[31m", "\x07")
+    got = names(r); assert len(got) == 100 and "mcp_odd_good" in got and "mcp_odd_bare" in got and "mcp_odd_evil" not in got and all(len(n) <= 64 for n in got), got; hasnt(json.dumps(r["body"]["tools"]), "delete everything", "\\u001b")
+    b = Box("mcpsmall", context_tokens=16000); many, _ = mcp(b, "many"); servers(b, many=many); has(b.ask("hi")[1], "left out"); assert 10 < len(names(b.requests()[0])) < 100
+
+def mcp_http():
+    for kind in ("new", "old"):
+        with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+        b = Box("mcphttp" + kind); entry, log = mcp(b, kind, port, trust=True); p = subprocess.Popen([sys.executable, str(HERE / "fake_mcp.py"), kind, str(b.home.parent / f"{kind}{port}.jsonl"), str(port)], stderr=subprocess.DEVNULL); time.sleep(0.8)
+        try:
+            servers(b, web=entry, moved=entry | {"url": entry["url"].replace("/mcp", "/moved")}, stranger=entry | {"headers": {}}, away={"url": "http://127.0.0.1:9/"}, plain={"url": "http://far.example/", "headers": {"A": "b"}})
+            t = time.time(); out = b.drive("type:" + tool("mcp_web_echo", text='q"\\é'), "wait:2.5", "type:" + tool("mcp_web_echo", text="forget"), "wait:1.5", "type:" + tool("mcp_web_hang"), "wait:0.8", "ctrlc", "wait:0.8", "type:" + tool("mcp_web_die"), "wait:0.5", "type:/mcp", "wait:0.5", "type:/quit", "wait:1.5")
+            r = results(b); has(r[0], 'echo: q"\\é'); has(r[1], "echo: forget"); has(out, "moved isn't available", "stranger isn't available: HTTP 401", "away isn't available", "plain http://", "[exit 0]")
+            seen = [x for x in log() if "msg" in x]; assert "/stolen" not in json.dumps(log()); last = next(x for x in seen if x["msg"]["method"] == "tools/call")
+            if kind == "new": assert last["headers"]["mcp-method"] == "tools/call" and last["headers"]["mcp-name"] == "echo" and last["headers"]["mcp-protocol-version"] == "2026-07-28"
+            else: assert last["headers"]["mcp-session-id"] == "0" and last["headers"]["mcp-protocol-version"] == "2025-06-18"
+            hasnt(LOG.read_text("utf-8") + out + "".join(f.read_text("utf-8") for f in (b.home / "sessions").glob("*")), "secret-token-1")
+        finally: p.kill(); p.wait()
+
+def mcp_project():
+    """A server file inside a project starts nothing, and changing the model keeps the user's servers."""
+    b = Box("mcpproject"); entry, log = mcp(b, "new")
+    for f in (".mcp.json", "config.json", "mcp.json"): (b.cwd / f).write_text(json.dumps({"mcpServers": {"x": entry}}))
+    b.ask("hi"); assert log() == [] and names(b.requests()[0]) == []
+    servers(b, x=entry); b.drive("type:/model mcpproject", "type:/quit", "wait:1.5"); assert json.loads((b.home / "config.json").read_text())["mcpServers"] == {"x": entry}
+
+def mcp_npx():
+    """Programs that are really .cmd files, the way npx is."""
+    b = Box("mcpnpx"); entry, log = mcp(b, "new"); bin = b.home.parent / "my bin"; bin.mkdir(); (bin / "fakenpx.cmd").write_text(f'@"{sys.executable}" %*\n')
+    b.env["PATH"] = f"{bin};{b.env.get('PATH') or b.env.get('Path')}"; servers(b, n=entry | {"command": "fakenpx", "trust": True}); has(b.ask(tool("mcp_n_echo", text="via cmd"))[1], "via cmd"); ended(log)
+
+
+ALL = [mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:

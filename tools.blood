@@ -67,11 +67,15 @@ pub struct Agent {
     pub edits: Vec<FileEdit>
     /// The last question, if it failed before anything came back.
     pub unsent: str = ""
+    pub mcp: Vec<McpServer>
+    /// Whether slow servers have had their time before the first question.
+    pub mcp_waited: bool = false
 }
 
 /// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
-pub fn Agent.tool_list(_a: Agent) -> str {
+pub fn Agent.tool_list(a: Agent) -> str {
     let groups: Vec<str> = [CORE_TOOLS.trim()]
+    for t in a.mcp_tools() { groups.push(t.clone()) }
     "[${std.text.join(groups, ",\n")}]"
 }
 
@@ -235,6 +239,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             for op in x.operations { if op.action == "delete" { a.approve("  delete the skill ${op.name}", watch)? } }
             manage_skills(a.home, x.operations)?
         }
+        _ if name.starts_with("mcp_") => a.run_mcp(name, raw, watch)?
         _ => fail Failed { msg: "there's no tool named '$name'" }
     }
 }

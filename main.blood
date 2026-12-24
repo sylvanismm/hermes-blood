@@ -21,6 +21,7 @@ const HELP: str = """
 /title [title]    show or set the session's title
 /save [file]      export the chat, as text if the name ends in .txt, else Markdown
 /rollback [N]     list file edits, or undo the newest N
+/mcp              list the MCP servers and their tools
 /usage            show how full the context is
 /quit             leave (also /exit, or Ctrl+Z then Enter)
 Ctrl+C            stop the current reply or command
@@ -60,9 +61,11 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
     let a = Agent {
         ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty(), input,
-        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(), edits: []
+        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(), edits: [], mcp: Vec.new_linear()
     }
+    defer close_agent(move a)
     a.add_project()
+    a.start_mcp()
     if !question.is_empty() { return if a.turn(question, watch) { 0 } else { 1 } }
 
     say("${ui.red("hermes")}  ${ui.dim("${clean(cfg.model)}  $cwd")}\n${ui.dim("/help for commands")}\n")
@@ -115,7 +118,7 @@ fn ask_setup(ui: Ui, home: str, old: Config, mut input: Input, watch: std.sys.Si
     if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
     // Emptied first, so a failure halfway never pairs a key with the wrong server.
     save(key_path(home), "")?
-    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context })?
+    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context, ..old.clone() })?
     save(key_path(home), key)?
     say("${ui.dim("saved in $home. The key is in api_key.txt there, as plain text.")}\n")
     if std.sys.Env.var_non_empty("HERMES_API_KEY") is .Some(_) { say("${ui.dim("HERMES_API_KEY is set, and is used instead of that file.")}\n") }
@@ -215,6 +218,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
         "/title" => a.title(rest)?
         "/save" => a.export(rest)?
         "/rollback" => a.rollback(rest)?
+        "/mcp" => a.show_mcp(watch)
         "/usage" => {
             let used = a.used_tokens()
             let kind = if a.tokens == 0 { "about " } else { "" }

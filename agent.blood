@@ -72,6 +72,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     a.stop = false
     a.unsent = ""
+    a.ready_servers(watch)
     a.msgs.push(Msg.text("user", text))
     let compress_ok = true
     let shrunk = false
