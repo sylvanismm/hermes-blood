@@ -2,12 +2,12 @@
 
 Every scenario has its own data and working folders, so they run side by side.
 """
-import json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
 EXE = str(HERE.parent / "hermes.exe")
-PORT = 8932
+with socket.socket() as s: s.bind(("127.0.0.1", 0)); PORT = s.getsockname()[1]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="hermes-e2e-"))
 LOG = TMP / "requests.jsonl"
 KEY = "test-key"

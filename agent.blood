@@ -34,7 +34,7 @@ pub fn system_prompt(home: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Clo
 }
 
 pub fn Agent.used_tokens(a: Agent) -> u64 {
-    if a.tokens == 0 { return estimate_tokens(a.msgs) + (a.system.len() + TOOLS.len()) / 4 }
+    if a.tokens == 0 { return estimate_tokens(a.msgs) + (a.system.len() + a.tool_list().len()) / 4 }
     let since = [a.msgs[i].clone() for i in a.tokens_at..a.msgs.len()]
     a.tokens + estimate_tokens(since)
 }
@@ -80,7 +80,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             if a.stop { say("${a.ui.dim("interrupted")}\n"); return false }
         }
         let r = Reply.new()
-        let body = request_body(a.cfg.model, a.system, a.msgs, TOOLS)
+        let body = request_body(a.cfg.model, a.system, a.msgs, a.tool_list())
         let end = ask_model(a.cfg, a.key, body, watch, a.ui, true, mut r)
         if end is .Broken { msg } && r.content.is_empty() {
             if refuses_reasoning(msg) && a.drop_reasoning() { continue }

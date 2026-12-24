@@ -44,7 +44,7 @@ test "messages survive a round trip, and plain ones stay small" {
 }
 
 test "the request body and the tool list are valid JSON" {
-    let doc = std.json.Doc.parse(request_body("m\"x", "sys", [Msg.text("user", "q")], TOOLS))?
+    let doc = std.json.Doc.parse(request_body("m\"x", "sys", [Msg.text("user", "q")], "[${CORE_TOOLS.trim()}]"))?
     let .Some(tools) = doc.root().get("tools") else { assert false; return }
     assert tools.len() == 12
 }
