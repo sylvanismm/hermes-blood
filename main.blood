@@ -20,7 +20,7 @@ const HELP: str = """
 Ctrl+C            stop the current reply or command
 """
 
-pub fn main() -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Dns, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys, std.os.Libc } {
     let ui = Ui.detect()
     let args = std.os.args()
     let watch = try { std.sys.Signals.open([std.sys.Signal.Int])? } catch { e => { say_error(ui, io_text(e)); return 1 } }
@@ -30,7 +30,7 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Std
 }
 
 fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
-    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys } fails { Failed } {
+    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys } fails { Failed } {
     let question: str = ""
     let resume: str = ""
     let setup = false
@@ -53,7 +53,7 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
     let a = Agent {
         ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: load_key(home)?, secrets: env_secrets(), can_ask: tty && question.is_empty(), input,
-        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new()
+        id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(), web_ok: []
     }
     if !question.is_empty() { return if a.turn(question, watch) { 0 } else { 1 } }
 
@@ -107,7 +107,7 @@ fn ask_setup(ui: Ui, home: str, old: Config, mut input: Input, watch: std.sys.Si
     if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
     // Emptied first, so a failure halfway never pairs a key with the wrong server.
     save(key_path(home), "")?
-    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context })?
+    save_config(home, Config { base_url: answers[0].clone(), model: answers[1].clone(), context_tokens: context, web_hosts: old.web_hosts.clone() })?
     save(key_path(home), key)?
     say("${ui.dim("saved in $home. The key is in api_key.txt there, as plain text.")}\n")
     if std.sys.Env.var_non_empty("HERMES_API_KEY") is .Some(_) { say("${ui.dim("HERMES_API_KEY is set, and is used instead of that file.")}\n") }
@@ -120,6 +120,7 @@ fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio } fails
     a.msgs = repair(msgs)
     a.saved = a.msgs.len()
     a.id = id.clone()
+    a.web_ok = []
     a.tokens = 0
     say("${a.ui.dim("resumed $id: ${clean(session_title(a.msgs))} (${a.msgs.len()} messages)")}\n")
 }
@@ -141,7 +142,7 @@ pub fn repair(msgs: Vec<Msg>) -> Vec<Msg> {
 
 /// Runs a slash command. False means leave.
 fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
-    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let parts = std.text.splitn(line, " ", 2)
     let rest = if parts.len() > 1 { parts[1].trim() } else { "" }
     match parts[0] {
@@ -153,6 +154,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             a.saved = 0
             a.tokens = 0
             a.todos = []
+            a.web_ok = []
             a.seen = Map.new()
             a.id = fresh_id(a.home)
             a.system = system_prompt(a.home, a.cwd)?

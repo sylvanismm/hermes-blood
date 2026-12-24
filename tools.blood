@@ -61,13 +61,15 @@ pub struct Agent {
     pub todos: Vec<Todo>
     /// Files read or written this session, with their modified time then.
     pub seen: Map<str, i64>
+    /// Sites the user allowed this session.
+    pub web_ok: Vec<str>
     /// Set when the user presses Ctrl+C, so the turn ends.
     pub stop: bool = false
 }
 
 /// The tools offered to the model, as a JSON list. A feature adds its own definitions here.
 pub fn Agent.tool_list(_a: Agent) -> str {
-    let groups: Vec<str> = [CORE_TOOLS.trim()]
+    let groups: Vec<str> = [CORE_TOOLS.trim(), WEB_TOOLS.trim()]
     "[${std.text.join(groups, ",\n")}]"
 }
 
@@ -96,7 +98,7 @@ fn without_nulls(v: std.json.Value) -> std.json.Value {
 
 /// Runs one tool call and returns what the model sees. Failures are answers too.
 pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     let out = try { a.dispatch(name, raw, watch)? } catch {
         Failed { msg } => {
             say("  ${a.ui.dim(clean(one_line(msg, 200)))}\n")
@@ -141,7 +143,7 @@ fn Agent.remember_file(mut a: Agent, path: str) needs { std.sys.Fs } {
 }
 
 fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     match name {
         "read_file" => {
             let x = decode_args<ReadArgs>(raw)?
@@ -227,6 +229,8 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             for op in x.operations { if op.action == "delete" { a.approve("  delete the skill ${op.name}", watch)? } }
             manage_skills(a.home, x.operations)?
         }
+        "web_search" => a.web_search(decode_args<WebSearchArgs>(raw)?, watch)?
+        "web_extract" => a.web_extract(decode_args<ExtractArgs>(raw)?, watch)?
         _ => fail Failed { msg: "there's no tool named '$name'" }
     }
 }

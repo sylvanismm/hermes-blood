@@ -1,0 +1,239 @@
+/// Turns an HTML page into readable text: headings, paragraphs, lists, tables, links and code.
+namespace hermes
+
+pub struct Readable { pub title: str, pub text: str, pub has_script: bool }
+
+struct Tag { name: str, closes: bool, href: str, alt: str, menu: bool, end: u64 }
+
+/// The text so far, and what goes in front of the next word.
+struct PageText {
+    out: std.text.Builder
+    /// 0 nothing, 1 a space, 2 a new line, 3 an empty line.
+    gap: u64 = 0
+    /// A bullet, heading mark or cell border, dropped if no text follows.
+    prefix: str = ""
+    pre: bool = false
+    code: bool = false
+    link: str = ""
+    link_at: u64 = 0
+    /// One entry per open list: the last number used, or 0 for bullets.
+    lists: Vec<u64>
+    cells: u64 = 0
+}
+
+fn PageText.want(mut p: PageText, gap: u64) {
+    if !p.pre { p.gap = std.num.max(p.gap, gap); return }
+    let n = p.out.len()
+    if gap > 1 && n > 0 && p.out.byte(n - 1) != '\n' { p.out.push_str("\n") }
+}
+
+fn PageText.flush(mut p: PageText) {
+    if p.out.len() > 0 { p.out.push_str(match p.gap { 0 => "", 1 => " ", 2 => "\n", _ => "\n\n" }) }
+    p.out.push_str(p.prefix)
+    p.gap = 0
+    p.prefix = ""
+}
+
+fn PageText.add(mut p: PageText, s: str) {
+    if p.pre { p.out.push_str(s); return }
+    let i: u64 = 0
+    while i < s.len() {
+        let start = std.text.skip_bytes(s, i) { b => std.text.is_ascii_space(b) }
+        if start > i { p.want(1) }
+        if start == s.len() { return }
+        i = std.text.skip_bytes(s, start) { b => !std.text.is_ascii_space(b) }
+        p.flush()
+        p.out.push_str_range(s, start, i - start)
+    }
+}
+
+fn PageText.end_link(mut p: PageText) {
+    if p.link.is_empty() { return }
+    let text = std.text.from_utf8_lossy(p.out.view_of()[p.link_at..])
+    let words = std.text.join(std.text.split_whitespace(text), " ")
+    if !words.is_empty() {
+        p.out.truncate(p.link_at + std.text.skip_bytes(text, 0) { b => std.text.is_ascii_space(b) })
+        p.out.push_str("[$words](${p.link})")
+    }
+    p.link = ""
+}
+
+/// Reads the tag whose `<` is at `at`.
+fn read_tag(html: str, at: u64) -> Tag {
+    let closes = html.byte(at + 1) == '/'
+    let from = if closes { at + 2 } else { at + 1 }
+    let i = std.text.skip_bytes(html, from) { b => std.text.is_ascii_alnum(b) || b == '-' }
+    let t = Tag { name: std.text.ascii_lower_str(html[from..i].clone()), closes, href: "", alt: "", menu: false, end: html.len() }
+    while true {
+        i = std.text.skip_bytes(html, i) { b => std.text.is_ascii_space(b) || b == '/' }
+        if i >= html.len() { return t }
+        if html.byte(i) == '>' { t.end = i + 1; return t }
+        let start = i
+        i = std.text.skip_bytes(html, i + 1) { b => !std.text.is_ascii_space(b) && b != '=' && b != '>' && b != '/' }
+        let key = std.text.ascii_lower_str(html[start..i].clone())
+        let eq = std.text.skip_bytes(html, i) { b => std.text.is_ascii_space(b) }
+        if eq >= html.len() || html.byte(eq) != '=' { continue }
+        let v = std.text.skip_bytes(html, eq + 1) { b => std.text.is_ascii_space(b) }
+        if v >= html.len() { return t }
+        let q = html.byte(v)
+        let quoted = q == '"' || q == '\''
+        let first = if quoted { v + 1 } else { v }
+        i = if quoted { std.text.skip_bytes(html, first) { b => b != q } } else { std.text.skip_bytes(html, first) { b => !std.text.is_ascii_space(b) && b != '>' } }
+        if key == "href" { t.href = unescape(html[first..i].clone()) }
+        if key == "role" { t.menu = std.text.eq_ignore_ascii_case(html[first..i], "navigation") }
+        if key == "alt" { t.alt = unescape(html[first..i].clone()) }
+        if quoted { i = std.num.min(i + 1, html.len()) }
+    }
+    t
+}
+
+/// Where the element `name`, opened just before `from`, ends: the start and end of its closing tag.
+fn find_close(html: str, from: u64, name: str) -> Option<(u64, u64)> {
+    let nests = !["script", "style", "noscript", "iframe", "title"].any({ n => n == name })
+    let depth: u64 = 1
+    let at = from
+    while true {
+        at = std.text.skip_bytes(html, at) { b => b != '<' }
+        if at >= html.len() { return .None }
+        let closes = at + 1 < html.len() && html.byte(at + 1) == '/'
+        let word = if closes { at + 2 } else { at + 1 }
+        let end = std.text.skip_bytes(html, word) { b => std.text.is_ascii_alnum(b) || b == '-' }
+        if end - word == name.len() && std.text.eq_ignore_ascii_case(html[word..end], name) {
+            if closes { depth -= 1 } else if nests { depth += 1 }
+            if depth == 0 { return .Some((at, std.num.min(std.text.skip_bytes(html, end) { b => b != '>' } + 1, html.len()))) }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// `base` is the page's own address, which relative links start from.
+pub fn read_html(html: str, base: std.url.Url) -> Readable {
+    let p = PageText { out: std.text.Builder.new(), lists: [] }
+    let title: str = ""
+    let has_script = false
+    // Elements that are never closed: looking for their end again each time would take forever on a hostile page.
+    let unclosed: Vec<str> = []
+    let i: u64 = 0
+    while i < html.len() {
+        let lt = std.text.skip_bytes(html, i) { b => b != '<' }
+        if lt > i { p.add(unescape(html[i..lt].clone())) }
+        if lt + 1 >= html.len() { break }
+        let next = html.byte(lt + 1)
+        if html[lt..].starts_with("<!--") { i = std.num.min((html.find_from("-->", lt + 4) ?? html.len()) + 3, html.len()); continue }
+        if next == '!' || next == '?' { i = std.num.min(std.text.skip_bytes(html, lt) { b => b != '>' } + 1, html.len()); continue }
+        let named = if next == '/' { lt + 2 } else { lt + 1 }
+        if named >= html.len() || !std.text.is_ascii_alpha(html.byte(named)) { p.add("<"); i = lt + 1; continue }
+        let t = read_tag(html, lt)
+        i = t.end
+        if !t.closes {
+            if t.name == "script" { has_script = true }
+            if (t.menu || ["script", "style", "noscript", "iframe", "title", "nav", "svg", "template"].any({ n => t.name == n })) && !unclosed.contains(t.name) {
+                if find_close(html, i, t.name) is .Some(close) {
+                    if t.name == "title" && title.is_empty() { title = std.text.join(std.text.split_whitespace(unescape(html[i..close.0].clone())), " ") }
+                    if t.menu || t.name == "nav" { p.want(2) }
+                    i = close.1
+                    continue
+                }
+                if t.name == "script" || t.name == "style" { break }
+                unclosed.push(t.name.clone())
+            }
+        }
+        p.tag(t, base)
+    }
+    p.end_link()
+    Readable { title: clean(title), text: clean(p.out.to_str()).trim(), has_script }
+}
+
+fn PageText.tag(mut p: PageText, t: Tag, base: std.url.Url) {
+    match t.name {
+        "a" => {
+            p.end_link()
+            if t.closes || p.pre || t.href.is_empty() || t.href.starts_with("#") { return }
+            if (try base.resolve(t.href)) is .Ok(u) {
+                if u.scheme != "https" && u.scheme != "http" { return }
+                if !p.prefix.is_empty() { p.flush() }
+                p.link = u.text.clone()
+                p.link_at = p.out.len()
+            }
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            p.want(3)
+            p.prefix = if t.closes { "" } else { "${std.text.repeat("#", (t.name.byte(1) - '0').to_u64())} " }
+        }
+        "ul" | "ol" => {
+            if t.closes { let _ = p.lists.pop() ?? 0 }
+            p.want(if p.lists.is_empty() { 3 } else { 2 })
+            if !t.closes { p.lists.push(0) }
+            if t.name == "ol" && !t.closes { p.lists[p.lists.len() - 1] = 1 }
+        }
+        "li" => {
+            p.want(2)
+            if t.closes { p.prefix = ""; return }
+            let n = p.lists.len()
+            let mark: str = "- "
+            if n > 0 && p.lists[n - 1] > 0 { mark = "${p.lists[n - 1]}. "; p.lists[n - 1] += 1 }
+            p.prefix.push("${std.text.repeat("  ", std.num.min(std.num.max(n, 1) - 1, 8))}$mark")
+        }
+        "pre" => {
+            if t.closes == !p.pre { return }
+            if t.closes { p.want(2); p.pre = false; p.out.push_str("```") } else { p.want(3); p.end_link(); p.flush(); p.out.push_str("```\n"); p.pre = true }
+            p.want(3)
+        }
+        "code" => {
+            if p.pre || t.closes != p.code { return }
+            p.code = !t.closes
+            if !t.closes { p.prefix.push("`") } else if p.prefix.ends_with("`") { p.prefix = "" } else { p.out.push_str("`") }
+        }
+        "tr" => { p.want(2); p.prefix = ""; p.cells = 0 }
+        "td" | "th" => {
+            if t.closes { return }
+            if p.cells > 0 { p.gap = 1; p.prefix.push("| ") }
+            p.cells += 1
+        }
+        "img" => if !t.alt.trim().is_empty() { p.add("[image: ${t.alt.trim()}]") }
+        "p" | "blockquote" | "table" | "dl" | "figure" => p.want(3)
+        "br" | "hr" | "div" | "section" | "article" | "main" | "header" | "footer" | "aside" | "dt" | "dd" | "figcaption" | "form" | "option" | "address" | "details" | "summary" | "caption" => p.want(2)
+        _ => {}
+    }
+}
+
+/// Character references: numbers, and the names pages really use.
+// shortcut: about 40 of HTML's 2,000 names, others stay as written; add the full table if pages need it.
+pub fn unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let amp = std.text.skip_bytes(s, i) { b => b != '&' }
+        out.push_str_range(s, i, amp - i)
+        if amp == s.len() { break }
+        let end = std.text.skip_bytes(s, amp + 1) { b => std.text.is_ascii_alnum(b) || b == '#' }
+        let c = if end < s.len() && s.byte(end) == ';' { char_named(s[amp + 1..end]) } else { "" }
+        if c.is_empty() { out.push_str("&"); i = amp + 1 } else { out.push_str(c); i = end + 1 }
+    }
+    out.finish()
+}
+
+fn char_named(name: str) -> str {
+    if name.starts_with("#") {
+        let hex = name.starts_with("#x") || name.starts_with("#X")
+        let n: u64 = 0
+        for i in (if hex { 2u64 } else { 1u64 })..name.len() {
+            let d = (std.enc.hex_nibble(name.byte(i)) ?? 16).to_u64()
+            if d >= (if hex { 16u64 } else { 10u64 }) { return "" }
+            n = std.num.min(n * (if hex { 16u64 } else { 10u64 }) + d, 0x110000)
+        }
+        if n == 0 || n > 0x10FFFF || (n >= 0xD800 && n < 0xE000) { return "\u{fffd}" }
+        return if n == 160 { " " } else { std.text.from_scalar(n.to_u32()) }
+    }
+    match name {
+        "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => " ",
+        "ndash" => "–", "mdash" => "—", "hellip" => "…", "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”",
+        "laquo" => "«", "raquo" => "»", "bull" => "•", "middot" => "·", "copy" => "©", "reg" => "®", "trade" => "™",
+        "deg" => "°", "plusmn" => "±", "times" => "×", "divide" => "÷", "minus" => "−", "larr" => "←", "rarr" => "→", "uarr" => "↑", "darr" => "↓",
+        "euro" => "€", "pound" => "£", "yen" => "¥", "cent" => "¢", "sect" => "§", "para" => "¶", "le" => "≤", "ge" => "≥", "ne" => "≠", "hearts" => "♥",
+        "eacute" => "é", "egrave" => "è", "agrave" => "à", "ccedil" => "ç", "auml" => "ä", "ouml" => "ö", "uuml" => "ü", "szlig" => "ß", "ntilde" => "ñ",
+        _ => "",
+    }
+}
