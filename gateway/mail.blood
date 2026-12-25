@@ -1,0 +1,198 @@
+/// Reads the user's letters: over IMAP with curl, and only those the mail server itself vouches for.
+namespace hermes
+
+/// The value of a header, with its folded lines joined. The first one, or "".
+pub fn mail_header(head: str, name: str) -> str {
+    let want = "${std.text.ascii_lower_str(name)}:"
+    let out: str = ""
+    let on = false
+    for l in head.replace("\r\n", "\n").split("\n") {
+        if l.starts_with(" ") || l.starts_with("\t") { if on { out.push(" ${l.trim()}") }; continue }
+        if on { break }
+        if std.text.ascii_lower_str(l).starts_with(want) { on = true; out = l[want.len()..].trim() }
+    }
+    out
+}
+
+/// A header without its (comments), and with quoted text only where it's a plain word: whatever a sender could get into
+/// quotes, such as `;dmarc=pass`, becomes one `"`. "" when a quote or a bracket is left open.
+fn mail_bare(line: str) -> str {
+    let out: str = ""
+    let depth: u64 = 0
+    let quoted = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if (quoted || depth > 0) && c == '\\' { i += 2; continue }
+        if quoted {
+            if c == '"' {
+                quoted = false
+                let plain = std.text.skip_bytes(line, from) { b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' } == i
+                if depth == 0 { out.push(if plain { line[from..i].clone() } else { "\"" }) }
+            }
+        } else if c == '"' && depth == 0 { quoted = true; from = i + 1 }
+        else if c == '(' { depth += 1 }
+        else if c == ')' {
+            if depth == 0 { return "" }
+            depth -= 1
+            out.push(" ")
+        } else if depth == 0 {
+            let n = std.text.skip_bytes(line, i) { b => b != '"' && b != '(' && b != ')' }
+            out.push(line[i..n])
+            i = n
+            continue
+        }
+        i += 1
+    }
+    if quoted || depth > 0 { "" } else { out }
+}
+
+/// The one address in a From line, or "" when there could be another one in it.
+pub fn mail_address(from: str) -> str {
+    let line = std.text.ascii_lower_str(mail_bare(from).trim())
+    let at = std.text.find(line, "<") ?? 0
+    let one = if line.ends_with(">") { line[at + 1..line.len() - 1].trim() } else { line.clone() }
+    let name = if line.ends_with(">") { line[0..at].trim() } else { "" }
+    let halves = one.split("@")
+    if halves.len() != 2 || halves[0].is_empty() || halves[1].is_empty() || [" ", "\t", ",", ";", ":", "<", ">", "\"", "\\"].any({ c => one.contains(c) }) { return "" }
+    if name != one && ["@", ";", ":", "<", ">", "\\"].any({ c => name.contains(c) }) { return "" }
+    one
+}
+
+/// Whether the topmost Authentication-Results header is the user's own server's and says the sender is real. Anyone can
+/// write any From, and also such headers of their own, but their own come further down.
+pub fn mail_is_real(head: str, server: str, from: str) -> bool {
+    let parts = std.text.ascii_lower_str(mail_bare(mail_header(head, "Authentication-Results"))).split(";")
+    if server.is_empty() || std.text.split_whitespace(parts[0]).len() == 0 || std.text.split_whitespace(parts[0])[0] != std.text.ascii_lower_str(server) { return false }
+    let domain = std.text.splitn(from, "@", 2)
+    // With two senders, the server may have checked the other one.
+    if domain.len() < 2 || std.text.count("\n${std.text.ascii_lower_str(head)}", "\nfrom:") != 1 { return false }
+    let checks = [std.text.split_whitespace(p) for p in parts if p.trim().starts_with("dmarc=")]
+    // Two answers to one question mean that somebody added one.
+    if checks.len() > 1 { return false }
+    if checks.len() == 1 {
+        let about = [w.clone() for w in checks[0] if w.starts_with("header.from=")]
+        return checks[0][0] == "dmarc=pass" && !about.is_empty() && about.all({ w => w == "header.from=${domain[1]}" })
+    }
+    // Without a DMARC answer, a signature of the very same domain does.
+    parts.any({ p =>
+        let words = std.text.split_whitespace(p)
+        let by = [w.clone() for w in words if w.starts_with("header.d=") || w.starts_with("header.i=")]
+        !words.is_empty() && words[0] == "dkim=pass" && !by.is_empty() && by.all({ w => w == "header.d=${domain[1]}" || w.starts_with("header.i=") && w.ends_with("@${domain[1]}") })
+    })
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else { .None }
+}
+
+pub fn quoted_printable(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let t = s.replace("\r\n", "\n").replace("=\n", "")
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '=' && i + 2 < t.len() && hex_digit(t.byte(i + 1)) is .Some(a) && hex_digit(t.byte(i + 2)) is .Some(b) { out.push(a * 16 + b); i += 3; continue }
+        out.push(t.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// `name=value` or `name="value"` in a header such as Content-Type.
+fn mail_param(line: str, name: str) -> str {
+    let low = std.text.ascii_lower_str(line)
+    let at = std.text.find(low, "$name=") ?? return ""
+    let rest = line[at + name.len() + 1..].clone()
+    if rest.starts_with("\"") { std.text.splitn(rest[1..].clone(), "\"", 2)[0].clone() } else { std.text.splitn(rest, ";", 2)[0].trim() }
+}
+
+/// The plain text of a letter, or of its first part that has one. An HTML-only letter comes without its tags.
+pub fn mail_text(raw: str, depth: u64) -> str {
+    let all = raw.replace("\r\n", "\n")
+    let cut = std.text.splitn(all, "\n\n", 2)
+    if cut.len() < 2 { return "" }
+    let kind = mail_header(cut[0], "Content-Type")
+    let low = std.text.ascii_lower_str(kind)
+    if low.starts_with("multipart/") && depth < 5 {
+        let edge = "--${mail_param(kind, "boundary")}"
+        if edge == "--" { return "" }
+        let parts = "\n${cut[1]}".split("\n$edge")
+        let html: str = ""
+        for i in 1..parts.len() {
+            if parts[i].starts_with("--") { break }
+            let part = if parts[i].starts_with("\n") { parts[i][1..].clone() } else { parts[i].clone() }
+            // A part without headers starts with the empty line itself.
+            let got = mail_text(if part.starts_with("\n") { "Content-Type: text/plain\n$part" } else { part }, depth + 1)
+            if got.is_empty() { continue }
+            if !std.text.ascii_lower_str(mail_header(std.text.splitn(part, "\n\n", 2)[0], "Content-Type")).starts_with("text/html") { return got }
+            if html.is_empty() { html = got }
+        }
+        return html
+    }
+    if !low.is_empty() && !low.starts_with("text/") || std.text.ascii_lower_str(mail_header(cut[0], "Content-Disposition")).starts_with("attachment") { return "" }
+    let how = std.text.ascii_lower_str(mail_header(cut[0], "Content-Transfer-Encoding"))
+    let bytes = if how == "base64" { std.enc.base64_decode_vec(cut[1].replace("\n", "").trim(), .Standard) ?? [] } else if how == "quoted-printable" { quoted_printable(cut[1]) } else { std.bytes.of_str(cut[1]) }
+    let latin = std.text.ascii_lower_str(mail_param(kind, "charset")).starts_with("iso-8859") || std.text.ascii_lower_str(mail_param(kind, "charset")).starts_with("windows-125")
+    let text = if latin { std.text.from_windows_1252(bytes) } else { std.text.from_utf8_lossy(bytes) }
+    if low.starts_with("text/html") { (try { read_html(text, web_url("https://mail.invalid/")?).text } catch { Failed { .. } => text }).trim() } else { text.trim() }
+}
+
+/// What the user wrote, without the letter it answers: a "yes" is just that.
+pub fn mail_answer(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.replace("\r\n", "\n").split("\n") {
+        let t = l.trim()
+        if t.starts_with(">") || t == "--" || t.starts_with("-----Original") || t.starts_with("________________") { break }
+        // "On Monday, hermes-blood wrote:", in any language.
+        if t.ends_with(":") && t.contains("@") { break }
+        out.push(l.trim_end())
+    }
+    std.text.join(out, "\n").trim()
+}
+
+/// One IMAP command. Its answer comes as the server gives it.
+fn Gateway.imap(g: Gateway, path: str, ask: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let base = g.more("inbox").trim_matches("/")
+    let local = base.starts_with("imap://127.0.0.1:") && test_port() > 0
+    if !base.starts_with("imaps://") && !local { fail Failed { msg: "the inbox must look like imaps://imap.example.org" } }
+    let more = if ask.is_empty() { "" } else { "request = \"${curl_quote(ask)}\"\n" }
+    let stop = false
+    let got = try { curl_fetch("url = \"${curl_quote("$base/$path")}\"\nuser = \"${curl_quote("${g.user}:${g.secret}")}\"\n$more${CURL_LIMITS.replace("=http,https", if local { "=imap" } else { "=imaps" })}", watch, mut stop) { false }? } catch { Failed { msg } => fail Failed { msg: "the inbox can't be read: ${g.hide(msg)}" } }
+    std.text.from_utf8_lossy(got.body)
+}
+
+/// The numbers after `word` in an answer such as "* SEARCH 4 7".
+pub fn imap_numbers(text: str, word: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in text.replace("\r\n", "\n").split("\n") {
+        let at = std.text.find(l, word) ?? continue
+        for w in std.text.split_whitespace(l[at + word.len()..].clone()) { let n = w.trim_matches("()"); if is_number(n) { out.push(std.text.parse_u64(n) ?? 0) } }
+    }
+    out
+}
+
+/// New letters from the user. `mark` is the number the next letter gets.
+fn Gateway.letters(g: Gateway, mark: str, watch: std.sys.SignalWatcher) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if mark.is_empty() {
+        let next = imap_numbers(g.imap("", "STATUS INBOX (UIDNEXT)", watch)?, "UIDNEXT")
+        if next.is_empty() { fail Failed { msg: "the mail server didn't say how many letters there are" } }
+        return ([], "${next[0]}")
+    }
+    let from = std.text.parse_u64(mark) ?? 1
+    let who = std.text.ascii_lower_str(g.chat)
+    let next = from
+    let out: Vec<str> = []
+    // Asked for more than there is, a server names the last letter again.
+    for n in imap_numbers(g.imap("INBOX", "UID SEARCH UID $from:* FROM ${std.json.encode(who)}", watch)?, "SEARCH") {
+        if n < from { continue }
+        next = std.num.max(next, n + 1)
+        let raw = g.imap("INBOX;UID=$n", "", watch)?.replace("\r\n", "\n")
+        let head = std.text.splitn(raw, "\n\n", 2)[0].clone()
+        let auto = std.text.ascii_lower_str(mail_header(head, "Auto-Submitted"))
+        if mail_address(mail_header(head, "From")) != who || !(auto.is_empty() || auto == "no") || !mail_is_real(head, g.more("server"), who) { continue }
+        let text = mail_answer(mail_text(raw, 0))
+        if !text.is_empty() { out.push(text) }
+    }
+    (out, "$next")
+}

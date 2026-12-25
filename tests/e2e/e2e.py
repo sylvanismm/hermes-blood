@@ -12,6 +12,8 @@ with socket.socket() as s: s.bind(("127.0.0.1", 0)); PORT = s.getsockname()[1]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="hermes-e2e-"))
 LOG = TMP / "requests.jsonl"
 KEY = "test-key"
+os.environ["HERMES_BASH"] = str(pathlib.Path(shutil.which("git") or "C:/Program Files/Git/cmd/git.exe").parents[1] / "bin/bash.exe")
+if not os.path.exists(os.environ["HERMES_BASH"]): os.environ["HERMES_BASH"] = "C:/Program Files/Git/bin/bash.exe"
 
 
 class Box:
@@ -94,7 +96,7 @@ def secrets():
     has(b.ask(tool("terminal", command="ls env:"))[1], "approval")
     for p in [".env", "../o.txt", str(b.home / "config.json")]: has(b.ask(tool("read_file", path=p))[1], "approval")
     hasnt(b.ask(tool("search_files", pattern="canary"))[1], ".env")
-    out = b.drive("type:" + tool("terminal", command="$env:MY_API_TOKEN"), "wait:0.8", "type:y", "wait:2.5", "type:/quit"); has(out, "secret hidden")
+    out = b.drive("type:" + tool("terminal", command="$env:MY_API_TOKEN"), "wait:0.8", "type:y", "wait:2.5", "type:/quit"); has(out, "[exit code 0, no output]"); hasnt(out, "canary")
     hasnt(LOG.read_text("utf-8"), "canary-value-123", "canary-two", "canary-three")
 
 def pasted_yes():
@@ -806,8 +808,25 @@ def settings():
 
 def yolo():
     b = Box("yolo"); (b.cwd / ".env").write_text("X=1"); out = b.drive("type:/yolo", "type:" + tool("terminal", command="New-Item made.txt"), "wait:2.5", "type:" + tool("terminal", command="shutdown /?"), "wait:0.6", "type:n", "wait:0.6", "type:" + tool("read_file", path=".env"), "wait:0.6", "type:n", "wait:0.6",
+        "type:" + tool("terminal", command="Get-Content .env"), "wait:0.8", "type:n", "wait:0.6",
         "type:/new", "wait:0.3", "type:" + tool("terminal", command="New-Item two.txt"), "wait:0.8", "type:n", "wait:0.6", "type:/quit")
-    assert (b.cwd / "made.txt").exists() and not (b.cwd / "two.txt").exists(); has(out, "YOLO"); assert asked(out) == 3, out
+    assert (b.cwd / "made.txt").exists() and not (b.cwd / "two.txt").exists(); has(out, "YOLO"); assert asked(out) == 4, out
+
+def killed_midway():
+    """The window is gone while the model or a tool works: the question and what ran are still there, and the chat goes on."""
+    b = Box("killed", allow_commands=["ping *"]); file = lambda: [json.loads(l) for l in next((b.home / "sessions").glob("*.jsonl")).read_text("utf-8").splitlines()]
+    has(b.drive("type:slow", "wait:1"), "[exit running]"); assert [(m["role"], m["content"]) for m in file()] == [("user", "slow")]
+    has(b.drive("type:" + tool("terminal", command="ping -n 60 127.0.0.92"), "wait:2", args=("-c",)), "[exit running]"); assert file()[-1]["role"] == "assistant" and file()[-1]["tool_calls"], file()
+    has(b.drive("type:and now", "wait:0.8", "type:/quit", args=("-c",)), "You said: and now"); sent = b.requests()[-1]["body"]["messages"]
+    assert [m["role"] for m in sent[1:]] == ["user", "user", "assistant", "tool", "user"], sent[1:]; has(sent[4]["content"], "ended before this was done")
+    # Nothing came back: the question isn't kept, so asking again doesn't send it twice.
+    b = Box("unanswered"); b.drive("type:bad", "wait:0.8", "type:/quit"); assert not list((b.home / "sessions").glob("*.jsonl"))
+
+def hidden_keys():
+    b = Box("hidden", allow_commands=["cmd /c echo %MY_TOKEN% %PLAIN%", "cmd /c echo %GH_TOKEN%"]); b.env |= {"MY_TOKEN": "canary-token-1", "GH_TOKEN": "canary-token-2", "PLAIN": "seen"}
+    show = tool("terminal", command="cmd /c echo %MY_TOKEN% %PLAIN%"); has(b.ask(show)[1], "%MY_TOKEN% seen")
+    cfg = json.loads((b.home / "config.json").read_text()); (b.home / "config.json").write_text(json.dumps(cfg | {"env_passthrough": ["my_token"]}))
+    out = b.ask(show)[1]; hasnt(out, "canary"); has(out, "[secret hidden] seen"); has(b.ask(tool("terminal", command="cmd /c echo %GH_TOKEN%"))[1], "Tool said: %GH_TOKEN%")
 
 def pictures():
     b = Box("pictures"); png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="); pic = b.cwd.parent / "my pic.png"; pic.write_bytes(png)
@@ -1051,7 +1070,7 @@ def chat_app():
     """A chat app that isn't Telegram: Mattermost is set up, answers only the user, and asks there."""
     import urllib.request
     b = Box("chatapp"); say = lambda text, who="kim1": urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/mm-say", data=json.dumps([who, text]).encode())).read()
-    out = b.drive("wait:0.6", f"type:http://127.0.0.1:{PORT}/mm", "wait:0.4", "type:mm-canary", "wait:0.4", "type:kim", "wait:3", args=("gateway", "set", "mattermost")); has(out, "sent a test message to Mattermost"); hasnt(out, "mm-canary"); assert json.loads((b.home / "gateway.json").read_text())["chat"] == "chan1"
+    out = b.drive("wait:0.6", f"type:http://127.0.0.1:{PORT}/mm", "wait:0.4", "type:mm-canary", "wait:0.4", "type:kim", "wait:3", args=("gateway", "set", "mattermost")); has(out, "sent a test message to Mattermost"); hasnt(out, "mm-canary"); assert json.loads((b.home / "gateway.json").read_text())[0]["chat"] == "chan1"
     def until(text):
         for _ in range(150):
             sent = [r["post"]["message"] for r in posts("/mm/")]
@@ -1071,8 +1090,193 @@ def responses_api():
     out = b.drive("type:one more", "wait:0.8", "type:/model other-1", "wait:0.3", "type:and you", "wait:0.8", "type:/models", "wait:0.8", "type:/quit", args=("-c",)); has(out, "You said: one more", "You said: and you", "sized"); hasnt(out, "error: "); hasnt(str([r for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r["body"]["model"] == "other-1"]), "sealed-responses")
     (b.cwd / "p.png").write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")); b.ask(tool("vision_analyze", image_path="p.png", question="what")); has(json.dumps([r["body"] for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r["body"]["model"] == "other-1"]), '"type": "input_image"', "I see data:image/png")
 
+def far_box(name, **place):
+    """A box whose commands run in a stand-in for docker and ssh: Git's bash. Its program is made once."""
+    b = Box(name, sandbox=place); prog = b.cwd.parent / "bin"; prog.mkdir()
+    subprocess.run([str(pathlib.Path(os.environ["SystemRoot"], "Microsoft.NET/Framework64/v4.0.30319/csc.exe")), "-nologo", f"-out:{prog / 'docker.exe'}", str(HERE / "stand_in.cs")], check=True, capture_output=True); shutil.copy(prog / "docker.exe", prog / "ssh.exe")
+    b.env["PATH"] = f"{prog};{b.env['PATH']}"; b.there = subprocess.run([os.environ["HERMES_BASH"], "-c", "pwd"], cwd=b.cwd, capture_output=True, text=True).stdout.strip()
+    b.log = lambda: (prog / "log.txt").read_text("utf-8"); return b
+def set_place(b, **place): c = json.loads((b.home / "config.json").read_text()); c["sandbox"] = {**place, "folder": place.get("folder", b.there)}; (b.home / "config.json").write_text(json.dumps(c))
 
-ALL = [full_screen, typed_into_reply, pets, hatching, light_terminal, palette_and_rewind, titles_and_guesses, responses_api, chosen_services, logins, chat_app, manage_sessions, profiles, library, plugins, cron_more, kanban, serving, editor, typing_meanwhile, worktrees, telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, look, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
+def in_docker():
+    """Commands, files and scripts in a container: nothing asks, the folder and variables stay, and what runs too long is stopped there."""
+    b = far_box("in_docker"); set_place(b, kind="docker"); b.env["MY_API_TOKEN"] = "canary-value-123"
+    has(b.run("sandbox"), "a Docker container", "nothing there needs your yes"); has(b.run("sandbox", "check"), "works")
+    out = b.drive("type:" + tool("terminal", command="mkdir -p sub && cd sub && export COLOR='dark red' && echo made > a.txt; echo it is $0"), "wait:2.5", "type:" + tool("terminal", command="pwd; echo $COLOR; cat a.txt; echo \"[$MY_API_TOKEN]\"; exit 3"), "wait:2.5",
+        "type:" + tool("read_file", path="sub/a.txt"), "wait:2", "type:" + tool("patch", path="sub/a.txt", old_string="made", new_string="changed 'it'"), "wait:3", "type:" + tool("search_files", pattern="chan\\w+", path="."), "wait:2",
+        "type:" + tool("write_file", path="sub/a.txt", content="again"), "wait:2", "type:" + tool("execute_code", code="import hermes_tools as t\nprint('got', t.terminal(command='echo inner')[:5])"), "wait:4", "type:/quit")
+    has(out, "it is bash", "/sub", "dark red", "made", "[]", "exit code 3", "1|made", "Changed sub/a.txt", "a.txt:1:changed 'it'", "Wrote sub/a.txt", "got inner"); hasnt(out, "Allow once", "canary-value")
+    assert (b.cwd / "sub/a.txt").read_text() == "again", out; log = b.log(); assert log.count("docker\trun\t") == 1 and "--cap-drop\tALL" in log and "canary" not in log, log
+    out = b.ask(tool("terminal", command="sleep 30; echo never", timeout=2))[1]; has(out, "stopped after 2 seconds")
+    has(b.ask(tool("write_file", path="sub/a.txt", content="blind"))[1], "haven't read its current version"); has(b.ask(tool("read_file", path="nope.txt"))[1], "there's no file")
+    body = str(b.requests()[-1]["body"]); has(body, "Run a bash command in a Docker container", "run in a Docker container"); hasnt(body, "Windows PowerShell")
+    b.run("sandbox", "clear"); assert "docker\trm\t-f" in b.log(); has(b.run("sandbox", "docker", "--privileged"), "there's no option"); has(b.run("sandbox", "off"), "on this PC again"); assert "sandbox" not in json.loads((b.home / "config.json").read_text())
+
+def in_docker_jobs():
+    """A background command in the container ends there too, when it's stopped and when hermes-blood leaves. Ctrl+C reaches it."""
+    b = far_box("in_docker_jobs"); set_place(b, kind="docker"); beat = lambda n: tool("terminal", command=f"while true; do date +%s%N > beat{n}; sleep 0.2; done", background=True)
+    def still(n): f = b.cwd / f"beat{n}"; first = f.read_text(); time.sleep(1.2); return f.read_text() != first
+    out = b.drive("type:" + beat(1), "wait:3", "type:" + tool("process_manage", action="stop", id="job1"), "wait:2.5", "type:" + beat(2), "wait:3", "type:/quit"); has(out, "Started as job1", "Started as job2"); assert not still(1) and not still(2), out
+    out = b.drive("type:" + tool("terminal", command="while true; do date +%s%N > beat3; sleep 0.2; done"), "wait:3", "ctrlc", "wait:2.5", "type:/quit"); has(out, "nterrupted"); assert not still(3)
+
+def over_ssh():
+    """Another machine of the user's: it asks as on this PC, except for what only looks or lies in the start folder."""
+    b = far_box("over_ssh"); set_place(b, kind="ssh", host="me@box", port=2222); (b.cwd / "a.txt").write_text("alpha\n"); (b.cwd / ".env").write_text("K=canary-9"); (b.cwd.parent / "o.txt").write_text("outside")
+    has(b.ask(tool("terminal", command="ls"))[1], "a.txt"); has(b.ask(tool("read_file", path="a.txt"))[1], "1|alpha"); assert "-p\t2222" in b.log() and "BatchMode=yes" in b.log()
+    for q in [tool("terminal", command="touch b.txt"), tool("terminal", command="git status"), tool("read_file", path=".env"), tool("read_file", path="../o.txt"), tool("write_file", path=".git/hooks/x", content="x"), tool("execute_code", code="print(1)")]: out = b.ask(q)[1]; has(out, "needs the user's approval"); hasnt(out, "canary-9")
+    has(b.drive(*allowed("terminal", command="touch b.txt"), "wait:1", "type:/quit"), "me@box over SSH", "exit code 0"); assert (b.cwd / "b.txt").exists()
+    set_place(b, kind="ssh", host="me@gone"); has(b.ask(tool("terminal", command="ls"))[1], "couldn't reach me@gone", "Connection refused")
+
+def in_clouds():
+    """Daytona and Vercel: the sandbox is made, waited for, found again, made anew once it's gone, and deleted. The key stays on this PC."""
+    b = far_box("in_clouds"); b.env |= {"HERMES_BLOOD_TEST_WEB": str(PORT), "DAYTONA_API_KEY": "day-canary", "VERCEL_TOKEN": "ver-canary", "VERCEL_TEAM_ID": "team1", "VERCEL_PROJECT_ID": "proj1"}
+    for kind, host, key in [("daytona", "app.daytona.io", "day-canary"), ("vercel", "api.vercel.com", "ver-canary")]:
+        set_place(b, kind=kind); has(b.ask(tool("terminal", command=f"echo from-$((40+2)) > {kind}.txt; cat {kind}.txt; exit 4"))[1], "from-42", "exit code 4"); has(b.ask(tool("read_file", path=kind + ".txt"))[1], "1|from-42")
+        has(b.ask(tool("execute_code", code="print(6*7)"))[1], "42", "exit code 0"); has(b.ask(tool("terminal", command="sleep 9", background=True))[1], "nohup"); has(b.run("sandbox", "clear"), "gone")
+        seen = visits(host); assert sum(r["how"] == "POST" and "name" in (r["cloud"] or {}) for r in seen) == 1 and all(r["key"] == "Bearer " + key for r in seen) and seen[-1]["how"] == "DELETE", seen
+    assert all("teamId=team1" in r["web"] for r in visits("api.vercel.com")); hasnt(json.dumps([r["body"] for r in b.requests()]), "day-canary", "ver-canary")
+    lib = b.cwd.parent / "lib"; lib.mkdir(); b.env |= {"PYTHONPATH": str(lib), "MODAL_TOKEN_SECRET": "mod-canary"}; (b.cwd / "modal.py").write_text("raise SystemExit('the wrong one')")
+    (lib / "modal.py").write_text(f"""import os, subprocess, types
+box = {str(b.cwd.parent / 'box')!r}
+class exception: NotFoundError = KeyError
+class App: lookup = staticmethod(lambda name, create_if_missing: name)
+class Image: from_registry = staticmethod(lambda name: name)
+class Sandbox:
+    def from_name(app, name):
+        if not os.path.exists(box): raise KeyError(name)
+        return Sandbox()
+    def create(*a, **k): assert k['image'] and k['idle_timeout'] and k['block_network'] is False; open(box, 'x').close(); return Sandbox()
+    def terminate(self): os.remove(box)
+    def exec(self, *a):
+        p = subprocess.Popen([os.environ['HERMES_BASH'], *a[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        return types.SimpleNamespace(stdin=types.SimpleNamespace(write=p.stdin.write, write_eof=p.stdin.close, drain=lambda: p.stdin.closed or p.stdin.flush()), stdout=(l.decode() for l in p.stdout), wait=p.wait)
+""")
+    set_place(b, kind="modal"); has(b.ask(tool("terminal", command="echo from-$((40+3)); exit 5"))[1], "from-43", "exit code 5"); assert (b.cwd.parent / "box").exists(); has(b.ask(tool("execute_code", code="import hermes_tools as t; print(t.read_file(path='vercel.txt'))"))[1], "1|from-42"); has(b.run("sandbox", "clear"), "gone"); assert not (b.cwd.parent / "box").exists()
+    del b.env["VERCEL_TOKEN"]; set_place(b, kind="vercel"); has(b.ask(tool("terminal", command="ls"))[1], "needs the environment variable VERCEL_TOKEN")
+
+def app_say(kind, what): import urllib.request; urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/app-say", data=json.dumps([kind, what]).encode())).read()
+def until(what, seconds=25):
+    """Waits for `what()` to be true, and returns it."""
+    end = time.time() + seconds
+    while time.time() < end:
+        if got := what(): return got
+        time.sleep(0.1)
+    raise AssertionError("never came: " + __import__("inspect").getsource(what))
+def app_box(name, *apps): LOG.touch(); b = WebBox(name); (b.home / "gateway.json").write_text(json.dumps([{"secret": "s", **a} for a in apps])); return b
+class Running:
+    """hermes-blood gateway run in a window of its own, ended with Ctrl+C."""
+    def __init__(self, b, seconds, *more): self.b, self.args, self.steps = b, ("gateway", "run", *more), (f"wait:{seconds}", "ctrlc", "wait:1")
+    def __enter__(self): self.pool = ThreadPoolExecutor(1); self.job = self.pool.submit(self.b.drive, *self.steps, args=self.args); return self
+    def __exit__(self, *e): self.out = self.job.result(); self.pool.shutdown(); print(self.out[-3000:]) if e[0] else None
+
+def called_apps():
+    """WhatsApp, LINE and Teams call hermes-blood, all at once: only what they signed counts, and only from the user."""
+    import hashlib, hmac, urllib.error, urllib.request
+    b = app_box("called", {"kind": "WhatsApp", "url": "111", "chat": "49170", "extra": {"app_secret": "app-canary"}}, {"kind": "LINE", "chat": "U1", "extra": {"channel_secret": "chan-canary"}}, {"kind": "Teams bot", "url": "app-id", "chat": "me", "user": "me", "extra": {"tenant": "t1"}}, {"kind": "ntfy", "url": "https://ntfy.out/x", "chat": "topic"})
+    has(b.run("gateway"), "go to WhatsApp", "Also set up: LINE, Teams bot, ntfy", "answers in WhatsApp, LINE, Teams bot")
+    ssl = lambda *a, data=None: subprocess.run(["openssl", *a], input=data, capture_output=True, check=True).stdout
+    pem = b.cwd.parent / "key.pem"; pem.write_bytes(ssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")); b64 = lambda x: base64.urlsafe_b64encode(x).decode().rstrip("=")
+    app_say("keys", {"keys": [{"kid": "k1", "n": b64(bytes.fromhex(ssl("rsa", "-in", str(pem), "-noout", "-modulus").decode().strip().split("=")[1])), "e": "AQAB"}]})
+    def post(port, path, body, **heads):
+        q = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers={k.replace("_", "-"): v for k, v in heads.items()})
+        try: return urllib.request.urlopen(q, timeout=20).status
+        except urllib.error.HTTPError as e: return e.code
+    def whatsapp(text, who="49170", key=b"app-canary", id="m"):
+        body = json.dumps({"entry": [{"changes": [{"value": {"metadata": {"phone_number_id": "111"}, "messages": [{"id": id + text, "from": who, "timestamp": str(int(time.time())), "type": "text", "text": {"body": text}}]}}]}]}).encode()
+        return post(8090, "/whatsapp/webhook", body, X_Hub_Signature_256="sha256=" + hmac.new(key, body, hashlib.sha256).hexdigest())
+    def line(text, key=b"chan-canary"):
+        body = json.dumps({"events": [{"type": "message", "webhookEventId": text, "timestamp": int(time.time() * 1000), "source": {"type": "user", "userId": "U1"}, "message": {"type": "text", "text": text}}]}).encode()
+        return post(8646, "/line/webhook", body, X_Line_Signature=base64.b64encode(hmac.new(key, body, hashlib.sha256).digest()).decode())
+    def teams(text, who="me", aud="app-id", spoil=False):
+        at = "https://smba.trafficmanager.net/emea/"; part = ".".join(b64(json.dumps(x).encode()) for x in [{"alg": "RS256", "kid": "k1"}, {"iss": "https://api.botframework.com", "aud": aud, "exp": int(time.time()) + 600, "nbf": 1, "serviceurl": at}])
+        sig = ssl("dgst", "-sha256", "-sign", str(pem), data=part.encode()); sig = sig[:-1] + bytes([sig[-1] ^ 1]) if spoil else sig
+        return post(3978, "/api/messages", json.dumps({"type": "message", "id": text, "text": text, "serviceUrl": at, "from": {"aadObjectId": who}, "conversation": {"id": "a:1", "conversationType": "personal"}}).encode(), Authorization=f"Bearer {part}.{b64(sig)}")
+    sent = lambda host, text: [p for p in posts("/" + host + "/") if text in p["post"]]
+    with Running(b, 26) as run:
+        until(lambda: sent("graph.facebook.com", "is listening") and sent("api.line.me", "is listening")); time.sleep(1.5)
+        assert whatsapp("forged", key=b"no") == 401 and line("forged", key=b"no") == 401 and teams("forged", spoil=True) == 401 and teams("forged", aud="other") == 401
+        assert whatsapp("stranger", who="666") == 200 and teams("stranger", who="you") == 200 and whatsapp("hello wa") == 200 and whatsapp("hello wa") == 200 and line("hello line") == 200 and teams("hello teams") == 200
+        until(lambda: sent("graph.facebook.com", "You said: hello wa") and sent("api.line.me", "You said: hello line") and sent("smba.trafficmanager.net", "You said: hello teams"))
+        whatsapp(tool("terminal", command="New-Item made.txt")); until(lambda: sent("graph.facebook.com", "New-Item made.txt")); whatsapp("yes"); until(lambda: (b.cwd / "made.txt").exists())
+    has(run.out, "each with a chat of its own", "WhatsApp |", "LINE |", "[exit 0]"); hasnt(run.out, "canary"); assert len(sent("graph.facebook.com", "You said: hello wa")) == 1
+    told = json.dumps([r["body"]["messages"] for r in b.requests()]); hasnt(told, "forged", "stranger"); t = sent("smba.trafficmanager.net", "hello teams")[0]; assert t["key"] == "Bearer tok-microsoftonline" and "/emea/v3/conversations/a%3A1/activities" in t["web"], t
+    assert next(g for g in json.loads((b.home / "gateway.json").read_text()) if g["kind"] == "Teams bot")["extra"]["room"] == "a:1"; has(b.run("send", "to the first"), "sent to WhatsApp"); has(b.run("gateway", "home", "teams"), "go to Teams bot"); b.run("send", "written first"); assert sent("smba.trafficmanager.net", "written first"); has(b.run("gateway", "off", "teams"), "Results go to WhatsApp")
+
+def polled_apps():
+    """SMS, ntfy, Google Chat and email are asked for news; old news and strangers don't count."""
+    from fake_apps import Mail
+    ssl = lambda *a, data=None: subprocess.run(["openssl", *a], input=data, capture_output=True, check=True).stdout; mail = Mail()
+    b = app_box("polled", {"kind": "SMS", "user": "AC1", "url": "+1555", "chat": "+49170"}, {"kind": "ntfy", "secret": "", "url": "https://ntfy.out/results", "chat": "topic", "extra": {"inbox": "https://ntfy.in"}}, {"kind": "Google Chat bot", "secret": ssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048").decode(), "url": "projects/p/subscriptions/s", "user": "kim@example.org", "chat": "kim@example.org", "extra": {"account": "bot@p.iam"}},
+        {"kind": "Email", "secret": "mail-canary", "url": f"smtp://127.0.0.1:{mail.smtp.port}", "user": "bot@example.org", "chat": "kim@example.org", "extra": {"inbox": f"imap://127.0.0.1:{mail.port}", "server": "mx.test"}})
+    sms = lambda text, who="+49170": app_say("sms", {"sid": "SM" + text, "from": who, "to": "+1555", "direction": "inbound", "body": text}); note = lambda text: app_say("ntfy", {"id": text, "time": int(time.time()), "event": "message", "message": text})
+    chat = lambda text, who="kim@example.org": app_say("google", {"type": "MESSAGE", "space": {"name": "spaces/AAA", "type": "DM"}, "message": {"sender": {"email": who, "type": "HUMAN"}, "text": text}})
+    sms("old news"); chat("old news"); app_say("ntfy", {"id": "old", "time": 5, "event": "message", "message": "old news"})
+    sent = lambda host, text: [p for p in posts("/" + host + "/") if text in p["post"]]
+    with Running(b, 44) as run:
+        until(lambda: sent("api.twilio.com", "is+listening") and sent("ntfy.out", "is listening") and any("is listening" in h for h in mail.heard)); time.sleep(1)
+        sms("stranger", "+666"); sms("hello sms"); note("hello ntfy"); chat("stranger", "eve@example.org"); chat("hello google"); mail.say("stranger", who="kim@example.org.evil.org"); mail.say("forged", auth="mx.test; dmarc=fail"); mail.say("robot", more="Auto-Submitted: auto-replied\r\n"); mail.say("hellö mail\n\nOn Monday bot@example.org wrote:\n> before")
+        until(lambda: sent("api.twilio.com", "hello+sms") and sent("ntfy.out", "You said: hello ntfy") and sent("chat.googleapis.com", "You said: hello google")); until(lambda: any("You said: hellö mail" in h for h in mail.heard), 35)
+    has(run.out, "[exit 0]"); hasnt(run.out, "canary"); told = json.dumps([r["body"]["messages"] for r in b.requests()]); hasnt(told, "stranger", "forged", "robot", "old news", "before"); assert mail.login == b"\0bot@example.org\0mail-canary", mail.login
+    g = sent("chat.googleapis.com", "hello google")[0]; assert g["key"] == "Bearer tok-googleapis" and "/v1/spaces/AAA/messages" in g["web"], g
+
+def open_lines():
+    """IRC, SimpleX, and the bridges to WhatsApp and Photon: a line stays open, or is opened for one message."""
+    from fake_apps import BRIDGE, Irc, SimpleX
+    irc, simple = Irc(), SimpleX(); photon_dm = lambda text, who="+49170": json.dumps({"space": {"id": "sp1", "type": "dm"}, "sender": {"id": who}, "content": {"type": "text", "text": text}})
+    b = app_box("lines", {"kind": "IRC", "secret": "nick-canary", "url": f"127.0.0.1:{irc.port}", "user": "kim", "chat": "kim", "extra": {"nick": "hbot"}}, {"kind": "SimpleX", "url": f"ws://127.0.0.1:{simple.port}", "user": "4", "chat": "4"}, {"kind": "WhatsApp phone", "user": "49170", "chat": "49170"}, {"kind": "Photon", "url": "proj", "user": "+49170", "chat": "+49170"})
+    has(b.run("send", "just once"), "sent to IRC"); assert irc.heard[-1] == "PRIVMSG kim :just once" and "PRIVMSG NickServ :IDENTIFY nick-canary" in irc.heard, irc.heard; b.run("gateway", "home", "simplex"); has(b.run("send", "one\ntwo"), "sent to SimpleX"); assert simple.heard == ["one\ntwo"], simple.heard
+    dirs = {k: b.home / "bridges" / k for k in ("whatsapp-bridge", "photon-sidecar")}
+    for k, d in dirs.items(): d.mkdir(parents=True); (d / "package.json").write_text('{"type":"module"}'); (d / ("bridge.js" if "what" in k else "index.mjs")).write_text(BRIDGE, "utf-8")
+    sent = lambda k: (dirs[k] / "sent.txt").read_text("utf-8") if (dirs[k] / "sent.txt").exists() else ""
+    def said(k, *lines):
+        with open(dirs[k] / "said.txt", "a", encoding="utf-8") as f: f.write("".join(l + "\n" for l in lines))
+    with Running(b, 26) as run:
+        until(lambda: any("listening" in h for h in irc.heard) and any("listening" in h for h in simple.heard) and "listening" in sent("whatsapp-bridge") and "listening" in sent("photon-sidecar"))
+        irc.say("imposter", "kim", "eve"); irc.say("nobody", "kim", ""); irc.say("hello irc"); simple.say("stranger", 5); simple.say("hello simplex"); said("photon-sidecar", photon_dm("stranger", "+666"), photon_dm("hello photon")); said("whatsapp-bridge", json.dumps({"chatId": "9@lid", "isGroup": False, "body": "hello phone"}))
+        until(lambda: any(h.startswith("PRIVMSG kim_ :You said: hello irc") for h in irc.heard) and any("You said: hello simplex" in h for h in simple.heard) and "You said: hello phone" in sent("whatsapp-bridge") and "You said: hello photon" in sent("photon-sidecar"))
+    has(run.out, "[exit 0]"); hasnt(run.out, "canary"); has(sent("whatsapp-bridge"), '"chatId":"9@lid"'); has(sent("photon-sidecar"), '"spaceId":"sp1"'); hasnt(json.dumps([r["body"]["messages"] for r in b.requests()]), "stranger", "imposter", "nobody")
+    until(lambda: not processes("bridge.js*8796"))
+
+def program_apps():
+    """Buzz is read through its program; Raft only wakes the model, and nothing there can say yes."""
+    b = app_box("programs", {"kind": "Buzz", "secret": "buzz-canary", "url": "wss://r", "chat": "chan", "user": "me"}, {"kind": "Raft", "user": "work", "chat": "work"}); prog = b.cwd.parent / "bin"; prog.mkdir()
+    for n in ("buzz", "raft"): (prog / (n + ".cmd")).write_text(f'@"{sys.executable}" "{HERE / "fake_apps.py"}" "{prog}" {n} %*\n')
+    news = [{"id": "0", "kind": 9, "pubkey": "me", "created_at": 1, "content": "old news"}]; put = lambda: (prog / "buzz.json").write_text(json.dumps(news)); put(); b.env["PATH"] = f"{prog};{b.env['PATH']}"; sent = lambda: (prog / "buzz-sent.txt").read_text("utf-8") if (prog / "buzz-sent.txt").exists() else ""
+    with Running(b, 22) as run:
+        until(lambda: "is listening" in sent()); news += [{"id": "1", "kind": 9, "pubkey": "you", "created_at": 2, "content": "stranger"}, {"id": "2", "kind": 9, "pubkey": "me", "created_at": 3, "content": "hello buzz"}]; put(); (prog / "wake").touch()
+        until(lambda: "You said: hello buzz" in sent()); until(lambda: any("Raft wake hint" in str(r["body"]["messages"][-1]) for r in b.requests()))
+    has(run.out, "[exit 0]"); hasnt(run.out, "canary"); assert (prog / "raft-woke").read_text() == "202" and not (prog / "raft-bad").exists(); hasnt(json.dumps([r["body"]["messages"] for r in b.requests()]), "stranger", "old news")
+
+def agents():
+    """Two hermes-blood talk over A2A: named with a token, asked by the tool, several at once, and remembered. Without the key nobody is answered."""
+    import urllib.error, urllib.request
+    a, b = Box("agentsa"), Box("agentsb"); b.env["MY_API_TOKEN"] = "agents-token-4567"
+    with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+    p = subprocess.Popen([sys.executable, str(HERE / "console_drive.py"), EXE, "serve", str(port), "--", "wait:26", "ctrlc", "wait:1"], cwd=a.cwd, env=a.env, stdout=subprocess.PIPE); at = f"http://127.0.0.1:{port}"
+    def call(method, params, key="", path="/a2a"):
+        q = urllib.request.Request(at + path, data=json.dumps({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).encode(), headers={"Authorization": "Bearer " + key})
+        try: return urllib.request.urlopen(q, timeout=15).read().decode()
+        except urllib.error.HTTPError as e: return f"HTTP {e.code}"
+    try:
+        until(lambda: (a.home / "serve_key.txt").exists()); time.sleep(0.5); key = (a.home / "serve_key.txt").read_text().strip(); msg = lambda text, id, **m: {"message": {"messageId": id, "parts": [{"text": text}], **m}}
+        card = json.loads(urllib.request.urlopen(at + "/.well-known/agent-card.json").read()); assert card["supportedInterfaces"][0]["url"] == at + "/a2a", card
+        assert call("SendMessage", msg("hi", "m1")) == "HTTP 401" and call("SendMessage", msg("hi", "m1"), "wrong") == "HTTP 401"
+        first = json.loads(call("SendMessage", msg("hello", "m1"), key))["result"]["task"]; assert first["status"]["state"] == "TASK_STATE_COMPLETED" and json.loads(call("SendMessage", msg("hello", "m1"), key))["result"]["task"]["id"] == first["id"]
+        old = json.loads(call("message/send", msg("more", "m2", contextId=first["contextId"]), key))["result"]; assert old["kind"] == "task" and old["status"]["state"] == "completed", old; sent = a.requests()[-1]["body"]["messages"]; assert len(sent) == 4 and "written by strangers" in sent[-1]["content"], sent
+        has(call("tasks/get", {"id": first["id"]}, key), first["id"]); has(call("tasks/get", {"id": "x"}, key), "-32001"); has(call("tasks/cancel", {"id": first["id"]}, key), "-32002"); has(call("nope", {}, key), "-32601"); has(call("SendStreamingMessage", msg("s", "m3"), key), "data: {"); assert len(json.loads(call("ListTasks", {}, key))["result"]["tasks"]) == 3
+        out = b.drive("wait:0.6", f"type:{key}", "wait:1.5", args=("a2a", "add", "helper", at, "files")); has(out, "added helper", "needs a token", "run commands"); hasnt(out, key); has(b.run("a2a", "add", "gone", "http://127.0.0.1:9"), "couldn't"); has(b.run("a2a"), "helper", "with a token: files"); has(b.run("a2a", "ask", "helper", "from the command line"), "You said:")
+        out = b.drive("wait:0.6", "type:/a2a", "wait:0.8", "type:/platforms run", "wait:0.6", "type:/sandbox", "wait:0.6", "type:/quit", "wait:0.6"); has(out, "helper", "in a terminal of its own", "docker"); hasnt(out, "Unknown command")
+        c = json.loads((b.home / "a2a_agents.json").read_text()); (b.home / "a2a_agents.json").write_text(json.dumps(c + [{"name": "dead", "url": "http://127.0.0.1:9", "capabilities": ["files"]}]))
+        has(b.ask(tool("a2a", action="discover", agent="helper"))[1], "hermes-blood: An AI agent"); has(b.ask(tool("a2a", action="call", agent="helper", message="my token is agents-token-4567"))[1], "You said:", "[context_id ctx-"); hasnt(json.dumps(a.requests()[-1]["body"]), "canary"); has(json.dumps(a.requests()[-1]["body"]), "my token is [hidden]")
+        ctx = max((b.home / "a2a").iterdir(), key=lambda f: f.stat().st_mtime).stem; has(b.ask(tool("a2a", action="history", context_id=ctx))[1], "user: my token is [hidden]", "agent: You said:"); has(b.ask(tool("a2a", action="list"))[1], "- helper", ctx)
+        has(b.ask(tool("a2a", action="orchestrate", capability="files", message="all of you"))[1], "--- helper ---", "--- dead (failed) ---"); has(b.ask(tool("a2a", action="orchestrate", capability="*", mode="first", message="quick"))[1], "The answer of helper")
+        for bad in [at, "http://169.254.169.254/x"]: has(b.ask(tool("a2a", action="call", agent=bad, message="x"))[1], "blocked:")
+        has(b.ask(tool("a2a", action="call", agent="https://other.org", message="x"))[1], "needs the user's approval"); b.run("a2a", "remove", "helper"); hasnt(b.run("a2a"), "helper")
+    finally: out = p.communicate(timeout=40)[0].decode()
+    has(out, "[exit 0]", "(another agent) hello")
+
+
+ALL = [agents, polled_apps, called_apps, open_lines, program_apps, in_docker, in_docker_jobs, over_ssh, in_clouds, killed_midway, hidden_keys, full_screen, typed_into_reply, pets, hatching, light_terminal, palette_and_rewind, titles_and_guesses, responses_api, chosen_services, logins, chat_app, manage_sessions, profiles, library, plugins, cron_more, kanban, serving, editor, typing_meanwhile, worktrees, telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, look, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:

@@ -112,8 +112,11 @@ pub fn is_inside(path: str, dir: str) -> bool {
 pub fn is_secret_name(path: str) -> bool {
     let parts = std.text.ascii_lower_str(path).replace("\\", "/").split("/")
     let name = parts[parts.len() - 1].trim_matches(". ")
+    // Windows drops dots and spaces at the end of a name.
     let raw = parts[parts.len() - 1].clone()
-    raw == ".env" || (raw.starts_with(".env.") && !raw.ends_with(".example") && !raw.ends_with(".sample")) || raw.starts_with(".env:")
+    while raw.ends_with(".") || raw.ends_with(" ") { raw = raw[0..raw.len() - 1].clone() }
+    if [".ssh", ".aws", ".gnupg", ".kube", ".azure"].any({ d => parts[0..parts.len() - 1].any({ p => p == d }) }) { return true }
+    raw == ".env" || raw == ".envrc" || name == "git-credentials" || name == "pgpass" || name == "authorized_keys" || name.starts_with("client_secret") || name.starts_with("google_client_secret") || (raw.starts_with(".env.") && !raw.ends_with(".example") && !raw.ends_with(".sample")) || raw.starts_with(".env:")
         || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") || name == "netrc" || name == "_netrc" || name == "npmrc" || name == "pypirc"
         || name.starts_with("credentials") || name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".pfx") || name.ends_with(".p12") || name.ends_with(".kdbx") || name.starts_with("api_key")
 }

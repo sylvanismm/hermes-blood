@@ -1,0 +1,198 @@
+/// Reads the chat apps that need more than one plain request, and what the helpers of door.blood wrote down.
+namespace hermes
+
+/// How long to wait before looking again. 0: the app itself waits for news.
+fn Gateway.rest_seconds(g: Gateway) -> u64 { match g.kind { "Matrix" | "Signal" | "Telegram" => 0, "Email" => 15, "ntfy" => 6, "SMS" => 5, "Buzz" => 4, "LINE" | "WhatsApp" | "Teams bot" | "IRC" | "SimpleX" | "Photon" | "Raft" => 1, _ => 3 } }
+
+/// One or more JSON objects, one per line.
+fn json_rows(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for l in text.split("\n") { let v: std.json.Value = std.json.Value.parse(l) ?? .Null; if !v.is_null() { out.push(v) } }
+    out
+}
+
+/// Which of (id, text), oldest first, weren't there last time. `mark` is what was.
+pub fn unseen(got: Vec<(str, str)>, mark: str) -> (Vec<str>, str) {
+    let old = mark.split(",")
+    let out = [t.trim() for (id, t) in got if !mark.is_empty() && !old.contains(id) && !t.trim().is_empty()]
+    (out, if got.is_empty() { if mark.is_empty() { "0" } else { mark.clone() } } else { std.text.join([id.clone() for (id, _) in got], ",") })
+}
+
+fn Gateway.texts(g: Gateway, mark: str, watch: std.sys.SignalWatcher) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let v = std.json.Value.parse(g.call("https://api.twilio.com/2010-04-01/Accounts/${g.user}/Messages.json?To=${coded(g.url)}&From=${coded(g.chat)}&PageSize=50", g.login(), watch)?) ?? fail Failed { msg: "SMS sent something unexpected" }
+    unseen(read_sms(g, v), mark)
+}
+
+pub fn read_sms(g: Gateway, v: std.json.Value) -> Vec<(str, str)> {
+    let list = items_of(dig(v, ["messages"]))
+    list.reverse()
+    [(field(m, "sid"), field(m, "body")) for m in list if field(m, "direction") == "inbound" && field(m, "from") == g.chat && field(m, "to") == g.url]
+}
+
+/// ntfy is asked for everything since a time, so what came within the same second is told apart by its id.
+fn Gateway.notes(g: Gateway, mark: str, watch: std.sys.SignalWatcher) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if mark.is_empty() { return ([], "${unix_now()}") }
+    let inbox = g.more("inbox").trim_matches("/")
+    read_notes(json_rows(g.call("$inbox/json?poll=1&since=${mark.split(",")[0]}", g.login(), watch)?), mark)
+}
+
+pub fn read_notes(rows: Vec<std.json.Value>, mark: str) -> (Vec<str>, str) {
+    let old = mark.split(",")
+    let (out, top): (Vec<str>, i64) = ([], (std.text.parse_u64(old[0]) ?? 0).to_i64())
+    let last = [r.clone() for r in rows if field(r, "event") == "message"]
+    for r in last {
+        if !old.contains(field(r, "id")) && !field(r, "message").trim().is_empty() { out.push(field(r, "message").trim()) }
+        top = std.num.max(top, dig(r, ["time"]).as_i64() ?? 0)
+    }
+    let ids = [field(r, "id") for r in last if (dig(r, ["time"]).as_i64() ?? 0) == top]
+    // Nothing new in that second means the old ids still count.
+    if "$top" == old[0] { for i in 1..old.len() { if !ids.contains(old[i]) { ids.push(old[i].clone()) } } }
+    (out, "$top${std.text.join([",$i" for i in ids], "")}")
+}
+
+/// The buzz program with this account's key, which goes in its environment.
+fn Gateway.buzz(g: Gateway, args: Vec<str>, input: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cmd = program_of("buzz", args)?
+    let env = plain_env([])
+    env.push("BUZZ_RELAY_URL=${g.url}")
+    env.push("BUZZ_PRIVATE_KEY=${g.secret}")
+    cmd.env = .Some(env)
+    try { output_of(cmd, input, 40, watch)? } catch { Failed { msg } => fail Failed { msg: if msg == "interrupted" { msg } else { "buzz said: ${g.hide(msg)}" } } }
+}
+
+fn Gateway.buzzes(g: Gateway, mark: str, watch: std.sys.SignalWatcher) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let v = std.json.Value.parse(g.buzz(["messages", "get", "--channel", g.chat.clone(), "--limit", "50"], "", watch)?) ?? fail Failed { msg: "buzz sent something unexpected" }
+    unseen(read_buzz(g, v), mark)
+}
+
+pub fn read_buzz(g: Gateway, v: std.json.Value) -> Vec<(str, str)> {
+    let list = items_of(v)
+    list.sort_by({ x, y => (dig(x, ["created_at"]).as_i64() ?? 0).cmp(dig(y, ["created_at"]).as_i64() ?? 0) })
+    // Kind 9 is a chat message; the rest is housekeeping.
+    [(field(m, "id"), field(m, "content")) for m in list if dig(m, ["kind"]).as_i64() == .Some(9) && std.text.ascii_lower_str(field(m, "pubkey")) == std.text.ascii_lower_str(g.user)]
+}
+
+/// Google Chat puts its events into Pub/Sub, where they're fetched and ticked off.
+fn Gateway.pulled(mut g: Gateway, mark: str, watch: std.sys.SignalWatcher) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    g.renew(watch)?
+    let base = "https://pubsub.googleapis.com/v1/${g.url}"
+    let out: Vec<str> = []
+    // Before the first answer, everything that piled up is ticked off.
+    let rounds: u64 = if mark.is_empty() { 20 } else { 1 }
+    for _ in 0..rounds {
+        let list = items_of(dig(g.ask("$base:pull", "{\"returnImmediately\":true,\"maxMessages\":50}", watch)?, ["receivedMessages"]))
+        if list.is_empty() { break }
+        for m in list {
+            let data = std.text.from_utf8_lossy(std.enc.base64_decode_vec(field(dig(m, ["message"]), "data"), .Standard) ?? [])
+            let (text, room) = read_google(g, std.json.Value.parse(data) ?? .Null)
+            if !room.is_empty() { g.extra.insert("room", room) }
+            if !text.is_empty() && !mark.is_empty() { out.push(text) }
+        }
+        let _ = g.ask("$base:acknowledge", "{\"ackIds\":[${std.text.join([std.json.encode(field(m, "ackId")) for m in list], ",")}]}", watch)?
+    }
+    (out, "0")
+}
+
+/// The user's words and the private chat they're from, in either form of the event.
+pub fn read_google(g: Gateway, v: std.json.Value) -> (str, str) {
+    let e = if dig(v, ["chat", "messagePayload"]).is_null() { v.clone() } else { dig(v, ["chat", "messagePayload"]) }
+    if !dig(v, ["type"]).is_null() && field(v, "type") != "MESSAGE" { return ("", "") }
+    let m = dig(e, ["message"])
+    let space = if dig(e, ["space"]).is_null() { dig(m, ["space"]) } else { dig(e, ["space"]) }
+    let mine = field(dig(m, ["sender"]), "type") != "BOT" && std.text.ascii_lower_str(field(dig(m, ["sender"]), "email")) == std.text.ascii_lower_str(g.user)
+    let alone = field(space, "type") == "DM" || field(space, "spaceType") == "DIRECT_MESSAGE" || dig(space, ["singleUserBotDm"]).encode() == "true"
+    let room = field(space, "name")
+    if !mine || !alone || !room.starts_with("spaces/") || !is_token(room[7..].clone()) { return ("", "") }
+    (field(m, "text").trim(), room)
+}
+
+/// The user's own WhatsApp, through the bridge hermes-blood runs on this PC.
+fn Gateway.phone_texts(mut g: Gateway, mark: str, watch: std.sys.SignalWatcher) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let out: Vec<str> = []
+    // Reading empties its list. The bridge itself lets only the chat with oneself through.
+    for m in items_of(g.ask("http://127.0.0.1:$WHATSAPP_PORT/messages", "", watch)?) {
+        if field(m, "chatId").is_empty() || dig(m, ["isGroup"]).encode() == "true" || field(m, "body").trim().is_empty() { continue }
+        g.extra.insert("room", field(m, "chatId"))
+        if !mark.is_empty() { out.push(field(m, "body").trim()) }
+    }
+    (out, "0")
+}
+
+pub fn spool_path(home: str, kind: str) -> str { path_join(path_join(home, "inbox"), "${std.text.ascii_lower_str(kind).replace(" ", "-")}.jsonl") }
+
+/// What a helper wrote down since `mark`, a number of bytes. Its last line may be half there still.
+// shortcut: the file is read whole each second and grows until hermes-blood ends; start a new one if chats ever reach megabytes.
+fn Gateway.spooled(mut g: Gateway, mark: str) -> (Vec<str>, str) needs { std.sys.Fs } fails { Failed } {
+    let text = read_if_exists(g.more("spool"))?
+    let from = std.num.min(std.text.parse_u64(mark) ?? 0, text.len())
+    let new = text[from..].clone()
+    let end = (new.rfind("\n") ?? return ([], "$from")) + 1
+    let out: Vec<str> = []
+    for v in json_rows(new[0..end].clone()) {
+        if !field(v, "error").is_empty() { g.extra.insert("trouble", field(v, "error")); continue }
+        let (list, room) = spool_row(g, v)
+        if !room.is_empty() { g.extra.insert("room", room) }
+        if !field(v, "service").is_empty() { g.extra.insert("service", field(v, "service")) }
+        for t in list { if !t.trim().is_empty() { out.push(t.trim()) } }
+    }
+    (out, "${from + end}")
+}
+
+/// The user's words in one line, and where they were said. Photon and SimpleX write their own form.
+pub fn spool_row(g: Gateway, v: std.json.Value) -> (Vec<str>, str) {
+    if g.kind == "Photon" {
+        let c = if field(dig(v, ["content"]), "type") == "reply" { dig(v, ["content", "content"]) } else { dig(v, ["content"]) }
+        let mine = field(dig(v, ["sender"]), "id") == g.user && field(dig(v, ["space"]), "type") == "dm" && field(c, "type") == "text"
+        return if mine { ([field(c, "text")], field(dig(v, ["space"]), "id")) } else { ([], "") }
+    }
+    if g.kind == "SimpleX" {
+        let r = if dig(v, ["resp"]).is_null() { v.clone() } else { dig(v, ["resp"]) }
+        let e = if dig(r, ["Right"]).is_null() { r } else { dig(r, ["Right"]) }
+        if field(e, "type") != "newChatItems" { return ([], "") }
+        let out: Vec<str> = []
+        for i in items_of(dig(e, ["chatItems"])) {
+            let c = dig(i, ["chatItem", "content"])
+            let mine = field(dig(i, ["chatInfo"]), "type") == "direct" && dig(i, ["chatInfo", "contact", "contactId"]).encode() == g.user && field(dig(i, ["chatItem", "chatDir"]), "type") == "directRcv"
+            if mine && field(c, "type") == "rcvMsgContent" && field(dig(c, ["msgContent"]), "type") == "text" { out.push(field(dig(c, ["msgContent"]), "text")) }
+        }
+        return (out, "")
+    }
+    ([field(v, "text")], field(v, "room"))
+}
+
+/// Remembers where to answer, for messages sent before the user writes again.
+fn keep_room(home: str, g: Gateway) needs { std.sys.Fs } fails { Failed } {
+    let all = load_gateways(home)?
+    for i in 0..all.len() {
+        if all[i].kind != g.kind { continue }
+        for k in ["room", "service"] { if !g.more(k).is_empty() { all[i].extra.insert(k.clone(), g.more(k)) } }
+    }
+    save(gateway_path(home), std.json.encode(all))?
+}
+
+/// A signature with an RSA key, which only Windows can make here. `key` is the PEM text of a service account.
+fn rsa_sign(key: str, text: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let body = std.text.join([l.trim() for l in key.replace("\\n", "\n").split("\n") if !l.starts_with("-----")], "")
+    powershell("$$p=[Console]::In.ReadToEnd().Split('|'); $$k=[Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($$p[0].Trim()),[Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob); $$r=[Security.Cryptography.RSACng]::new($$k); [Convert]::ToBase64String($$r.SignData([Text.Encoding]::ASCII.GetBytes($$p[1].Trim()),[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)).TrimEnd('=').Replace('+','-').Replace('/','_')", [], "$body|$text", 30, watch)?
+}
+
+fn url64(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
+
+/// Gets a new access token when the old one is about to end.
+fn Gateway.renew(mut g: Gateway, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if g.kind != "Teams bot" && g.kind != "Google Chat bot" { return }
+    let now = unix_now()
+    if (std.text.parse_u64(g.more("until")) ?? 0).to_i64() > now + 120 { return }
+    let form: (str, Vec<str>) = if g.kind == "Teams bot" {
+        ("https://login.microsoftonline.com/${coded(g.more("tenant"))}/oauth2/v2.0/token", ["grant_type=client_credentials", "client_id=${g.url}", "client_secret=${g.secret}", "scope=https://api.botframework.com/.default"])
+    } else {
+        let to = "https://oauth2.googleapis.com/token"
+        let ask = "${url64("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")}.${url64("{\"iss\":${std.json.encode(g.more("account"))},\"scope\":\"https://www.googleapis.com/auth/chat.bot https://www.googleapis.com/auth/pubsub\",\"aud\":\"$to\",\"iat\":$now,\"exp\":${now + 3600}}")}"
+        (to, ["grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion=$ask.${rsa_sign(g.secret, ask, watch)?}"])
+    }
+    let more = std.text.join(["data-urlencode = \"${curl_quote(f)}\"\n" for f in form.1], "")
+    let v = std.json.Value.parse(g.call(form.0, more, watch)?) ?? .Null
+    if field(v, "access_token").is_empty() { fail Failed { msg: "${g.kind} gave no access token" } }
+    g.extra.insert("token", field(v, "access_token"))
+    g.extra.insert("until", "${now + (dig(v, ["expires_in"]).as_i64() ?? 3000)}")
+}

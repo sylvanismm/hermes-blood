@@ -1,32 +1,46 @@
 /// The chat apps beyond a webhook: how each one is set up, sent to and, where hermes-blood can be answered, read.
-/// All of them are asked for news over plain HTTP, so nothing on this PC has to be reachable from outside.
+/// Most are asked for news. The few that only call an address of yours are in door.blood.
 namespace hermes
 
-/// (kind, what `hermes-blood gateway` asks for, what to know). A field that starts with "!" isn't shown while typed.
-const APPS: [(str, str, str); 11] = [
+/// (kind, what `hermes-blood gateway` asks for, what to know). A field with "!" isn't shown while typed; one with "?" may stay empty.
+const APPS: [(str, str, str); 19] = [
     ("Discord bot", "!secret user", "Make a bot at discord.com/developers and add it to a server you're in. user is your own Discord id: turn on developer mode, right-click your name, Copy User ID"),
     ("Slack bot", "!secret user", "Make an app at api.slack.com/apps with the bot scopes chat:write, im:history and im:write, install it and copy its token (xoxb-...). user is your own member id, from your profile's menu"),
     ("Mattermost", "url !secret user", "secret is the token of a bot account, user your own user name"),
     ("Matrix", "url !secret chat user", "url is your homeserver, secret the access token of an account made for hermes-blood, chat an unencrypted room with only you and it (!abc:server), user your own name (@you:server)"),
     ("Signal", "url secret user", "Needs signal-cli-rest-api, usually at http://localhost:8080. secret is the number it's registered with, user your own number, both like +491234567"),
     ("iMessage", "url !secret user", "Needs a BlueBubbles server on a Mac. secret is its password, user your own number or Apple address"),
-    ("Email", "url user !secret chat", "url is your provider's server for sending, such as smtps://smtp.example.org:465, user the account, secret its app password, chat where results should go"),
-    ("SMS", "user !secret url chat", "Through Twilio. user is the account's SID, secret its token, url the Twilio number it sends from, chat your own number"),
-    ("ntfy", "url !secret", "url is https://ntfy.sh/ and a topic nobody can guess. secret is an access token, or empty"),
-    ("LINE", "!secret chat", "secret is the channel access token of a Messaging API channel, chat your own user id from the console"),
-    ("WhatsApp", "!secret url chat", "Through WhatsApp Cloud. secret is the access token, url the phone number ID, chat your own number")
+    ("Email", "url user !secret chat ?inbox ?server", "url is your provider's server for sending, such as smtps://smtp.example.org:465, user the account, secret its app password, chat your own address. To write to it too, make it an account of its own: inbox is its server for reading, such as imaps://imap.example.org, and server the first word after Authentication-Results: in the source of a letter it got, which is how a forged sender is noticed"),
+    ("SMS", "user !secret url chat", "Through Twilio. user is the account's SID, secret its token, url the Twilio number it sends from, chat your own number. Senders of an SMS can be forged, so hermes-blood gateway run here trusts that nobody knows both numbers"),
+    ("ntfy", "url ?!secret ?inbox", "url is https://ntfy.sh/ and a topic nobody can guess. secret is an access token, or empty. inbox is the address of a second such topic, where you write to hermes-blood: whoever knows it commands this PC"),
+    ("LINE", "!secret chat ?!channel_secret", "secret is the channel access token of a Messaging API channel, chat your own user id from the console. With the channel secret hermes-blood gateway run also answers you: LINE then calls it through a tunnel of yours"),
+    ("WhatsApp", "!secret url chat ?!app_secret", "Through WhatsApp Cloud. secret is the access token, url the phone number ID, chat your own number, digits only. With the app secret hermes-blood gateway run also answers you: Meta then calls it through a tunnel of yours"),
+    ("WhatsApp phone", "user", "Your own WhatsApp, linked like WhatsApp Web; you write to yourself. Needs Node.js 20. WhatsApp doesn't support this and could block the account. user is your own number, digits only"),
+    ("Teams bot", "url !secret tenant user", "Needs a bot in the Azure portal. url is its app id, secret its client secret, tenant your directory's id, user your own object id in Entra. Teams calls hermes-blood through a tunnel of yours"),
+    ("Google Chat bot", "url key_file user", "Needs a Chat app that sends its events to Pub/Sub. url is the subscription (projects/P/subscriptions/S), key_file the path of the service account's JSON key, user your own address"),
+    ("IRC", "url nick ?!secret user", "url is server and port with TLS, such as irc.libera.chat:6697, nick the name hermes-blood gets, secret its NickServ password or empty, user the account you're logged in as. The server must tell accounts (account-tag)"),
+    ("SimpleX", "url user", "Needs simplex-chat running with -p 5225; url is ws://127.0.0.1:5225, user the number of your contact there"),
+    ("Photon", "url !secret user", "iMessage without a Mac, through photon.codes. Needs Node.js 24. url is the project's id, secret its secret, user your own number, like +491234567"),
+    ("Buzz", "url !secret chat user", "Needs the buzz program. url is the relay, secret the private key of an account made for hermes-blood, chat a private channel with it, user your own public key in hex"),
+    ("Raft", "user", "Needs the raft program, logged in. user is its profile. Raft only says that there's news; hermes-blood reads and answers with raft itself, so allow that first: hermes-blood approvals add \"raft *\"")
 ]
 
-const LISTENERS: [str; 7] = ["Telegram", "Discord bot", "Slack bot", "Mattermost", "Matrix", "Signal", "iMessage"]
+/// (kind, what must be there so that it can also be read)
+const LISTENERS: [(str, str); 19] = [("Telegram", "chat"), ("Discord bot", "user"), ("Slack bot", "user"), ("Mattermost", "user"), ("Matrix", "user"), ("Signal", "user"), ("iMessage", "user"), ("Email", "server"), ("SMS", "user"), ("ntfy", "inbox"), ("LINE", "channel_secret"), ("WhatsApp", "app_secret"), ("WhatsApp phone", "user"), ("Teams bot", "user"), ("Google Chat bot", "user"), ("IRC", "user"), ("SimpleX", "user"), ("Photon", "user"), ("Buzz", "user")]
 
 /// Whether hermes-blood can be answered there, by one person alone.
-pub fn Gateway.listens(g: Gateway) -> bool { LISTENERS.any({ k => k == g.kind }) && !g.chat.is_empty() && !(g.kind == "Telegram" && g.chat.starts_with("-")) && (g.kind == "Telegram" || !g.user.is_empty()) }
+pub fn Gateway.listens(g: Gateway) -> bool {
+    if g.kind == "Raft" { return !g.user.is_empty() }
+    let has = false
+    for (kind, need) in LISTENERS { if kind == g.kind { has = match need { "chat" => true, "user" => !g.user.is_empty(), name => !g.more(name).is_empty() } } }
+    has && !g.chat.is_empty() && !(g.kind == "Telegram" && g.chat.starts_with("-")) && !(g.kind == "Email" && g.more("inbox").is_empty())
+}
 
 fn coded(s: str) -> str { let out: str = ""; std.url.encode_component(mut out, s); out }
 
 /// The lines of curl's config that log in there. The header's value never leaves this PC in any other way.
 fn Gateway.login(g: Gateway) -> str {
-    let value = match g.kind { "Discord bot" => "Authorization: Bot ${g.secret}", "ntfy" if g.secret.is_empty() => "", "Slack bot" | "Mattermost" | "Matrix" | "LINE" | "WhatsApp" | "ntfy" => "Authorization: Bearer ${g.secret}", _ => "" }
+    let value = match g.kind { "Discord bot" => "Authorization: Bot ${g.secret}", "ntfy" if g.secret.is_empty() => "", "Teams bot" | "Google Chat bot" => "Authorization: Bearer ${g.more("token")}", "Photon" => "X-Hermes-Sidecar-Token: ${g.more("pass")}", "WhatsApp phone" => "Authorization: Bearer ${g.more("pass")}", "Slack bot" | "Mattermost" | "Matrix" | "LINE" | "WhatsApp" | "ntfy" => "Authorization: Bearer ${g.secret}", _ => "" }
     let who = if g.kind == "Discord bot" { "header = \"User-Agent: DiscordBot (https://localhost, 1)\"\n" } else if g.kind == "SMS" { "user = \"${curl_quote("${g.user}:${g.secret}")}\"\n" } else { "" }
     "${if value.is_empty() { "" } else { "header = \"${curl_quote(value)}\"\n" }}$who"
 }
@@ -48,6 +62,10 @@ pub fn app_post(g: Gateway, text: str, mark: str) -> (str, str) {
         "Google Chat" => (g.secret.clone(), g.json_lines("{\"text\":$word}"))
         "LINE" => ("https://api.line.me/v2/bot/message/push", g.json_lines("{\"to\":${std.json.encode(g.chat)},\"messages\":[{\"type\":\"text\",\"text\":$word}]}"))
         "WhatsApp" => ("https://graph.facebook.com/v23.0/${g.url}/messages", g.json_lines("{\"messaging_product\":\"whatsapp\",\"to\":${std.json.encode(g.chat)},\"type\":\"text\",\"text\":{\"preview_url\":false,\"body\":$word}}"))
+        "Teams bot" => ("${g.more("service").trim_matches("/")}/v3/conversations/${coded(g.more("room"))}/activities", g.json_lines("{\"type\":\"message\",\"textFormat\":\"plain\",\"text\":$word}"))
+        "Google Chat bot" => ("https://chat.googleapis.com/v1/${g.more("room")}/messages", g.json_lines("{\"text\":$word}"))
+        "WhatsApp phone" => ("http://127.0.0.1:$WHATSAPP_PORT/send", g.json_lines("{\"chatId\":${std.json.encode(if g.more("room").is_empty() { "${g.user}@s.whatsapp.net" } else { g.more("room") })},\"message\":$word}"))
+        "Photon" => ("http://127.0.0.1:$PHOTON_PORT/send", g.json_lines("{\"spaceId\":${std.json.encode(if g.more("room").is_empty() { g.user.clone() } else { g.more("room") })},\"text\":$word}"))
         "ntfy" => (base, "${g.login()}header = \"Title: hermes-blood\"\ndata-raw = \"${curl_quote(text)}\"\n")
         "SMS" => ("https://api.twilio.com/2010-04-01/Accounts/${g.user}/Messages.json", "${g.login()}data-urlencode = \"${curl_quote("From=${g.url}")}\"\ndata-urlencode = \"${curl_quote("To=${g.chat}")}\"\ndata-urlencode = \"${curl_quote("Body=$text")}\"\n")
         _ => { let (url, body) = gateway_post(g, text); (url, g.json_lines(body)) }
@@ -55,7 +73,7 @@ pub fn app_post(g: Gateway, text: str, mark: str) -> (str, str) {
 }
 
 /// How many bytes one message may have there.
-fn Gateway.room(g: Gateway) -> u64 { match g.kind { "Discord" | "Discord bot" => 1900, "SMS" => 1500, _ => 3900 } }
+fn Gateway.room(g: Gateway) -> u64 { match g.kind { "Discord" | "Discord bot" => 1900, "SMS" => 1500, "IRC" => 1900, _ => 3900 } }
 
 /// A plain letter over SMTP. Its text goes in as base64, so no line of it can end the letter or add a header.
 fn Gateway.mail(g: Gateway, text: str, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
@@ -64,8 +82,9 @@ fn Gateway.mail(g: Gateway, text: str, watch: std.sys.SignalWatcher) needs { std
     let lines = [body[i * 76..std.num.min((i + 1) * 76, body.len())].clone() for i in 0..(body.len() + 75) / 76]
     let letter = "From: hermes-blood <${g.user}>\r\nTo: <${g.chat}>\r\nSubject: =?utf-8?B?${std.enc.base64_str(first, .Standard)}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${std.text.join(lines, "\r\n")}\r\n"
     let cmd = std.sys.command(system32("curl.exe"))
+    let safe = if test_port() > 0 && g.url.starts_with("smtp://127.0.0.1:") { "-s" } else { "--ssl-reqd" }
     // The password goes in the environment: a command line can be read by other programs.
-    cmd.args = ["-q", "-sS", "--variable", "%HERMES_LOGIN", "--expand-user", "{{HERMES_LOGIN}}", "--url", g.url.clone(), "--ssl-reqd", "--max-time", "60", "--mail-from", g.user.clone(), "--mail-rcpt", g.chat.clone(), "--upload-file", "-"]
+    cmd.args = ["-q", "-sS", "--variable", "%HERMES_LOGIN", "--expand-user", "{{HERMES_LOGIN}}", "--url", g.url.clone(), safe, "--max-time", "60", "--mail-from", g.user.clone(), "--mail-rcpt", g.chat.clone(), "--upload-file", "-"]
     let env = ["$k=$v" for (k, v) in std.sys.Env.vars()]
     env.push("HERMES_LOGIN=${g.user}:${g.secret}")
     cmd.env = .Some(env)
@@ -73,8 +92,18 @@ fn Gateway.mail(g: Gateway, text: str, watch: std.sys.SignalWatcher) needs { std
 }
 
 /// What the user wrote there since `mark`, oldest first, and the new mark. An empty mark means: only find out where now is.
-pub fn Gateway.news(g: Gateway, mark: str, seconds: u64, watch: std.sys.SignalWatcher) -> (Vec<str>, str)
-    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+pub fn Gateway.news(mut g: Gateway, mark: str, seconds: u64, watch: std.sys.SignalWatcher) -> (Vec<str>, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    match g.kind {
+        "Email" => return g.letters(mark, watch)?
+        "SMS" => return g.texts(mark, watch)?
+        "ntfy" => return g.notes(mark, watch)?
+        "Buzz" => return g.buzzes(mark, watch)?
+        "Google Chat bot" => return g.pulled(mark, watch)?
+        "WhatsApp phone" => return g.phone_texts(mark, watch)?
+        "LINE" | "WhatsApp" | "Teams bot" | "IRC" | "SimpleX" | "Photon" | "Raft" => return g.spooled(mark)?
+        _ => {}
+    }
     let base = g.url.trim_matches("/")
     let first = mark.is_empty()
     let url = match g.kind {
@@ -135,7 +164,7 @@ pub fn read_news(g: Gateway, v: std.json.Value, mark: str) -> (Vec<str>, str) {
     (out, if new.is_empty() { "0" } else { new })
 }
 
-fn items_of(v: std.json.Value) -> Vec<std.json.Value> { [v.at(i) ?? .Null for i in 0..v.len()] }
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> { [v.at(i) ?? .Null for i in 0..v.len()] }
 
 fn Gateway.ask(g: Gateway, url: str, body: str, watch: std.sys.SignalWatcher) -> std.json.Value needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     std.json.Value.parse(g.call(url, g.json_lines(body), watch)?) ?? fail Failed { msg: "${g.kind} sent something unexpected" }
@@ -159,43 +188,52 @@ fn Gateway.find_chat(mut g: Gateway, watch: std.sys.SignalWatcher) needs { std.s
         }
         "Signal" => g.chat = g.user.clone()
         "iMessage" => g.chat = "iMessage;-;${g.user}"
+        "ntfy" => g.chat = "topic"
+        "WhatsApp phone" | "Teams bot" | "Google Chat bot" | "IRC" | "SimpleX" | "Photon" | "Raft" => g.chat = g.user.clone()
         _ => {}
     }
-    if g.chat.is_empty() && g.kind != "ntfy" && g.kind != "Teams" && g.kind != "Google Chat" { fail Failed { msg: "there's no private chat with you there. Nothing saved." } }
+    if g.chat.is_empty() { fail Failed { msg: "there's no private chat with you there. Nothing saved." } }
 }
 
 /// `hermes-blood gateway set KIND`: asks for what that app needs.
 fn setup_app(ui: Ui, home: str, name: str, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
-    let want = std.text.ascii_lower_str(name)
     let app = ("", "", "")
-    for a in APPS { if std.text.ascii_lower_str(a.0) == want || std.text.ascii_lower_str(a.0).replace(" bot", "") == want { app = a.clone() } }
-    if app.0.is_empty() { fail Failed { msg: "there's no app '$name'. There are: Telegram, ${std.text.join([a.0.clone() for a in APPS], ", ")}, and webhooks of Discord, Slack, Teams and Google Chat" } }
+    for a in APPS { if is_kind(a.0, name) && app.0.is_empty() { app = a.clone() } }
+    if app.0.is_empty() { fail Failed { msg: "there's no app '$name'. There are: ${std.text.join([a.0.clone() for a in APPS], ", ")}, and with hermes-blood gateway alone Telegram and webhooks of Discord, Slack, Teams and Google Chat" } }
     ui.tell("${app.0}: ${app.2}.\n")
     let g = Gateway { kind: app.0.clone(), secret: "" }
     let input = Input { buf: std.bytes.Bytes.new() }
     for f in std.text.split_whitespace(app.1) {
-        let field = f.trim_matches("!")
+        let field = f.trim_matches("!?")
         let value = ""
-        if f.starts_with("!") {
-            value = ask_hidden("$field (hidden): ")?.trim()
+        let about = if f.contains("?") { " (may stay empty)" } else { "" }
+        if f.contains("!") {
+            value = ask_hidden("$field$about (hidden): ")?.trim()
             say("\n")
         } else {
-            ui.tell("$field: ")
+            ui.tell("$field$about: ")
             let .Text { s } = input.line(watch) else { say("\n"); return }
             value = s
         }
-        if value.contains(" ") || value.is_empty() && g.kind != "ntfy" { fail Failed { msg: "$field can't be empty or have spaces in it. Nothing saved." } }
-        match field { "secret" => g.secret = value, "url" => g.url = value, "user" => g.user = value, _ => g.chat = value }
+        if value.contains(" ") && field != "key_file" || value.is_empty() && !f.contains("?") { fail Failed { msg: "$field can't be empty or have spaces in it. Nothing saved." } }
+        match field { "secret" => g.secret = value, "url" => g.url = value, "user" => g.user = value, "chat" => g.chat = value, _ => if !value.is_empty() { g.extra.insert(field.clone(), value) } }
     }
-    if ["Mattermost", "Matrix", "Signal", "iMessage", "ntfy"].any({ k => k == g.kind }) {
+    g.check_fields()?
+    if ["Mattermost", "Matrix", "Signal", "iMessage"].any({ k => k == g.kind }) {
         // A password over plain http is safe only inside this PC.
         let why = check_url(g.url, if g.kind == "Signal" { "" } else { g.secret })
         if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
     }
+    if g.kind == "ntfy" { for u in [g.url.clone(), g.more("inbox")] { let why = if u.is_empty() { "" } else { check_url(u, "topic") }; if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } } } }
     if g.kind == "Email" && !g.url.starts_with("smtps://") && !g.url.starts_with("smtp://") { fail Failed { msg: "the server must look like smtps://smtp.example.org:465. Nothing saved." } }
     g.find_chat(watch)?
-    g.send("hermes-blood is connected. Results of scheduled jobs will come here.", watch)?
-    save(gateway_path(home), std.json.encode(g))?
-    ui.tell("${ui.dim("sent a test message to ${g.kind}. Saved in ${gateway_path(home)} as plain text; hermes-blood gateway off removes it${if g.listens() { ". hermes-blood gateway run answers what you write there" } else { "" }}")}\n")
+    g.connect(ui, home, watch)?
+    // These can't be written to before hermes-blood gateway run has been answered there once, or runs.
+    let later = ["WhatsApp phone", "Teams bot", "Google Chat bot", "Photon", "Raft"].any({ k => k == g.kind })
+    if !later { g.send("hermes-blood is connected. Results of scheduled jobs will come here.", watch)? }
+    add_gateway(home, g)?
+    ui.tell("${ui.dim("${if later { "set up" } else { "sent a test message to" }} ${g.kind}. Saved in ${gateway_path(home)} as plain text; hermes-blood gateway off ${g.kind} removes it${if g.listens() { ". hermes-blood gateway run answers what you write there" } else { "" }}")}\n")
+    let at = g.door_hint()
+    if !at.is_empty() { ui.tell("$at\n") }
 }

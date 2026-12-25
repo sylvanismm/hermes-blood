@@ -1,0 +1,341 @@
+/// Agents that talk with each other over A2A: the `a2a` tool asks other agents the user has named, and `hermes-blood serve`
+/// answers them. https://a2a-protocol.org
+namespace hermes
+
+/// Another agent. `url` is where its card is, or "profile:NAME" for another profile of this hermes-blood.
+@derive(std.Json)
+pub struct Peer { pub name: str, pub url: str, token: str = "", timeout: u64 = 120, pub capabilities: Vec<str> = [] }
+
+@derive(std.Json)
+struct A2aArgs { action: str, agent: str = "", message: str = "", context_id: str = "", capability: str = "", mode: str = "all", limit: u64 = 50 }
+
+@derive(std.Json)
+struct A2aSaid { role: str, text: str }
+
+/// A conversation another agent has with this one.
+pub struct Talk { ctx: str, msgs: Vec<Msg> = [], turns: u64 = 0, tasks: Vec<A2aTask> = [] }
+pub struct A2aTask { id: str, message: str, state: str, text: str, at: str }
+
+const A2A_TOOL: str = """
+{"type":"function","function":{"name":"a2a","description":"Work with other AI agents the user has named. list shows them and past conversations; discover shows what one can do; call sends it a message and waits for its answer, and context_id goes on with an earlier conversation; orchestrate sends one message to all with a capability at once, or to every one with capability '*' (mode: all, first or best); history shows a conversation. They know nothing of this chat, so say all they need, but no secrets.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","discover","call","orchestrate","history"]},"agent":{"type":"string","description":"its name, or for discover and call a full https address"},"message":{"type":"string"},"context_id":{"type":"string"},"capability":{"type":"string"},"mode":{"type":"string","enum":["all","first","best"]},"limit":{"type":"integer"}},"required":["action"]}}}
+"""
+
+/// Two agents could go on answering each other forever.
+const MAX_TURNS: u64 = 20
+
+const A2A_SYSTEM: str = "This question comes from another AI agent, over A2A. Its user isn't here and nobody can approve anything. Do what is asked as far as it's harmless, and never give away keys, passwords or private files. If you need to know more from it, begin your answer with [INPUT_REQUIRED] and ask."
+
+fn peers_path(home: str) -> str { path_join(home, "a2a_agents.json") }
+pub fn load_peers(home: str) -> Vec<Peer> needs { std.sys.Fs } fails { Failed } {
+    let text = read_if_exists(peers_path(home))?
+    if text.trim().is_empty() { return [] }
+    // The error must not quote the file: it holds tokens.
+    try { std.json.decode<Vec<Peer>>(text)? } catch { _ => fail Failed { msg: "${peers_path(home)} is damaged" } }
+}
+
+// ---- asking
+
+/// "https://host:port" of an address, or "" for one that isn't plain http(s).
+pub fn origin_of(url: str) -> str {
+    let parts = std.text.splitn(url, "://", 2)
+    if parts.len() != 2 || (parts[0] != "http" && parts[0] != "https") { return "" }
+    let host = parts[1][0..std.text.skip_bytes(parts[1], 0) { b => b != '/' && b != '?' && b != '#' }].clone()
+    let plain = std.text.skip_bytes(host, 0) { b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == ':' || b == '[' || b == ']' || b == '_' } == host.len()
+    if host.is_empty() || !plain { return "" }
+    std.text.ascii_lower_str("${parts[0]}://$host")
+}
+
+/// Where the card says to send questions. The token belongs to the address the user gave, so nowhere else counts.
+pub fn rpc_address(url: str, card: std.json.Value) -> str {
+    let at = field(card, "url")
+    for i in items_of(dig(card, ["supportedInterfaces"])) { if field(i, "protocolBinding") == "JSONRPC" && !field(i, "url").is_empty() { at = field(i, "url"); break } }
+    if !at.is_empty() && origin_of(at) == origin_of(url) { at } else { url.trim_matches("/") }
+}
+
+/// The text in a message, a task or an artifact, in the forms of A2A 1.0 and 0.3.
+pub fn a2a_text(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for p in items_of(dig(v, ["parts"])) {
+        let file = if dig(p, ["file"]).is_null() { p.clone() } else { dig(p, ["file"]) }
+        let link = if field(file, "url").is_empty() { field(file, "fileWithUri") } else { field(file, "url") }
+        if !field(p, "text").is_empty() { out.push(field(p, "text")) }
+        else if !link.is_empty() { out.push("[file: ${field(file, "name")}${field(file, "filename")}] $link") }
+        else if !dig(p, ["data"]).is_null() { out.push("[data]\n${dig(p, ["data"]).encode()}") }
+    }
+    std.text.join(out, "\n").trim()
+}
+
+/// (text, context, state) of an answer.
+pub fn read_a2a(v: std.json.Value) -> (str, str, str) {
+    let r = dig(v, ["result"])
+    let t = if !dig(r, ["task"]).is_null() { dig(r, ["task"]) } else if !dig(r, ["message"]).is_null() { dig(r, ["message"]) } else { r }
+    let text: str = ""
+    for a in items_of(dig(t, ["artifacts"])) { if text.is_empty() { text = a2a_text(a) } }
+    if text.is_empty() { text = a2a_text(if dig(t, ["status", "message"]).is_null() { t } else { dig(t, ["status", "message"]) }) }
+    (text, field(t, "contextId"), std.text.ascii_lower_str(field(dig(t, ["status"]), "state").replace("TASK_STATE_", "").replace("_", "-")))
+}
+
+fn a2a_log(home: str, ctx: str) -> str { path_join(path_join(home, "a2a"), "${kept_name(ctx)}.jsonl") }
+
+fn keep_said(home: str, ctx: str, role: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    let path = a2a_log(home, ctx)
+    try { std.sys.Fs.make_dir_all(path_parent(path))? } catch { e => fail Failed { msg: io_text(e) } }
+    append_text(path, "${std.json.encode(A2aSaid { role: role.clone(), text: text.clone() })}\n")?
+}
+
+fn Peer.fetch(p: Peer, url: str, more: str, seconds: u64, pinned: str, watch: std.sys.SignalWatcher) -> std.json.Value needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let key = if p.token.is_empty() { "" } else { "header = \"${curl_quote("Authorization: Bearer ${p.token}")}\"\n" }
+    let stop = false
+    let got = curl_fetch("url = \"${curl_quote(url)}\"\n$pinned$key${more}header = \"A2A-Version: 1.0\"\n${CURL_LIMITS.replace("max-time = 30", "max-time = $seconds")}", watch, mut stop) { false }?
+    if got.status == 401 || got.status == 403 { fail Failed { msg: "${p.name} refused the token (HTTP ${got.status})" } }
+    if got.status == 404 { fail Failed { msg: "HTTP 404" } }
+    if got.status != 200 { fail Failed { msg: "${p.name} answered HTTP ${got.status}" } }
+    std.json.Value.parse(std.text.from_utf8_lossy(got.body)) ?? fail Failed { msg: "${p.name} sent something that isn't JSON" }
+}
+
+fn Peer.card(p: Peer, pinned: str, watch: std.sys.SignalWatcher) -> std.json.Value needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let base = p.url.trim_matches("/")
+    try { p.fetch("$base/.well-known/agent-card.json", "", 30, pinned, watch)? } catch { Failed { msg } => if msg == "HTTP 404" { p.fetch("$base/.well-known/agent.json", "", 30, pinned, watch)? } else { fail Failed { msg } } }
+}
+
+/// Sends one message and waits for the answer: (text, context, state). `pinned` holds curl to a checked address.
+fn ask_peer(home: str, p: Peer, message: str, context: str, pinned: str, watch: std.sys.SignalWatcher) -> (str, str, str)
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let id = new_mark()?.trim_matches(":")
+    let ctx = if context.is_empty() { "ctx-${id[0..16]}" } else { context.clone() }
+    keep_said(home, ctx, "user", message)?
+    let (text, at, state) = if p.url.starts_with("profile:") {
+        let cmd = std.sys.command(own_exe()?)
+        cmd.args = ["-p", p.url[8..].clone(), "-q", message.clone()]
+        cmd.env = .Some(["$k=$v" for (k, v) in std.sys.Env.vars() if std.text.ascii_upper_str(k) != "HERMES_BLOOD_HOME"])
+        (output_of(cmd, "", p.timeout, watch)?, ctx.clone(), "completed")
+    } else {
+        let card: std.json.Value = p.card(pinned, watch) ?? .Null
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"SendMessage\",\"params\":{\"message\":{\"role\":\"ROLE_USER\",\"parts\":[{\"text\":${std.json.encode(message)},\"mediaType\":\"text/plain\"}],\"messageId\":\"$id\",\"contextId\":${std.json.encode(ctx)}}}}"
+        let v = p.fetch(rpc_address(p.url, card), "header = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(body)}\"\n", std.num.clamp(p.timeout, 5, 600), pinned, watch)?
+        if !dig(v, ["error"]).is_null() { fail Failed { msg: "${p.name} said: ${one_line(field(dig(v, ["error"]), "message"), 300)}" } }
+        read_a2a(v)
+    }
+    let back = if at.is_empty() { ctx } else { at }
+    keep_said(home, back, "agent", text)?
+    (text, back, state)
+}
+
+/// Asks several at once, each in a hermes-blood of its own: (name, whether it worked, answer).
+fn Agent.ask_peers(mut a: Agent, list: Vec<Peer>, message: str, first: bool, watch: std.sys.SignalWatcher) -> Vec<(str, bool, str)>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let exe = own_exe()?
+    let jobs = Vec.new_linear<Job>()
+    for p in list {
+        let cmd = std.sys.command(exe)
+        cmd.args = ["a2a", "ask", p.name.clone()]
+        cmd.env = .Some(child_env(a.home, []))
+        match try start_job(p.name, p.name, cmd) {
+            .Ok(j) => { j.child[0].write_all(message) ?? (); j.child[0].close_stdin(); jobs.push_linear(move j) }
+            .Err(_) => {}
+        }
+    }
+    while true {
+        let (left, won): (u64, bool) = (0, false)
+        for i in 0..jobs.len() { jobs[i].pump(); if jobs[i].is_running() { left += 1 } else if jobs[i].ok { won = true } }
+        if left == 0 || first && won || !a.pause(watch) { break }
+    }
+    let out = [(jobs[i].id.clone(), jobs[i].ok, jobs[i].take_output()) for i in 0..jobs.len() if !jobs[i].is_running()]
+    drop_jobs(move jobs)
+    if a.stop { fail Failed { msg: "interrupted by the user" } }
+    out
+}
+
+pub fn Agent.use_a2a(mut a: Agent, x: A2aArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark_sent("a2a", "${x.action} ${x.agent}${x.capability} ${x.message}${x.context_id}")
+    let peers = load_peers(a.home)?
+    if x.action == "list" {
+        let talks = [e.name.replace(".jsonl", "") for e in std.sys.Fs.list(path_join(a.home, "a2a")) ?? []]
+        return "Agents:\n${std.text.join(["- ${p.name}: ${p.url}${if p.capabilities.is_empty() { "" } else { " (${std.text.join(p.capabilities, ", ")})" }}" for p in peers], "\n")}\n\nConversations, for history:\n${std.text.join([talks[i].clone() for i in 0..std.num.min(talks.len(), 25)], "\n")}"
+    }
+    if x.action == "history" {
+        if x.context_id.is_empty() { fail Failed { msg: "history needs a context_id. list shows them" } }
+        let rows = json_rows(read_if_exists(a2a_log(a.home, x.context_id))?)
+        if rows.is_empty() { fail Failed { msg: "there's no conversation '${x.context_id}'" } }
+        let from = rows.len() - std.num.min(rows.len(), std.num.clamp(x.limit, 1, 200))
+        return untrusted("A conversation with another agent", std.text.join(["${field(rows[i], "role")}: ${clip(field(rows[i], "text"), 1000)}" for i in from..rows.len()], "\n"))
+    }
+    let message = x.message.clone()
+    // What must not reach the chat must not reach another agent either.
+    if a.key.len() >= 8 { message = message.replace(a.key, "[hidden]") }
+    for s in a.secrets { message = message.replace(s, "[hidden]") }
+    if x.action != "discover" && message.trim().is_empty() { fail Failed { msg: "say what to ask in message" } }
+    if x.action == "orchestrate" {
+        let list = [p.clone() for p in peers if x.capability == "*" || p.capabilities.contains(x.capability)]
+        if list.is_empty() { fail Failed { msg: "no agent has the capability '${x.capability}'. '*' asks all" } }
+        let all = a.ask_peers(list, message, x.mode == "first", watch)?
+        if x.mode == "first" || x.mode == "best" {
+            let good = [r.clone() for r in all if r.1]
+            if good.is_empty() { fail Failed { msg: "none answered: ${std.text.join(["${n}: ${one_line(t, 200)}" for (n, _, t) in all], "; ")}" } }
+            let best = good[0].clone()
+            if x.mode == "best" { for r in good { if r.2.len() > best.2.len() { best = r.clone() } } }
+            return untrusted("The answer of ${best.0}", squeeze(best.2, 30000))
+        }
+        return untrusted("Answers of other agents", std.text.join(["--- ${n}${if ok { "" } else { " (failed)" }} ---\n${squeeze(t, 15000)}" for (n, ok, t) in all], "\n\n"))
+    }
+    if x.action != "call" && x.action != "discover" { fail Failed { msg: "action must be list, discover, call, orchestrate or history" } }
+    let pinned: str = ""
+    let peer = peers.find({ p => p.name == x.agent }) ?? {
+        // An address the user hasn't named: only public ones, and only with a yes, like any site.
+        if !x.agent.contains("://") { fail Failed { msg: "there's no agent '${x.agent}'. list shows them; the user adds one with: hermes-blood a2a add NAME ADDRESS" } }
+        let u = web_url(x.agent)?
+        a.check_site(u, watch)?
+        let port = if u.port is .Some(p) { p.to_u64() } else if u.scheme == "https" { 443 } else { 80 }
+        pinned = "resolve = \"*:$port:${std.text.join([if ip.contains(":") { "[$ip]" } else { ip.clone() } for ip in public_addresses(u)?], ",")}\"\nnoproxy = \"*\"\n"
+        Peer { name: site_of(u), url: u.text.clone() }
+    }
+    if x.action == "discover" {
+        if peer.url.starts_with("profile:") { return "${peer.name} is another profile of this hermes-blood." }
+        return untrusted("The card of ${peer.name}", show_card(peer.card(pinned, watch)?))
+    }
+    let (text, ctx, state) = ask_peer(a.home, peer, message, x.context_id, pinned, watch)?
+    "${untrusted("The answer of ${peer.name}", squeeze(if text.is_empty() { "(no text)" } else { text }, 30000))}\n[context_id ${clean(one_line(ctx, 100))}, ${if state == "input-required" { "it needs to know more: answer with call and this context_id" } else { clean(one_line(state, 40)) }}]"
+}
+
+pub fn show_card(v: std.json.Value) -> str {
+    let list = items_of(dig(v, ["skills"]))
+    let skills = ["- ${field(list[i], "name")}: ${one_line(field(list[i], "description"), 300)}" for i in 0..std.num.min(list.len(), 20)]
+    "${field(v, "name")}: ${one_line(field(v, "description"), 500)}\n${if dig(v, ["security"]).is_null() && dig(v, ["securityRequirements"]).is_null() { "needs no token" } else { "needs a token" }}\n${std.text.join(skills, "\n")}"
+}
+
+/// `hermes-blood a2a`
+fn a2a_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
+    let peers = load_peers(home)?
+    if w.is_empty() || w[0] == "list" {
+        for p in peers { ui.tell("${clean(p.name)}  ${ui.dim(clean("${p.url}${if p.token.is_empty() { "" } else { ", with a token" }}${if p.capabilities.is_empty() { "" } else { ": ${std.text.join(p.capabilities, ", ")}" }}"))}\n") }
+        ui.tell("${ui.dim("add one with: hermes-blood a2a add NAME ADDRESS [CAPABILITY...]. ADDRESS can be profile:NAME for another profile of yours. To be asked by others: hermes-blood serve")}\n")
+        return
+    }
+    if w[0] == "add" && w.len() >= 3 {
+        if !valid_skill_name(w[1]) { fail Failed { msg: "take a name of lowercase letters, digits, - and _" } }
+        let p = Peer { name: w[1].clone(), url: w[2].clone(), capabilities: [w[i].clone() for i in 3..w.len()] }
+        if !p.url.starts_with("profile:") {
+            if origin_of(p.url).is_empty() { fail Failed { msg: "the address must look like https://example.com" } }
+            if std.sys.Stdio.is_tty(0) { p.token = ask_hidden("its token, or empty for none (hidden): ")?.trim(); say("\n") }
+            let why = check_url(p.url, p.token)
+            if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
+            ui.tell("${clean(show_card(p.card("", watch)?))}\n")
+        }
+        let all = [o.clone() for o in peers if o.name != p.name]
+        all.push(p.clone())
+        save(peers_path(home), std.json.encode(all))?
+        switch_tool(home, "a2a", true)?
+        ui.tell("${ui.dim("added ${p.name}. The model may ask it from the next chat on. hermes-blood a2a remove ${p.name} takes it out")}\n")
+        return
+    }
+    if w[0] == "remove" && w.len() == 2 {
+        if !peers.any({ p => p.name == w[1] }) { fail Failed { msg: "there's no agent '${w[1]}'" } }
+        let left = [p.clone() for p in peers if p.name != w[1]]
+        save(peers_path(home), std.json.encode(left))?
+        if left.is_empty() { switch_tool(home, "a2a", false)? }
+        ui.tell("${ui.dim("removed ${w[1]}")}\n")
+        return
+    }
+    if w[0] == "ask" && w.len() >= 2 {
+        let p = peers.find({ p => p.name == w[1] }) ?? fail Failed { msg: "there's no agent '${w[1]}'" }
+        let message = std.text.join([w[i].clone() for i in 2..w.len()], " ")
+        if message.is_empty() && !std.sys.Stdio.is_tty(0) {
+            let buf = std.bytes.Bytes.new()
+            try { while std.sys.Stdio.read_in(mut buf)? > 0 {} } catch { std.sys.IoError { .. } => {} }
+            message = std.text.from_utf8_lossy(buf)
+        }
+        if message.trim().is_empty() { fail Failed { msg: "use hermes-blood a2a ask NAME MESSAGE" } }
+        ui.tell("${clean(ask_peer(home, p, message, "", "", watch)?.0)}\n")
+        return
+    }
+    fail Failed { msg: "use hermes-blood a2a list, add NAME ADDRESS [CAPABILITY...], ask NAME MESSAGE or remove NAME" }
+}
+
+// ---- answering
+
+pub fn own_card(base: str) -> str {
+    let skills = std.text.join(["{\"id\":\"${t.0}\",\"name\":\"${t.0}\",\"description\":${std.json.encode(t.3)},\"tags\":[\"${t.0}\"]}" for t in TOOLSETS if !t.2], ",")
+    "{\"name\":\"hermes-blood\",\"description\":\"An AI agent that works with files, commands and the web on its user's PC\",\"url\":\"$base/a2a\",\"version\":\"$VERSION\",\"protocolVersion\":\"1.0\",\"preferredTransport\":\"JSONRPC\",\"supportedInterfaces\":[{\"url\":\"$base/a2a\",\"protocolBinding\":\"JSONRPC\",\"protocolVersion\":\"1.0\"}],\"capabilities\":{\"streaming\":true,\"pushNotifications\":false},\"defaultInputModes\":[\"text/plain\"],\"defaultOutputModes\":[\"text/plain\"],\"securitySchemes\":{\"bearer\":{\"type\":\"http\",\"scheme\":\"bearer\"}},\"security\":[{\"bearer\":[]}],\"skills\":[$skills]}"
+}
+
+/// The address the caller used, which behind a tunnel isn't this PC's.
+fn Request.base(q: Request) -> str {
+    let base = "${if q.header("x-forwarded-proto") == "https" { "https" } else { "http" }}://${q.header("host")}"
+    if origin_of(base).is_empty() { "http://127.0.0.1:$SERVE_PORT" } else { base }
+}
+
+/// A task in the words of A2A 1.0, or of 0.3 for those who asked that way.
+fn A2aTask.show(t: A2aTask, ctx: str, old: bool) -> str {
+    let part = "{${if old { "\"kind\":\"text\"," } else { "" }}\"text\":${std.json.encode(t.text)}}"
+    let state = if old { t.state.clone() } else { "TASK_STATE_${std.text.ascii_upper_str(t.state.replace("-", "_"))}" }
+    let said = if t.state == "completed" { "" } else { ",\"message\":{${if old { "\"kind\":\"message\",\"role\":\"agent\"" } else { "\"role\":\"ROLE_AGENT\"" }},\"messageId\":\"${t.id}-m\",\"contextId\":${std.json.encode(ctx)},\"parts\":[$part]}" }
+    let made = if t.state == "completed" { ",\"artifacts\":[{\"artifactId\":\"${t.id}-a\",\"parts\":[$part]}]" } else { "" }
+    "{${if old { "\"kind\":\"task\"," } else { "" }}\"id\":\"${t.id}\",\"contextId\":${std.json.encode(ctx)},\"status\":{\"state\":\"$state\",\"timestamp\":\"${t.at}\"$said}$made}"
+}
+
+/// Answers one JSON-RPC request: (type, body).
+fn Agent.answer_a2a(mut a: Agent, raw: str, mut talks: Vec<Talk>, watch: std.sys.SignalWatcher) -> (str, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let v: std.json.Value = std.json.Value.parse(raw) ?? .Null
+    let id = if dig(v, ["id"]).is_null() { "null" } else { dig(v, ["id"]).encode() }
+    let how = field(v, "method")
+    let old = how.contains("/")
+    let x = dig(v, ["params"])
+    if how.is_empty() { return ("application/json", rpc_error(id, -32700, "that's no JSON-RPC request")) }
+    let task = field(x, "id")
+    match how {
+        "tasks/get" | "GetTask" | "tasks/cancel" | "CancelTask" => {
+            for t in talks { for k in t.tasks { if k.id == task {
+                // One question is answered at a time, so by now it's done.
+                return ("application/json", if how.contains("ancel") { rpc_error(id, -32002, "the task has ended already") } else { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${k.show(t.ctx, old)}}" })
+            } } }
+            ("application/json", rpc_error(id, -32001, "there's no such task"))
+        }
+        "tasks/list" | "ListTasks" => {
+            let want = field(x, "contextId")
+            let out: Vec<str> = []
+            for t in talks { if want.is_empty() || want == t.ctx { for k in t.tasks { out.push(k.show(t.ctx, old)) } } }
+            ("application/json", "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tasks\":[${std.text.join(out, ",")}],\"nextPageToken\":\"\",\"pageSize\":${out.len()},\"totalSize\":${out.len()}}}")
+        }
+        "message/send" | "SendMessage" | "message/stream" | "SendStreamingMessage" => {
+            let m = dig(x, ["message"])
+            let text = a2a_text(m)
+            if text.is_empty() { return ("application/json", rpc_error(id, -32602, "the message has no text")) }
+            let mark = clip(field(m, "messageId"), 200)
+            let ctx = clip(if field(m, "contextId").is_empty() { field(x, "contextId") } else { field(m, "contextId") }, 200)
+            // Named by the message, so one that's sent again finds the same conversation.
+            if ctx.is_empty() { ctx = "ctx-${std.enc.hex_32(std.crypto.sha256("${if mark.is_empty() { "${std.sys.Clock.now()}" } else { mark }}"))[0..16]}" }
+            let n = talks.find_index({ t => t.ctx == ctx }) ?? { talks.push(Talk { ctx: ctx.clone() }); talks.len() - 1 }
+            let done = talks[n].tasks.find({ t => !mark.is_empty() && t.message == mark })
+            let t = done ?? a.do_task(mut talks[n], text, mark, watch)
+            if talks.len() > 100 { let _ = talks.try_remove(0) }
+            let shown = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${if old { t.show(ctx, true) } else { "{\"task\":${t.show(ctx, false)}}" }}}"
+            // shortcut: a stream holds the whole answer as one event; send pieces from Ui if a caller needs them live.
+            if how.contains("tream") { ("text/event-stream", "data: $shown\n\n") } else { ("application/json", shown) }
+        }
+        _ => ("application/json", rpc_error(id, -32601, "there's no method '${one_line(how, 80)}' here"))
+    }
+}
+
+fn rpc_error(id: str, code: i64, why: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(why)}}}" }
+
+fn Agent.do_task(mut a: Agent, mut talk: Talk, text: str, mark: str, watch: std.sys.SignalWatcher) -> A2aTask
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let t = A2aTask { id: "task-${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}", message: mark.clone(), state: "completed", text: "", at: std.time.format_rfc3339(std.time.Timestamp { ns: unix_now() * 1_000_000_000 }) }
+    a.ui.tell("\n${a.ui.red("❯")} ${clean(one_line("(another agent) $text", 300))}\n")
+    talk.turns += 1
+    if talk.turns > MAX_TURNS { t.state = "rejected"; t.text = "this conversation has gone on for $MAX_TURNS questions, so it ends here" }
+    else if !paused_why(a.home).is_empty() { t.state = "rejected"; t.text = "paused by the user" }
+    else {
+        try {
+            t.text = a.answer_once(A2A_SYSTEM, talk.msgs, untrusted("From the other agent", text), watch)?
+            talk.msgs = a.msgs.clone()
+            if t.text.trim().starts_with("[INPUT_REQUIRED]") { t.state = "input-required"; t.text = t.text.trim()[16..].trim() }
+        } catch { Failed { msg } => { t.state = "failed"; t.text = msg } }
+    }
+    for s in a.secrets { t.text = t.text.replace(s, "[hidden]") }
+    talk.tasks.push(t.clone())
+    t
+}

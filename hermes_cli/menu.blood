@@ -2,7 +2,7 @@
 namespace hermes
 
 /// (group, name, what it does, how it's used). The words are the original's where the command does the same.
-const COMMANDS: [(str, str, str, str); 84] = [
+const COMMANDS: [(str, str, str, str); 87] = [
     ("Session", "new", "Start a new session (fresh session ID + history)", ""),
     ("Session", "clear", "Clear screen", ""),
     ("Session", "redraw", "Force a full UI repaint (recovers from terminal drift)", ""),
@@ -64,6 +64,9 @@ const COMMANDS: [(str, str, str, str); 84] = [
     ("Configuration", "verbose", "Cycle tool progress display", "[off|new|all]"),
     ("Configuration", "yolo", "Toggle YOLO mode (skip dangerous command approvals)", ""),
     ("Configuration", "approvals", "Show or set the persistent dangerous-command approval mode", "[manual|smart|off]"),
+    ("Configuration", "sandbox", "Where commands run: here, in a container, over SSH or in the cloud", "[docker | ssh <user@host> | modal | daytona | vercel | off | check]"),
+    ("Configuration", "gateway", "Show or set up your chat apps", "[set <app> | home <app> | off]"),
+    ("Configuration", "a2a", "Other agents to work with", "[list | add <name> <address> | ask <name> <message> | remove <name>]"),
     ("Configuration", "reasoning", "Manage reasoning effort", "[default|none|minimal|low|medium|high|xhigh|max]"),
     ("Configuration", "fast", "Ask the provider for its faster service", "[on|off]"),
     ("Configuration", "skin", "Show or change the display skin/theme", "[name]"),

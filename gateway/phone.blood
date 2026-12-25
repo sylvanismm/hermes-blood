@@ -18,11 +18,13 @@ const FILE_MARK: str = "\u{1}file\u{1}"
 fn Phone.poll(mut p: Phone, home: str, seconds: u64, watch: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if p.g.kind != "Telegram" {
+        let room = p.g.more("room")
         let (list, mark) = p.g.news(p.mark, seconds, watch)?
         p.mark = mark
+        if p.g.more("room") != room { keep_room(home, p.g) ?? () }
         for t in list { p.queue.push(t.clone()) }
-        // Matrix and Signal wait by themselves. The others are looked at every 3 seconds.
-        if list.is_empty() && seconds > 0 && p.g.kind != "Matrix" && p.g.kind != "Signal" && !wait_seconds(3, watch) { fail Failed { msg: "interrupted" } }
+        let rest = p.g.rest_seconds()
+        if list.is_empty() && seconds > 0 && rest > 0 && !wait_seconds(rest, watch) { fail Failed { msg: "interrupted" } }
         return
     }
     let next = if p.mark.is_empty() { "-1" } else { p.mark.clone() }
@@ -121,7 +123,7 @@ pub fn Agent.ask_phone(mut a: Agent, question: str, watch: std.sys.SignalWatcher
 fn Agent.hear_phone(mut a: Agent, watch: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     let .Some(p) = a.phone.clone() else { return false }
     // A look costs a request, so not at every quick step.
-    if std.sys.Clock.now() < a.heard_at + 4_000_000_000 { return false }
+    if std.sys.Clock.now() < a.heard_at + std.num.max(p.g.rest_seconds(), 4) * 1_000_000_000 { return false }
     a.heard_at = std.sys.Clock.now()
     let old = p.queue.len()
     p.poll(a.home, 0, watch) ?? ()
@@ -186,8 +188,11 @@ fn Agent.phone_file(mut a: Agent, item: str, watch: std.sys.SignalWatcher) -> st
 }
 
 /// Sends an answer. A line `MEDIA:PATH` in it stands for a file.
-fn Agent.phone_send(mut a: Agent, g: Gateway, reply: str, watch: std.sys.SignalWatcher)
+fn Agent.phone_send(mut a: Agent, reply: str, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    // As it is now: where to answer is only known once the user has written.
+    let .Some(p) = a.phone.clone() else { return }
+    let g = p.g
     let (words, files): (Vec<str>, Vec<str>) = ([], [])
     for l in reply.split("\n") { if l.trim().starts_with("MEDIA:") { files.push(l.trim()[6..].trim().trim_matches("\"`")) } else { words.push(l.clone()) } }
     let text = std.text.join(words, "\n").trim()
@@ -199,16 +204,33 @@ fn Agent.phone_send(mut a: Agent, g: Gateway, reply: str, watch: std.sys.SignalW
 }
 
 /// Answers messages until Ctrl+C.
-pub fn Agent.serve(mut a: Agent, g: Gateway, watch: std.sys.SignalWatcher)
+pub fn Agent.serve(mut a: Agent, given: Gateway, watch: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let g = given.clone()
+    a.start_helpers(mut g)?
+    defer drop_jobs(std.mem.replace(mut a.helpers, Vec.new_linear<Job>()))
+    // Raft carries no messages, so nobody could say yes there.
+    if g.kind == "Raft" { a.can_ask = false }
     // What piled up while nobody listened is dropped: it may be long out of date.
     let p = Phone { g: g.clone(), queue: [] }
-    p.poll(a.home, 0, watch)?
+    let tries: u64 = 0
+    while true {
+        // A bridge takes a while to log in.
+        let why = try { g.check_bridge(watch)?; p.poll(a.home, 0, watch)?; "" } catch { Failed { msg } => msg }
+        if why.is_empty() { break }
+        tries += 1
+        let lost = a.lost_helper()
+        if a.helpers.is_empty() || !lost.is_empty() || tries > 40 { fail Failed { msg: if lost.is_empty() { why } else { lost } } }
+        if !wait_seconds(1, watch) { return }
+    }
     p.queue = []
     a.phone = .Some(p)
     if g.kind == "Telegram" || g.kind == "Discord bot" { a.system.push("\n\nThis chat is held in ${g.kind}. To send the user a file, write a line of its own: MEDIA: and the file's full path.") }
     a.ui.tell("${a.ui.red("hermes-blood")} ${a.ui.dim("answers in your ${clean(g.kind)} chat, in ${clean(a.cwd)}. Ctrl+C ends it")}\n")
-    g.send("hermes-blood is listening. It works in ${a.cwd} on your PC. /help says what you can do here.", watch)?
+    try { g.send("hermes-blood is listening. It works in ${a.cwd} on your PC. /help says what you can do here.", watch)? } catch { Failed { msg } => {
+        // Some can only be written to once the user has.
+        if ["Teams bot", "Google Chat bot", "IRC", "Photon"].any({ k => k == g.kind }) { a.ui.tell("${a.ui.dim(msg)}\n") } else { fail Failed { msg } }
+    } }
     let broken = false
     while true {
         let .Some(p) = a.phone.clone() else { return }
@@ -219,7 +241,18 @@ pub fn Agent.serve(mut a: Agent, g: Gateway, watch: std.sys.SignalWatcher)
                 broken = true
                 if !wait_seconds(10, watch) { return }
             } }
+            let trouble = p.g.extra.remove("trouble") ?? ""
+            let waiting = p.queue.clone()
             a.phone = .Some(p)
+            if !trouble.is_empty() { say_error(a.ui, "${g.kind}: $trouble") }
+            let lost = a.lost_helper()
+            if !lost.is_empty() {
+                say_error(a.ui, "$lost. Starting it again")
+                if !wait_seconds(10, watch) { return }
+                let again = g.clone()
+                a.start_helpers(mut again)?
+                a.phone = .Some(Phone { g: again, mark: "0", queue: waiting })
+            }
             continue
         }
         let text = p.queue[0].clone()
@@ -234,6 +267,6 @@ pub fn Agent.serve(mut a: Agent, g: Gateway, watch: std.sys.SignalWatcher)
             else if text.starts_with(FILE_MARK) { a.phone_turn(a.phone_file(text, watch)?, watch) }
             else { a.phone_turn(text, watch) }
         } catch { Failed { msg } => { log_error(a.home, msg); say_error(a.ui, msg); "That didn't work: $msg" } }
-        try { a.phone_send(g, reply, watch)? } catch { Failed { msg } => say_error(a.ui, "couldn't send the reply: $msg") }
+        try { a.phone_send(reply, watch)? } catch { Failed { msg } => say_error(a.ui, "couldn't send the reply: $msg") }
     }
 }

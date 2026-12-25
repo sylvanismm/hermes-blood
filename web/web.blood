@@ -102,13 +102,14 @@ fn Agent.fetch(mut a: Agent, config: str, watch: std.sys.SignalWatcher) -> Fetch
     got?
 }
 
+/// `config` says itself how long it may take.
 /// `stop` is set when the user pressed Ctrl+C, or `wait`, asked all along, returned true.
 pub fn curl_fetch(config: str, watch: std.sys.SignalWatcher, mut stop: bool, wait: || -> bool) -> Fetched
     needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let cmd = std.sys.command(system32("curl.exe"))
     cmd.args = ["-q", "-s", "-N", "-K", "-"]
     let got = std.bytes.Bytes.new()
-    let end = try { run_watched(cmd, config, 40, watch) { bytes => if got.len() < 6_000_000 { got.push_bytes(bytes) }; wait() }? } catch { e => fail Failed { msg: "couldn't run curl.exe: ${io_text(e)}" } }
+    let end = try { run_watched(cmd, config, 700, watch) { bytes => if got.len() < 6_000_000 { got.push_bytes(bytes) }; wait() }? } catch { e => fail Failed { msg: "couldn't run curl.exe: ${io_text(e)}" } }
     if end is .Interrupted { stop = true; fail Failed { msg: "interrupted by the user" } }
     let .Exited { code, .. } = end else { fail Failed { msg: "the site took too long" } }
     // curl's own lines come last, and none of them can hold a line break.

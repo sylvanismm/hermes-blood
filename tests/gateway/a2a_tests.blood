@@ -1,0 +1,25 @@
+namespace hermes
+
+test "a token goes only where the user sent it" {
+    let card = json("{\"supportedInterfaces\":[{\"url\":\"https://a.org/grpc\",\"protocolBinding\":\"GRPC\"},{\"url\":\"https://a.org/rpc\",\"protocolBinding\":\"JSONRPC\"}]}")
+    assert rpc_address("https://a.org/", card) == "https://a.org/rpc" && rpc_address("https://a.org", json("{\"url\":\"https://A.org/old\"}")) == "https://A.org/old"
+    for bad in ["https://evil.org/rpc", "http://a.org/rpc", "https://a.org:444/rpc", "https://a.org@evil.org/", "https://a.org\\\\@evil.org/", "file:///a.org", "https://a.org.evil.org/"] { assert rpc_address("https://a.org/", json("{\"url\":\"$bad\"}")) == "https://a.org" }
+    assert rpc_address("http://127.0.0.1:9900", json("null")) == "http://127.0.0.1:9900" && origin_of("https://") == "" && origin_of("HTTPS://a") == "" && origin_of("https://A:1/x") == "https://a:1"
+}
+
+test "answers of both versions are read" {
+    assert read_a2a(json("{\"result\":{\"task\":{\"id\":\"t\",\"contextId\":\"c\",\"status\":{\"state\":\"TASK_STATE_COMPLETED\"},\"artifacts\":[{\"parts\":[{\"text\":\"done\"},{\"text\":\"twice\"}]}]}}}")) == ("done\ntwice", "c", "completed")
+    assert read_a2a(json("{\"result\":{\"kind\":\"task\",\"contextId\":\"c\",\"status\":{\"state\":\"input-required\",\"message\":{\"parts\":[{\"kind\":\"text\",\"text\":\"which?\"}]}}}}")) == ("which?", "c", "input-required")
+    assert read_a2a(json("{\"result\":{\"message\":{\"contextId\":\"c\",\"parts\":[{\"text\":\"hi\"}]}}}")) == ("hi", "c", "")
+    assert a2a_text(json("{\"parts\":[{\"url\":\"https://f.org/a\",\"filename\":\"a\"},{\"file\":{\"name\":\"b\",\"fileWithUri\":\"https://f.org/b\"}},{\"data\":{\"n\":1}},{\"text\":7},3]}")) == "[file: a] https://f.org/a\n[file: b] https://f.org/b\n[data]\n{\"n\":1}"
+}
+
+test "a task is told in the words of the version that asked" {
+    let t = A2aTask { id: "t1", message: "m", state: "completed", text: "a \"b\"", at: "2026-01-01T00:00:00Z" }
+    let (new, old) = (json(t.show("c", false)), json(t.show("c", true)))
+    assert field(dig(new, ["status"]), "state") == "TASK_STATE_COMPLETED" && dig(new, ["kind"]).is_null() && read_a2a(json("{\"result\":{\"task\":${t.show("c", false)}}}")) == ("a \"b\"", "c", "completed")
+    assert field(old, "kind") == "task" && field(dig(old, ["status"]), "state") == "completed" && read_a2a(json("{\"result\":${t.show("c", true)}}")).0 == "a \"b\""
+    t.state = "input-required"
+    assert field(dig(json(t.show("c", false)), ["status"]), "state") == "TASK_STATE_INPUT_REQUIRED" && read_a2a(json("{\"result\":${t.show("c", true)}}")) == ("a \"b\"", "c", "input-required")
+    assert field(json(own_card("https://x.org")), "url") == "https://x.org/a2a" && items_of(dig(json(own_card("https://x.org")), ["skills"])).len() > 5
+}

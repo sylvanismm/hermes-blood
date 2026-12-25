@@ -16,5 +16,8 @@ test "a kept tail never starts on a tool result" {
     assert tail_start(msgs, 100000) == 0
     assert tail_start([msgs[0].clone(), msgs[1].clone(), msgs[2].clone()], 1) == 1
     assert repair(msgs).len() == 4
-    assert repair([msgs[0].clone(), msgs[1].clone()]).len() == 1
+    // Cut off by a crash: the call stays, with a note in place of its answer. An answer that came late goes.
+    let cut = repair([msgs[0].clone(), call.clone(), Msg.text("user", "go on"), msgs[2].clone()])
+    assert cut.len() == 4 && cut[2].tool_call_id == "c" && cut[2].content.contains("ended before") && cut[3].content == "go on"
+    assert repair(cut) == cut
 }

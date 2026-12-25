@@ -50,32 +50,32 @@ fn find_python(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Failed
     std.sys.which("python", .BinaryOnly) ?? fail Failed { msg: "Python isn't installed, or not on the PATH. Get it from python.org" }
 }
 
-/// The environment without what looks like a secret.
-fn plain_env() -> Vec<str> needs { std.sys.Env } {
-    let hidden = env_secrets()
-    ["$k=$v" for (k, v) in std.sys.Env.vars() if !hidden.contains(v)]
-}
-
 pub fn Agent.run_code(mut a: Agent, x: CodeArgs, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if x.code.trim().is_empty() { fail Failed { msg: "the code is empty" } }
     a.marks("execute_code", "${count_lines(x.code)} lines of Python", x.code.trim().split("\n")[0])
-    let python = find_python(a.cwd)?
+    let far = a.far.clone()
+    let apart = far is .Some(f) && f.p.is_apart()
+    if far is .Some(f) && f.p.is_cloud() { return a.cloud_code(x.code, watch)? }
+    let python = if far is .None { find_python(a.cwd)? } else { "" }
     let grant = "python\n${a.cwd}\n${x.code}"
-    if !a.grants.commands.contains(grant) {
+    if !apart && !a.grants.commands.contains(grant) {
         if a.approve_or_always("  run this Python script\n  ${x.code.trim_end().replace("\n", "\n  ")}", "this exact script", watch)? { a.grants.commands.push(grant) }
     }
     let mark = new_mark()?
     let cmd = std.sys.command(python)
+    let far_id = ""
     cmd.args = ["-u", "-X", "utf8", "-c", CODE_START.trim()]
     cmd.cwd = a.cwd.clone()
-    cmd.env = .Some(plain_env())
+    cmd.env = .Some(plain_env(a.cfg.env_passthrough))
+    if far is .Some(_) { let (c, id) = a.far_python(CODE_START.trim(), watch)?; cmd = c; far_id = id }
     let c = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false })? } catch { e => fail Failed { msg: "couldn't start Python: ${io_text(e)}" } }
     let out = std.bytes.Bytes.new()
     let tools = std.json.encode([t.clone() for t in CODE_TOOLS])
     let start = "{\"mark\":${std.json.encode(mark)},\"tools\":$tools,\"code\":${std.json.encode(x.code)}}\n"
     let how = try { a.drive_code(mut c, start, mark, watch, mut out)? } catch { Failed { msg } => { c.abort(); a.live.wipe(); fail Failed { msg } } }
     c.abort()
+    if a.far is .Some(f) && !how.starts_with("exit code") { f.end_job(far_id, watch) }
     a.live.wipe()
     let text = squeeze(std.text.from_utf8_lossy(out).replace("\r\n", "\n").trim(), 50000)
     a.note("$how, ${count_lines(text)} lines of output")

@@ -40,6 +40,17 @@ pub fn append_messages(home: str, id: str, msgs: Vec<Msg>, from: u64) needs { st
     } catch { e => fail Failed { msg: io_text(e) } }
 }
 
+/// Takes `last` out of a session's file again, unless something else has been written after it.
+pub fn unsave_last(home: str, id: str, last: Msg) needs { std.sys.Fs } fails { Failed } {
+    let path = session_path(home, id)
+    let text = read_if_exists(path)?
+    let line = "${std.json.encode(last)}\n"
+    if !text.ends_with(line) { return }
+    let left = text[0..text.len() - line.len()]
+    if !left.trim().is_empty() { save(path, left)?; return }
+    try { std.sys.Fs.remove(path)? } catch { e => fail Failed { msg: io_text(e) } }
+}
+
 fn ends_with_newline(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { return true }
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?

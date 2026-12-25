@@ -1,0 +1,354 @@
+[
+{
+"text": "abc",
+"old": "",
+"new": "x",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "abc",
+"old": "abc",
+"new": "abc",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "line1\nline2\nline3",
+"old": "line1\nline2",
+"new": "replaced",
+"all": false,
+"out": "replaced\nline3",
+"how": "exact"
+},
+{
+"text": "hello world",
+"old": "hello",
+"new": "hi",
+"all": false,
+"out": "hi world",
+"how": "exact"
+},
+{
+"text": "alpha\n   \nbeta\n",
+"old": "   ",
+"new": "XXX",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "foo   bar baz",
+"old": "foo bar",
+"new": "XY",
+"all": false,
+"out": "XY baz",
+"how": "whitespace_normalized"
+},
+{
+"text": "result = compute(a,  b) + tail",
+"old": "compute(a, b)",
+"new": "compute(a, b, c)",
+"all": false,
+"out": "result = compute(a, b, c) + tail",
+"how": "whitespace_normalized"
+},
+{
+"text": "def  foo(  x,  y  ):",
+"old": "def foo( x, y ):",
+"new": "def bar(x, y):",
+"all": false,
+"out": "def bar(x, y):",
+"how": "whitespace_normalized"
+},
+{
+"text": "a = foo   + bar",
+"old": "foo +",
+"new": "XY",
+"all": false,
+"out": "a = XY bar",
+"how": "whitespace_normalized"
+},
+{
+"text": "- Keep the original\n    sentence intact.\n\n- Keep the\r\n\toriginal sentence intact.  tail\n",
+"old": "Keep the original sentence intact.",
+"new": "Updated.",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "- Keep the original\n    sentence intact.\n\n- Keep the\r\n\toriginal sentence intact.  tail\n",
+"old": "Keep the original sentence intact.",
+"new": "Updated.",
+"all": true,
+"out": "- Updated.\n\n- Updated.  tail\n",
+"how": "whitespace_collapsed"
+},
+{
+"text": "    def foo():\n        pass",
+"old": "def foo():\n    pass",
+"new": "def bar():\n    return 1",
+"all": false,
+"out": "    def bar():\n        return 1",
+"how": "line_trimmed"
+},
+{
+"text": "    a = 1\n    b = 2\n",
+"old": "a = 1\nb = 2",
+"new": "a = 1\n\nb = 99",
+"all": false,
+"out": "    a = 1\n\n    b = 99\n",
+"how": "line_trimmed"
+},
+{
+"text": "class Calculator:\n    def add(self, a, b):\n        result = a + b\n        return result\n",
+"old": "result = a + b\nreturn result",
+"new": "result = a + b\nresult *= 2\nreturn result",
+"all": false,
+"out": "class Calculator:\n    def add(self, a, b):\n        result = a + b\n        result *= 2\n        return result\n",
+"how": "line_trimmed"
+},
+{
+"text": "aaa bbb aaa",
+"old": "aaa",
+"new": "ccc",
+"all": true,
+"out": "ccc bbb ccc",
+"how": "exact"
+},
+{
+"text": "aaa bbb aaa",
+"old": "aaa",
+"new": "ccc",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "aaaa",
+"old": "aa",
+"new": "b",
+"all": true,
+"out": "bb",
+"how": "exact"
+},
+{
+"text": "aaa",
+"old": "a",
+"new": "b",
+"all": true,
+"out": "bbb",
+"how": "exact"
+},
+{
+"text": "prefix aaaa suffix",
+"old": "aa",
+"new": "b",
+"all": true,
+"out": "prefix bb suffix",
+"how": "exact"
+},
+{
+"text": "aaaa",
+"old": "aa",
+"new": "b",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "Price ‘old’—ready\nPrice 'old'—ready\n",
+"old": "Price 'old'--ready",
+"new": "Price 'new'--ready",
+"all": true,
+"out": "Price ‘new’—ready\nPrice 'new'—ready\n",
+"how": "unicode_normalized"
+},
+{
+"text": "Wait for it…and done",
+"old": "Wait for it...and done",
+"new": "Wait for it...then done",
+"all": false,
+"out": "Wait for it…then done",
+"how": "unicode_normalized"
+},
+{
+"text": "return value—fallback",
+"old": "return value--fallback",
+"new": "return value or fallback",
+"all": false,
+"out": "return value or fallback",
+"how": "unicode_normalized"
+},
+{
+"text": "value = x—y\n",
+"old": "value = x--y",
+"new": "value = x-@-y",
+"all": false,
+"out": "value = x—@—y\n",
+"how": "unicode_normalized"
+},
+{
+"text": "a…b\n",
+"old": "a...b",
+"new": "a..X.b",
+"all": false,
+"out": "a…X…b\n",
+"how": "unicode_normalized"
+},
+{
+"text": "Line 1 — with dash\nLine 2 “quoted” text\nLine 3 plain",
+"old": "Line 1 -- with dash\nLine 2 \"quoted\" text\nLine 3 plain",
+"new": "Line 1 -- with dash\nLine 2 \"quoted\" text\nLine 3 changed",
+"all": false,
+"out": "Line 1 — with dash\nLine 2 “quoted” text\nLine 3 changed",
+"how": "unicode_normalized"
+},
+{
+"text": "標題　第一章\nbody text\n",
+"old": "標題 第一章",
+"new": "標題 第二章",
+"all": false,
+"out": "標題　第二章\nbody text\n",
+"how": "unicode_normalized"
+},
+{
+"text": "offset = value − 1\nprint(offset)\n",
+"old": "offset = value - 1",
+"new": "offset = delta - 1",
+"all": false,
+"out": "offset = delta − 1\nprint(offset)\n",
+"how": "unicode_normalized"
+},
+{
+"text": "class Foo:\n    completely = 'unrelated'\n    content = 'here'\n    nothing = 'in common'\n    pass\n",
+"old": "class Foo:\n    x = 1\n    y = 2\n    z = 3\n    pass",
+"new": "replaced",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "def foo():\n    x = 1\n    y = 2\n    return x + y\n",
+"old": "def foo():\n    x = 1\n    y = 9\n    return x + y",
+"new": "def foo():\n    return 0\n",
+"all": false,
+"out": "def foo():\n    return 0\n\n",
+"how": "block_anchor"
+},
+{
+"text": "hello \\'world\\'",
+"old": "hello \\'world\\'",
+"new": "hello \\'there\\'",
+"all": false,
+"out": "hello \\'there\\'",
+"how": "exact"
+},
+{
+"text": "line\n  x = \\'a\\'\nline",
+"old": "line\n  x = \\'a\\'\nline",
+"new": "line\n  x = \\'b\\'\nline",
+"all": false,
+"out": "line\n  x = \\'b\\'\nline",
+"how": "exact"
+},
+{
+"text": "line\n    x = 1\nline",
+"old": "line\n  x = \\'a\\'\nline",
+"new": "line\n  x = \\'b\\'\nline",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "line\n    x = 1\nline",
+"old": "line\n  x = \\\"a\\\"\nline",
+"new": "line\n  x = \\\"b\\\"\nline",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "def greet():\n    message = build_greeting_message(\"hi\\n\")\n    return message\n",
+"old": "def greet():\\n    message = build_greeting_message(\"hi\\n\")\n    return message",
+"new": "def greet():\\n    message = build_greeting_message(\"hello\\n\")\n    return message",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "x = 1\ny = 2\n\nx = 1\ny = 2\n",
+"old": "x = 1\\ny = 2",
+"new": "x = 1\\ny = 3",
+"all": true,
+"out": null,
+"how": null
+},
+{
+"text": "def greet():\n    print(\"hi\")\n",
+"old": "def greet():\\n    print(\"hi\")",
+"new": "def greet():\\n    print(\"hello\")",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "line1\r\nline2\r\n",
+"old": "line1\\r\nline2\\r\n",
+"new": "replaced\\r\n",
+"all": false,
+"out": "replaced\r\n",
+"how": "escape_normalized"
+},
+{
+"text": "sep = \"\\t\"\n",
+"old": "sep = \"\\t\"\n",
+"new": "sep = \"\\tab\"\n",
+"all": false,
+"out": "sep = \"\\tab\"\n",
+"how": "exact"
+},
+{
+"text": "line1\nline2\n",
+"old": "line1\nline2",
+"new": "alpha\\nbeta",
+"all": false,
+"out": "alpha\\nbeta\n",
+"how": "exact"
+},
+{
+"text": "def hello():\n\tprint(\"before\")\n",
+"old": "def hello():\n\\tprint(\"before\")\n",
+"new": "def hello():\n\\tprint(\"after\")\n",
+"all": false,
+"out": "def hello():\n\tprint(\"after\")\n",
+"how": "escape_normalized"
+},
+{
+"text": "alpha one\nbeta two\ngamma three\n",
+"old": "alpha one\nbeta 2\ngamma three",
+"new": "alpha one\nbeta TWO\ngamma three",
+"all": false,
+"out": "alpha one\nbeta TWO\ngamma three\n",
+"how": "block_anchor"
+},
+{
+"text": "config_value = 100\nthreshold = 200\n",
+"old": "config_value = 999\ntotally_unrelated_line_here",
+"new": "config_value = 42\ntotally_unrelated_line_here",
+"all": false,
+"out": null,
+"how": null
+},
+{
+"text": "aX\nbY\naX\nbY\naX\nbY\n",
+"old": "aX\nbZ",
+"new": "QQ\nRR",
+"all": true,
+"out": null,
+"how": null
+}
+]

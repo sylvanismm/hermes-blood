@@ -119,3 +119,12 @@ test "search answers from each service" {
 test "the web tools' list is valid JSON" {
     assert std.json.Value.parse("[${WEB_TOOLS.trim()}]")?.len() == 2
 }
+
+// From the original's address tests: other ways to write this PC, a cloud's metadata service or a hidden sign-in.
+test "disguised addresses are refused" {
+    for u in ["http://169.254.169.254。/", "http://169.254.169.254．/latest/meta-data/", "http://169.254.169.254｡/", "http://169。254。169。254/", "http://１６９.254.169.254。/", "http://%31%36%39.254.169.254/",
+        "http://%6c%6f%63%61%6c%68%6f%73%74/", "http://exa%20mple.com/", "http://169.254.169.254\u{1}", "http://127.0.0.1:8080\\@1.1.1.1", "http://[fe80::1%eth0]/", "http://[::ffff:169.254.169.254]/", "http://user:pass@localhost:80/",
+        "https://alice:hunter2@example.com/", "http://localhost:{port}/", "http://{host}:8080/", "http://%s/", "http://0x7f000001/", "http://0177.0.0.1/", "http://127.1/", "file:///C:/Windows/win.ini", "ftp://example.com/"] {
+        assert (try web_url(u)) is .Err(_)
+    }
+}

@@ -224,10 +224,16 @@ pub fn Agent.toggle_yolo(mut a: Agent) needs { std.sys.Stdio } {
     a.ui.tell("${if a.yolo { a.ui.red("yolo: commands, sites and files are used without asking in this chat. Secrets, .git, hermes-blood's own folder, scheduled jobs and commands that could wreck the PC still ask. /yolo again turns it off") } else { a.ui.dim("asking again") }}\n")
 }
 
+/// What deletes, in PowerShell, cmd and Python, and folders whose loss would hurt. Both anywhere in a command are enough,
+/// since the folder may come first, as in `ls C:\ | rm`, or through a variable.
+const DELETES: str = r#"(?i)(?:^|[^\w.-])(?:remove-item|ri|rm|rd|rmdir|del|erase|clear-content)(?:$|[^\w.-])|::delete\w*\b|\.delete\(|\brmtree\b|\bos\.(?:remove|unlink|rmdir)\b|\.unlink\(|\brobocopy\b.*/(?:mir|purge)\b"#
+const BROAD_PLACE: str = r#"(?i)(?:^|[\s"'(=,])(?:(?:[a-z]:|~|\$home|\$\{?env:\w+\}?|%\w+%|[a-z]:[\\/]+users[\\/]+[^\s;|\\/"']+)(?:[\\/]+(?:documents|desktop|downloads|pictures|videos|music|onedrive|appdata))?|[\\/]|[a-z]:[\\/]+(?:windows|users|programdata|program files)[^;|\\/"']*(?:[\\/]+[^\s;|\\/"']+)?|\.\.(?:[\\/]+\.\.)*)[\\/]*\*?(?:\.\*)?["']?(?:$|[\s;|),}])|getfolderpath|\bpath\.home\(|\bexpanduser\("#
+
 /// Commands that ask even with /yolo: they take the PC or a whole drive down, or hide what they do.
+// shortcut: a list of usual names, which a determined command gets around; only running it in a sandbox would hold.
 pub fn is_ruinous(command: str) -> bool {
+    if regex_hits(DELETES, command) && regex_hits(BROAD_PLACE, command) { return true }
     [
-        r#"(?i)\b(?:remove-item|ri|rm|rd|rmdir|del|erase|clear-content)\b[^\n;|]*[\s"'](?:[a-z]:[\\/]?|[\\/]|~|\$home|\$\{?env:\w+\}?|%\w+%|[a-z]:[\\/](?:windows|users|program files)[^\s;|\\/]*(?:[\\/][^\s;|\\/]+)?)[\\/]?\*?["']?(?:\s|$|;|\|)"#,
         r"(?i)\b(?:format-volume|clear-disk|initialize-disk|remove-partition|diskpart|bcdedit|cipher)\b",
         r"(?i)\bformat(?:\.com)?\s+[a-z]:",
         r"(?i)\b(?:stop-computer|restart-computer|shutdown)\b",
@@ -237,6 +243,15 @@ pub fn is_ruinous(command: str) -> bool {
         r"(?i)-e(?:nc|ncodedcommand|c)?\s+[a-z0-9+/=]{16,}|frombase64string",
         r"(?i)\b(?:iex|invoke-expression)\b"
     ].any({ p => regex_hits(p, command) })
+}
+
+/// Whether a command or script names a file that usually holds secrets, a folder of them, or hermes-blood's own data.
+pub fn touches_secret(command: str) -> bool {
+    if regex_hits(r#"(?i)[\\/]\.(?:ssh|aws|gnupg|kube|azure)\b|appdata\}?%?["']?[\\/]+(?:local[\\/]+)?hermes-blood\b|hermes_blood_home|getenvironmentvariables?\(.*(?:user|machine)|\bhk(?:cu|lm|ey_\w+):?[\\/].*\benvironment\b"#, command) { return true }
+    let words = command.clone()
+    for c in ["\"", "'", "`", "(", ")", "[", "]", "{", "}", ",", ";", "|", "=", "<", ">", "\n", "\t"] { words = words.replace(c, " ") }
+    // `$x.Key` is a property, not a file.
+    words.split(" ").any({ w => (!w.starts_with("$") || w.contains("/") || w.contains("\\")) && is_secret_name(w.trim_matches("*?:")) })
 }
 
 pub fn Agent.show_status(a: Agent) needs { std.sys.Fs, std.sys.Stdio } {

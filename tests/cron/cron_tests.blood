@@ -88,3 +88,21 @@ test "the task for Windows is valid XML around any path" {
         assert !doc.is_empty()
     }
 }
+
+test "the original's schedules mean the same here" {
+    provide { std.sys.Host } {
+        let now: i64 = 1_800_000_030
+        for (text, line) in [
+            ("every sunday 9am", "0 9 * * 0"), ("every mon 9am", "0 9 * * 1"), ("every fri 5pm", "0 17 * * 5"), ("every day at 9am", "0 9 * * *"), ("every day 7am", "0 7 * * *"),
+            ("every weekday at 9am", "0 9 * * 1-5"), ("every weekend at 10am", "0 10 * * 0,6"), ("weekdays at 9am", "0 9 * * 1-5"), ("monday at 9:30", "30 9 * * 1"), ("daily at 7am", "0 7 * * *"),
+            ("Monday, Wednesday at 9am", "0 9 * * 1,3"), ("monday and friday at 5pm", "0 17 * * 1,5"), ("every tue, thu 8am", "0 8 * * 2,4"), ("every monday 14:30", "30 14 * * 1"),
+            ("every monday 9:05am", "5 9 * * 1"), ("every monday noon", "0 12 * * 1"), ("every monday midnight", "0 0 * * 1"), ("every monday at 7", "0 7 * * 1"),
+            ("every monday 12am", "0 0 * * 1"), ("every monday 12pm", "0 12 * * 1"), ("Every Monday 9AM", "0 9 * * 1")
+        ] { assert first_run(text, now)? == first_run(line, now)? }
+        let long: Vec<(str, i64)> = [("30m", 30), ("1min", 1), ("5mins", 5), ("10minute", 10), ("120minutes", 120), ("2h", 120), ("3hrs", 180), ("hour", 60), ("hr", 60), ("h", 60), ("minute", 1), ("m", 1), ("day", 1440), ("d", 1440), ("7days", 10080)]
+        for (text, minutes) in long {
+            assert parse_schedule(text, now)? is .Every { seconds: s } && s == minutes * 60
+        }
+        for bad in ["abc", "hourx", "30x", "", "m30", "monday banana at 9am", "funday at 9am", "every monday 25am", "every monday 9pm pizza", "0 9 * * FUNDAY"] { assert (try parse_schedule(bad, now)) is .Err(_) }
+    }
+}

@@ -330,7 +330,7 @@ pub fn suggestions_command(ui: Ui, home: str, cwd: str, w: Vec<str>) needs { std
 // ---- groups of tools
 
 /// (name, its tools, whether it's off until asked for, what it's for)
-const TOOLSETS: [(str, str, bool, str); 19] = [
+const TOOLSETS: [(str, str, bool, str); 20] = [
     ("web", "web_search web_extract", false, "search the web and read pages"),
     ("files", "read_file write_file patch search_files", false, "read, write and search files"),
     ("terminal", "terminal process_manage", false, "run commands"),
@@ -349,7 +349,8 @@ const TOOLSETS: [(str, str, bool, str); 19] = [
     ("video", "video_generate video_analyze xai_video_edit xai_video_extend", true, "make videos and look at them"),
     ("x_search", "x_search", true, "search posts on X, with an xAI key"),
     ("vault", "browser_vault", true, "fill in saved logins without the model seeing them"),
-    ("discord", "discord discord_admin", true, "read and manage a Discord server, with a bot's token")
+    ("discord", "discord discord_admin", true, "read and manage a Discord server, with a bot's token"),
+    ("a2a", "a2a", true, "ask other AI agents you named with hermes-blood a2a add")
 ]
 
 pub fn toolset_tools(name: str) -> Vec<str> {

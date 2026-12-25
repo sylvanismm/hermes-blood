@@ -33,3 +33,11 @@ fn app(kind: str) -> Gateway { Gateway { kind: kind.clone(), secret: "s", chat: 
 test "a file's name from a chat can't leave its folder" {
     assert kept_name("..\\..\\a b.txt") == "a_b.txt" && kept_name("/etc/passwd") == "passwd" && kept_name("...") == "file" && kept_name("x:y?.pdf") == "x_y_.pdf" && kept_name("") == "file"
 }
+
+test "an app that can also be read says so only with what that needs" {
+    let ntfy = Gateway { kind: "ntfy", secret: "", chat: "topic", url: "https://ntfy.sh/a" }
+    assert !ntfy.listens()
+    ntfy.extra.insert("inbox", "https://ntfy.sh/b")
+    assert ntfy.listens() && !app("Email").listens() && !app("LINE").listens() && !app("WhatsApp").listens() && app("SMS").listens() && app("IRC").listens() && app("Raft").listens()
+    assert LISTENERS.all({ l => l.0 == "Telegram" || APPS.any({ a => a.0 == l.0 }) })
+}

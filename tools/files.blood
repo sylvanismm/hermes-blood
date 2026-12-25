@@ -41,7 +41,12 @@ pub fn read_file(path: str, offset: i64, limit: u64) -> str needs { std.sys.Fs }
         }
         return squeeze(out, 50000)
     }
-    let lines = read_any_text(path)?.lines()
+    number_lines(read_any_text(path)?, offset, limit)?
+}
+
+/// The lines asked for, as `N|text`.
+pub fn number_lines(text: str, offset: i64, limit: u64) -> str fails { Failed } {
+    let lines = text.lines()
     if lines.is_empty() { return "(empty file)" }
     let total = lines.len()
     let first: u64 = 1
@@ -63,7 +68,8 @@ pub fn read_file(path: str, offset: i64, limit: u64) -> str needs { std.sys.Fs }
 
 /// `text` with `old` replaced. `old` must be there exactly once unless `all`; see `loose_replace` for near misses.
 pub fn replace_text(text: str, old: str, new: str, all: bool) -> str fails { Failed } {
-    if old.is_empty() { fail Failed { msg: "old_string is empty" } }
+    if old.trim().is_empty() { fail Failed { msg: "old_string is empty" } }
+    if old == new { fail Failed { msg: "old_string and new_string are the same, so nothing was changed" } }
     let find = old.clone()
     let put = new.clone()
     // Models send \n; keep a Windows file's own line endings.

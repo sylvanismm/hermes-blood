@@ -23,7 +23,7 @@ Memory: save facts that matter in every session with the memory tool, written as
 pub fn system_prompt(home: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
     let out: str = PROMPT.trim()
     let today = std.time.format_rfc3339(std.sys.Clock.wall())
-    out.push("\n\nSystem: Windows. Shell: Windows PowerShell 5.1. Working folder: $cwd\nDate (UTC): ${today[0..10]}")
+    out.push("\n\n${where_line((load_config(home) ?? Config {}).sandbox, cwd)}\nDate (UTC): ${today[0..10]}")
     for target in ["memory", "user"] {
         let block = memory_block(home, target)?
         if !block.is_empty() { out.push("\n\n$block") }
@@ -45,6 +45,15 @@ pub fn Agent.save(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
         append_messages(a.home, a.id, a.msgs, a.saved)?
         a.saved = a.msgs.len()
     } catch { Failed { msg } => say_error(a.ui, "couldn't save the session: $msg") }
+}
+
+/// Takes the newest message back, also from the session's file.
+fn Agent.drop_last(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
+    let last = a.msgs[a.msgs.len() - 1].clone()
+    a.msgs.truncate(a.msgs.len() - 1)
+    if a.saved <= a.msgs.len() { return }
+    a.saved = a.msgs.len()
+    try { unsave_last(a.home, a.id, last)? } catch { Failed { msg } => say_error(a.ui, "couldn't save the session: $msg") }
 }
 
 /// Whether an error says the chat doesn't fit the model.
@@ -116,7 +125,7 @@ fn Agent.tell_stop(mut a: Agent, waited: u64) needs { ConsoleInput, std.sys.Stdi
 }
 
 /// What was typed to redirect the turn takes the place of what went on. False when the user only wants it over.
-fn Agent.turn_around(mut a: Agent) -> bool needs { ConsoleInput } {
+fn Agent.turn_around(mut a: Agent) -> bool needs { ConsoleInput, std.sys.Fs, std.sys.Stdio } {
     if !a.live.cut || a.live.stopped { return false }
     a.live.cut = false
     a.stop = false
@@ -125,6 +134,7 @@ fn Agent.turn_around(mut a: Agent) -> bool needs { ConsoleInput } {
     a.msgs.push(Msg.text("user", std.text.join(a.live.heard, "\n")))
     if a.live.full.on { a.live.add_block(Part { kind: "user", text: clean(std.text.join(a.live.heard, "\n")), asks: true }) }
     a.live.heard = []
+    a.save()
     true
 }
 
@@ -139,6 +149,8 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     if !a.ran.is_empty() { extra = "${std.text.join(a.ran, "\n\n")}\n\n$extra".trim_end(); a.ran = [] }
     a.msgs.push(Msg.text("user", if extra.is_empty() { text } else { "$text\n\n[added by a hook of the user's]\n$extra" }))
     a.add_job_news()
+    // Before the model is asked, so a crash loses nothing the user wrote.
+    a.save()
     let compress_ok = true
     let shrunk = false
     for step in 0..MAX_STEPS {
@@ -173,9 +185,9 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             let blocks = if end is .Done { r.claude_blocks() } else { "" }
             let thought = !r.reasoning.is_empty() || !details.is_empty() || !blocks.is_empty() || sent.any({ c => !c.extra_content.is_empty() })
             a.msgs.push(Msg { role: "assistant", blocks, by: if thought { writer_id(a.cfg) } else { "" }, content: r.content.clone(), tool_calls: sent, reasoning_content: if r.content.is_empty() || !calls.is_empty() { r.reasoning.clone() } else { "" }, reasoning_details: details })
-        } else if a.msgs[a.msgs.len() - 1].role == "user" && !(end is .Done) && !(end is .Interrupted && a.live.cut && !a.live.stopped) && a.saved < a.msgs.len() {
+        } else if a.msgs[a.msgs.len() - 1].role == "user" && !(end is .Done) && !(end is .Interrupted && a.live.cut && !a.live.stopped) {
             // Nothing came back: drop the question, so asking again doesn't send it twice.
-            a.msgs.truncate(a.msgs.len() - 1)
+            a.drop_last()
             a.unsent = text.clone()
             a.live.full_unasked()
         }
@@ -194,6 +206,8 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             return r.finish != "length" && !r.content.is_empty()
         }
         for c in calls {
+            // The call, and the results so far, are on disk before a tool runs: `repair` marks what a crash cut off.
+            a.save()
             // Every call needs an answer, or the server refuses the next request.
             let out = if a.stop { "interrupted by the user. Not run." } else { a.run_tool(c.function.name, c.function.arguments, watch) }
             a.msgs.push(Msg.tool(c.id, out))

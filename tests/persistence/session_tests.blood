@@ -26,3 +26,16 @@ test "a torn or damaged session line costs only itself" {
         assert back.len() == 2 && back[1].content == "two"
     }
 }
+
+test "a question that got no answer leaves the file, but nothing written after it does" {
+    provide { std.sys.MemFs } {
+        let (one, two) = (Msg.text("user", "one"), Msg.text("user", "two"))
+        append_messages("/h", "u", [one.clone(), two.clone()], 0)?
+        unsave_last("/h", "u", one)?
+        assert load_session("/h", "u")?.len() == 2
+        unsave_last("/h", "u", two)?
+        assert load_session("/h", "u")? == [one.clone()]
+        unsave_last("/h", "u", one)?
+        assert !std.sys.Fs.exists(session_path("/h", "u"))?
+    }
+}

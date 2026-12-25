@@ -138,16 +138,21 @@ pub fn batch_line(path: str, args: Vec<str>) -> str fails { Failed } {
     out
 }
 
-fn McpServer.program(s: McpServer, home: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Failed } {
-    let name = s.spec.command
+/// A program found by its name in PATH, also when it's a script such as npx.cmd.
+pub fn program_of(name: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Failed } {
     // Anything relative would be looked up in some project's folder.
     if (name.contains("/") || name.contains("\\")) && !std.path.is_fully_qualified_win(name) { fail Failed { msg: "command must be a program's name or its full path" } }
     let .Some(path) = std.sys.which_for(std.path.host_flavor(), name, .AllowScripts) else { fail Failed { msg: "there's no program '$name'" } }
     let cmd = std.sys.command(path)
     if std.sys.win_is_batch_extension(path) {
         cmd = std.sys.command(system32("cmd.exe"))
-        cmd.raw_win_args = .Some(batch_line(path, s.spec.args)?)
-    } else { cmd.args = s.spec.args.clone() }
+        cmd.raw_win_args = .Some(batch_line(path, args)?)
+    } else { cmd.args = args.clone() }
+    cmd
+}
+
+fn McpServer.program(s: McpServer, home: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let cmd = program_of(s.spec.command, s.spec.args)?
     // Not the working folder: npx, node and python run code they find there, and that code belongs to the project.
     cmd.cwd = if s.spec.cwd.is_empty() { home.clone() } else { s.spec.cwd.clone() }
     cmd.env = .Some(server_env(s.spec.env))

@@ -14,6 +14,8 @@ Everything Hermes Blood can do, in detail. New here? Start with the [README](../
 - [Models](#models)
 - [Scheduled jobs](#scheduled-jobs)
 - [Chat apps](#chat-apps)
+- [Isolated runs](#isolated-runs)
+- [Other agents](#other-agents)
 - [MCP servers](#mcp-servers)
 
 ## Where it works, and the web
@@ -45,7 +47,7 @@ The screen is kept quiet: white and grey text with one red, a line per tool call
 - `/goal TEXT` works on something turn after turn until another look says it's done, 20 turns at most. `/loop 10m TASK` repeats a task in this chat, `/bg TASK` runs one beside it.
 - `/plan`, `/review`, `/diff` and `/rollback` plan work, check it, show it and undo Hermes Blood's own edits.
 - `/btw QUESTION` asks something outside the chat. `/moa QUESTION` first asks the models in `"advisors": [{"provider": "openai", "model": "MODEL"}]` in `config.json`, which see the chat so far.
-- `/yolo` stops the questions in this chat, except about files that hold secrets, Hermes Blood's own folder and commands that can wreck the PC. It recognizes those by their usual names only, and Python scripts not at all.
+- `/yolo` stops the questions in this chat, except about files that hold secrets, Hermes Blood's own folder and commands or scripts that can wreck the PC. It recognizes those by their usual names only, so it can miss some: use it for work you could lose.
 - `/busy` says what a line typed during a reply does: `interrupt` it, `steer` it or `queue`.
 - `/model`, `/fallback`, `/config` and most `hermes-blood` commands work in a chat too.
 - `/tools off NAME`, `/reasoning high` and `/personality NAME` are kept for later chats.
@@ -101,11 +103,13 @@ A hook gets JSON on its input (`tool_name`, `tool_input`, `session_id`, `cwd`, `
 
 - `cd` and `$env:` changes carry over from one command to the next, until `/new`. Commands that run without asking never get changed variables.
 - At a prompt, `a` allows that exact command, or reading or writing in the folder shown, until `/new`. It isn't offered for files that hold secrets, `.git` or Hermes Blood's own folder.
-- Background commands and subagents end when Hermes Blood does, even if its window is closed or it crashes.
+- Commands and scripts don't get variables that look like keys or tokens. Name the ones they need in `env_passthrough`.
+- Background commands and subagents end when Hermes Blood does, even if its window is closed or it crashes. The chat is saved before each step, so `hermes-blood -c` goes on from there.
 
 Settings to add by hand in `config.json`:
 
 - `allow_commands`: commands that run without asking, also with `-q` and in subagents: `["npm test", "cargo build *"]`. Everything must match; `*` stands for plain arguments, never for `;`, `|`, `$`, quotes or a new line. It also matches any option of that program, so don't use it for programs that can run others. Not used while a command has changed variables.
+- `env_passthrough`: variables that look like keys but that commands may have: `["GH_TOKEN", "NPM_TOKEN"]`.
 - `security_guidance`: `true` gives the model a note when code it wrote has something that often opens a security hole.
 - `subagents`: how many run at once (3).
 - `subagent_seconds`: how long each may take (900).
@@ -143,16 +147,59 @@ Jobs run in the folder they were added in; `hermes-blood cron help` lists the re
 
 The chat a job was made in shows a small box above the prompt while the job runs, and how it ended. The box stands still while you type.
 
-`hermes-blood gateway` also sends each result to your chat app.
+With a chat app set up, each result is sent there too.
 
 ## Chat apps
 
-`hermes-blood gateway` sets up one at a time, or `hermes-blood gateway set APP`; it says what each one needs.
+`hermes-blood gateway set APP` sets one up and says what it needs; `hermes-blood gateway` alone takes a webhook address or a Telegram token. Set up as many as you like. Results of scheduled jobs go to the one you chose with `hermes-blood gateway home APP`, or else to the newest; `hermes-blood gateway off APP` forgets one.
 
-- Hermes Blood can be answered in Telegram, Discord, Slack, Mattermost, Matrix, Signal (through signal-cli-rest-api) and iMessage (through BlueBubbles).
-- It only sends to email, SMS (Twilio), ntfy, LINE, WhatsApp Cloud, and Discord, Slack, Teams and Google Chat webhooks. `hermes-blood send TEXT` does it by hand.
+`hermes-blood gateway run` answers in all of them, or in one with `run APP`, working in the folder you start it from, until Ctrl+C.
 
-`hermes-blood gateway run` answers there, working in the folder you start it from, until Ctrl+C. It listens to one person in a private chat: whoever can write there commands this PC. What needs approval is asked there; answer yes, no or always. No answer in 10 minutes means no. Messages sent while it was off are dropped. Tokens are in `gateway.json` in the data folder, as plain text.
+| Kind | Apps |
+|---|---|
+| Asks the app for news, nothing else needed | Telegram, Discord, Slack, Mattermost, Matrix, SMS (Twilio), ntfy, email, IRC, Google Chat bot |
+| Needs a program beside it | Signal (signal-cli-rest-api), iMessage (BlueBubbles on a Mac, or Photon without one), WhatsApp phone, SimpleX, Buzz, Raft |
+| Calls you through a tunnel | WhatsApp Cloud, LINE, Teams bot |
+| Only receives | Webhooks of Discord, Slack, Teams and Google Chat |
+
+- **One person only.** It listens to the account you name, in a private chat. Whoever can write there commands this PC, so protect that account.
+- **Permission is asked there.** Answer yes, no or always. No answer in 10 minutes means no.
+- Messages sent while it was off are dropped. Tokens are in `gateway.json` in the data folder, as plain text.
+- **SMS** senders can be forged. Nothing protects you there but that nobody knows both numbers.
+- **ntfy** has no accounts by default: whoever knows the second topic's name commands this PC.
+- **Email** is read only when your own mail server says the sender is real, and only plain answers above the quoted letter count.
+- **WhatsApp phone** links like WhatsApp Web and lets you write to yourself. WhatsApp doesn't support it and could block the account. It and Photon need Node.js, and install their packages the first time.
+- **Raft** says only that there is news. Hermes Blood then reads and answers with the `raft` program: `hermes-blood approvals add "raft *"`.
+
+For the apps that call you, Hermes Blood opens a door on this PC only, and a tunnel such as `cloudflared tunnel --url http://127.0.0.1:PORT` makes it reachable. Enter the tunnel's address with the path at the service. Every call must carry the service's own signature.
+
+| App | Port | Path |
+|---|---|---|
+| Teams bot | 3978 | `/api/messages` |
+| WhatsApp Cloud | 8090 | `/whatsapp/webhook` |
+| LINE | 8646 | `/line/webhook` |
+
+## Isolated runs
+
+By default commands and scripts run on this PC. `hermes-blood sandbox` sends them elsewhere, together with the tools that read and write files there:
+
+    hermes-blood sandbox docker python:3.12     a container for each working folder; --mount shares that folder
+    hermes-blood sandbox ssh me@server          another machine, with your ssh key
+    hermes-blood sandbox modal                  a cloud: modal, daytona or vercel, with its key in the environment
+    hermes-blood sandbox check                  try it out
+    hermes-blood sandbox off                    back to this PC
+
+A container or cloud machine can't reach this PC, so nothing in it needs your yes. Over SSH and with `--mount` you are asked as usual. Files stay there until `hermes-blood sandbox clear`. A cloud costs money while it runs: modal needs its Python package and login, daytona `DAYTONA_API_KEY`, and vercel `VERCEL_TOKEN`, `VERCEL_TEAM_ID` and `VERCEL_PROJECT_ID`.
+
+## Other agents
+
+Hermes Blood talks to other agents over A2A, the Agent2Agent protocol.
+
+    hermes-blood a2a add helper https://agent.example.com     asks for a token if it needs one
+    hermes-blood a2a add work profile:work                    another profile on this PC
+    hermes-blood a2a ask helper "What is new?"
+
+Adding the first one turns on the `a2a` tools, so the model can ask them too, several at once if need be. It does so without your yes, but asks before it contacts any other address. The other way round, `hermes-blood serve` answers A2A at `/a2a` with the key from `serve_key.txt`.
 
 ## MCP servers
 

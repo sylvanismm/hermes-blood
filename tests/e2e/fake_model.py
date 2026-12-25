@@ -21,7 +21,7 @@ A model name that starts with "NNN-" always gets that HTTP status. A picture get
 signature doesn't fit what now comes before it. Messages there: "tool NAME JSON", "both" (reads a.txt and b.txt, with thinking
 in between), "busy" (overloaded inside the stream, once), "refuse" (the model declines), "stale" (refuses all thinking), anything else.
 """
-import base64, hashlib, json, re, struct, sys, threading, time, zlib
+import base64, hashlib, json, os, re, struct, subprocess, sys, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, LOG = int(sys.argv[1]), sys.argv[2]
@@ -64,7 +64,43 @@ PAGES = {
 HIT = {"title": "A result", "url": "https://result.org/x", "snippet": "What it says", "excerpts": ["What it", "says"], "description": "What <strong>it</strong> says"}
 
 
+apps = {"sms": [], "ntfy": [], "google": [], "keys": {}}  # What the user said there.
+
+
+boxes = {}  # Cloud sandboxes by name, and how often each was asked about: they need a moment to start.
+
+
 class H(BaseHTTPRequestHandler):
+    def cloud(self, body):
+        """Daytona and Vercel, whose sandboxes are Git's bash on this PC. False for any other address."""
+        path = self.path.partition("?")[0]; daytona, vercel = "daytona.io" in path, path.startswith("/api.vercel.com/")
+        if not daytona and not vercel: return False
+        self.note_web(cloud=body, how=self.command, key=self.headers.get("Authorization"))
+        run = lambda *a: subprocess.run([os.environ["HERMES_BASH"], "-c", *a], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        if path.endswith("/process/execute"): p = run(body["command"]); self.give("application/json", json.dumps({"exitCode": p.returncode, "result": p.stdout.decode()})); return True
+        if path.endswith("/cmd") and boxes.get("expire"): boxes.clear(); self.refuse(410); return True
+        if path.endswith("/cmd"): p = run(*body["args"][1:]); self.give("application/x-ndjson", "".join(json.dumps(x) + "\n" for x in [{"command": {"id": "c1", "exitCode": None}}, {"stream": "stdout", "data": p.stdout.decode()}, {"command": {"id": "c1", "exitCode": p.returncode}}])); return True
+        name = body["name"] if self.command == "POST" and body else path.split("/")[-1]
+        if self.command == "GET" and name not in boxes: self.refuse(404); return True
+        if self.command == "DELETE": boxes.pop(name, None); self.give("application/json", "{}"); return True
+        boxes[name] = boxes.get(name, -1) + 1; up = boxes[name] > 1
+        self.give("application/json", json.dumps({"id": "box1", "state": "started" if up else "pending_build", "toolboxProxyUrl": "https://proxy.app.daytona.io/toolbox/"} if daytona else {"sandbox": {"name": name}, "session": {"id": "ses1", "status": "running" if up else "pending"}}))
+        return True
+
+    def app(self, raw):
+        """SMS, ntfy, Google Chat, and what Teams, LINE and WhatsApp Cloud are sent. False for any other address."""
+        path = self.path.partition("?")[0]; host = path.split("/")[1]; ok = lambda x: self.give("application/json", x if isinstance(x, str) else json.dumps(x)) or True
+        if path == "/app-say": x = json.loads(raw); apps.update({x[0]: x[1]}) if x[0] == "keys" else apps[x[0]].append(x[1]); return ok({})
+        if host == "login.botframework.com": return ok(apps["keys"])
+        if path == "/ntfy.in/json": since = int(re.search(r"since=(\d+)", self.path)[1]); self.note_web(); return ok("".join(json.dumps(m) + "\n" for m in apps["ntfy"] if m["time"] >= since))
+        if host == "api.twilio.com" and self.command == "GET": self.note_web(); return ok({"messages": apps["sms"][::-1]})
+        if path.endswith(":pull"): n = apps["google"][:]; return ok({"receivedMessages": [{"ackId": str(i), "message": {"data": base64.b64encode(json.dumps(m).encode()).decode()}} for i, m in enumerate(n)]})
+        if path.endswith(":acknowledge"): del apps["google"][:len(json.loads(raw)["ackIds"])]; return ok({})
+        if host not in ("api.twilio.com", "ntfy.out", "oauth2.googleapis.com", "login.microsoftonline.com", "smba.trafficmanager.net", "chat.googleapis.com", "graph.facebook.com", "api.line.me"): return False
+        self.note_web(post=raw.decode(), key=self.headers.get("Authorization")); return ok({"access_token": "tok-" + host.split(".")[1], "expires_in": 3600})
+
+    def do_DELETE(self): self.cloud(None)
+
     def log_message(self, *a): pass
 
     def note(self, body):
@@ -90,6 +126,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.partition("?")[0].endswith("/models"): return self.models()
+        if "daytona.io" in self.path or self.path.startswith("/api.vercel.com/"): self.cloud(None); return
+        if self.app(b""): return
         self.note_web()
         if "/getUpdates?" in self.path:
             q = dict(p.split("=") for p in self.path.split("?")[1].split("&")); first, end = int(q["offset"]), time.time() + min(int(q["timeout"]), 3)
@@ -122,7 +160,9 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        raw = self.rfile.read(int(self.headers["Content-Length"] or 0))
+        if "daytona.io" in self.path or self.path.startswith("/api.vercel.com/"): self.cloud(json.loads(raw or b"null")); return
+        if self.app(raw): return
         if self.path.endswith("/audio/transcriptions"):
             self.note({"model": "(sound)", "type": self.headers["Content-Type"], "form": raw.decode("latin-1")}); return self.give("application/json", json.dumps({"text": " echo: heard you \n"}))
         if self.path.endswith("/images/edits") and (n := re.search(rb"horizontal strip of (\d) animation", raw)):

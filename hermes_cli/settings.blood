@@ -13,6 +13,7 @@ hermes-blood tools [list|enable NAME|disable NAME]      hermes-blood toolsets
 hermes-blood mcp [list|add NAME COMMAND-OR-URL ...|remove NAME|enable NAME|disable NAME]
 hermes-blood plugins [list|install FOLDER-or-OWNER/REPO/FOLDER|remove NAME|enable NAME|disable NAME]
 hermes-blood hooks [list|test EVENT [TOOL]]      hermes-blood approvals [list|add COMMAND|remove N|test COMMAND|manual|smart|off]
+hermes-blood sandbox [docker [IMAGE] [--mount]|ssh USER@HOST|modal|daytona|vercel|off|check|clear]      where commands run
 hermes-blood memory [show|pending|approve N|reject N|approval on|off|reset]
 hermes-blood bundles [list|show NAME|create NAME SKILL...|delete NAME]
 hermes-blood curator [status|run|pause|resume|pin NAME|unpin NAME|archive NAME|restore NAME|list-archived]
@@ -21,7 +22,8 @@ hermes-blood worktree [list|new NAME|prune [--dry-run]]      hermes-blood checkp
 hermes-blood status      hermes-blood usage      hermes-blood insights [DAYS]      hermes-blood prompt-size      hermes-blood dump      hermes-blood logs [N]
 hermes-blood pause [REASON]      hermes-blood resume      hermes-blood verify [--run]      hermes-blood security
 hermes-blood send TEXT       to your chat app      hermes-blood webhook      hermes-blood serve      hermes-blood acp      hermes-blood kanban
-hermes-blood vault [list|add HOST|remove N]      hermes-blood gateway [set APP|run|off]
+hermes-blood a2a [list|add NAME ADDRESS|ask NAME MESSAGE|remove NAME]      other agents, on this PC or elsewhere
+hermes-blood vault [list|add HOST|remove N]      hermes-blood gateway [set APP|home APP|run [APP]|off [APP]]
 hermes-blood skin [NAME]      hermes-blood pets [list|install NAME|select|show|off|scale N|remove NAME|doctor]
 hermes-blood completion      hermes-blood update      hermes-blood uninstall
 """
@@ -56,6 +58,7 @@ pub fn manage(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWat
         "skin" => skin_command(ui, home, rest)?
         "pets" => pets_command(ui, home, rest, watch)?
         "kanban" => kanban_command(ui, home, cwd, rest, watch)?
+        "sandbox" => sandbox_command(ui, home, cwd, rest, watch)?
         "webhook" => webhook_command(ui, home, cwd, rest)?
         "checkpoints" => checkpoints_command(ui, home, rest)?
         "tools" => tools_command(ui, home, rest)?
@@ -604,7 +607,7 @@ const COMPLETION: str = r#"
 # hermes-blood completion | Out-String | Invoke-Expression     (add that line to $PROFILE)
 Register-ArgumentCompleter -Native -CommandName hermes-blood -ScriptBlock {
     param($word)
-    'setup','doctor','browser','cron','gateway','skills','config','sessions','profile','backup','import','model','models','auth','fallback','moa','tools','toolsets','mcp','hooks','approvals','memory','bundles','curator','journey','blueprint','suggestions','worktree','checkpoints','status','usage','insights','prompt-size','dump','logs','pause','resume','verify','security','send','webhook','serve','acp','vault','kanban','skin','completion','update','uninstall','version' | Where-Object { $_ -like "$word*" }
+    'setup','doctor','browser','cron','gateway','skills','config','sessions','profile','backup','import','model','models','auth','fallback','moa','tools','toolsets','mcp','hooks','approvals','memory','bundles','curator','journey','blueprint','suggestions','worktree','checkpoints','status','usage','insights','prompt-size','dump','logs','pause','resume','verify','security','send','webhook','sandbox','a2a','serve','acp','vault','kanban','skin','completion','update','uninstall','version' | Where-Object { $_ -like "$word*" }
 }
 "#
 
@@ -625,6 +628,7 @@ pub fn Agent.reload_settings(mut a: Agent) needs { std.sys.Fs } fails { Failed }
     now.context_tokens = a.cfg.context_tokens
     a.plugins = load_plugins(a.home)
     a.cfg = with_plugin_hooks(now, a.home)
+    a.set_far(a.cfg.clone())
     a.ui = skinned(a.ui, a.cfg.skin)
     a.live.ui = a.ui
     a.tokens = 0

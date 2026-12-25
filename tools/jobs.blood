@@ -119,11 +119,14 @@ pub fn drop_jobs(move jobs: Vec<Job>) needs { std.sys.Process } {
     }
 }
 
-/// Starts a background job and returns its id.
-pub fn Jobs.start(s: Jobs, title: str, cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Failed } {
+/// Starts a background job, with `input` as the first it reads, and returns its id.
+pub fn Jobs.start(s: Jobs, title: str, cmd: std.sys.Command, input: str) -> str needs { std.sys.Process } fails { Failed } {
+    if input.len() > JOB_INPUT { fail Failed { msg: "that's too long for a background command. Put it into a file and run that" } }
     std.sync.Shared.with_mutex(s.raw) { mut l =>
         let id = "job${l.started + 1}"
-        l.jobs.push_linear(start_job(id, title, cmd)?)
+        let j = start_job(id, title, cmd)?
+        if !input.is_empty() { j.sent = input.len(); j.child[0].write_all(input) ?? () }
+        l.jobs.push_linear(move j)
         l.started += 1
         id
     }
@@ -214,7 +217,7 @@ pub fn Agent.manage_jobs(mut a: Agent, x: ProcessArgs, watch: std.sys.SignalWatc
     match x.action {
         "list" => a.jobs.list()
         "read" => std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].report() }
-        "stop" => std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].stop("stopped"); l.jobs[i].report() }
+        "stop" => { a.end_far(x.id, watch); std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].stop("stopped"); l.jobs[i].report() } }
         "wait" => {
             let limit = std.num.min(x.timeout, 600) * 1_000_000_000
             let start = std.sys.Clock.now()

@@ -41,6 +41,7 @@ fn is_other_repo(dir: str, cwd: str) -> bool needs { std.sys.Fs } {
 pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if x.command.trim().is_empty() { fail Failed { msg: "the command is empty" } }
+    if a.far is .Some(_) { return a.run_far(x, watch)? }
     if !(std.sys.Fs.exists(a.shell.dir) ?? false) { a.shell.dir = "" }
     let dir = if !x.workdir.is_empty() { full_path(x.workdir, a.cwd) } else if a.shell.dir.is_empty() { a.cwd.clone() } else { a.shell.dir.clone() }
     a.mark("terminal", x.command)
@@ -67,7 +68,7 @@ pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatch
     let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
     cmd.cwd = dir
     // Variables an earlier command set can turn a harmless command into any other, so what runs unasked never gets them.
-    if !looks && !a.shell.env.is_empty() { cmd.env = .Some(a.shell.env.clone()) }
+    cmd.env = .Some(if looks || a.shell.env.is_empty() { plain_env(a.cfg.env_passthrough) } else { a.shell.env.clone() })
     // A folder can be made to look like a repository whose settings run a program. For commands that run
     // unasked, only real .git folders count, and the setting that starts a file watcher is off.
     let git = if looks { "$$env:GIT_CONFIG_COUNT='2'; $$env:GIT_CONFIG_KEY_0='safe.bareRepository'; $$env:GIT_CONFIG_VALUE_0='explicit'; $$env:GIT_CONFIG_KEY_1='core.fsmonitor'; $$env:GIT_CONFIG_VALUE_1='false'; " } else { "" }
@@ -79,7 +80,7 @@ pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatch
     cmd.args = ["-NoProfile", "-NonInteractive", "-Command",
         "${git}[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$ProgressPreference = 'SilentlyContinue'; $before\n${x.command}\n$$ok = $$?; $after\nif ($$LASTEXITCODE) { exit $$LASTEXITCODE }; if (-not $$ok) { exit 1 }"]
     if x.background {
-        let id = a.jobs.start(x.command, cmd)?
+        let id = a.jobs.start(x.command, cmd, "")?
         a.note("started as $id")
         return "Started as $id. Use process_manage to read it, wait for it or stop it."
     }
@@ -121,6 +122,7 @@ pub fn Agent.forget_shell(mut a: Agent) needs { std.sys.Process } {
     a.goal = ""
     a.given = []
     a.shell = Shell { env: [] }
+    if a.far.clone() is .Some(f) { f.dir = ""; f.env = ""; a.far = .Some(f) }
     a.grants = Grants { commands: [], reads: [], writes: [], sites: [] }
     a.jobs.clear(false)
 }

@@ -1,0 +1,67 @@
+namespace hermes
+
+test "only a place that reaches nothing of the user's works without asking" {
+    assert Place { kind: "docker" }.is_apart() && Place { kind: "modal" }.is_apart() && Place { kind: "vercel" }.is_apart() && Place { kind: "daytona" }.is_apart()
+    assert !Place { kind: "docker", mount: true }.is_apart() && !Place { kind: "ssh", host: "a@b" }.is_apart()
+    assert !Place { kind: "docker", args: ["-v", "C:\\:/c"] }.is_apart() && !Place { kind: "docker", args: ["--privileged"] }.is_apart()
+}
+
+test "a place can't smuggle options into docker or ssh" {
+    assert Place { kind: "docker" }.fault().is_empty() && Place { kind: "ssh", host: "me@box" }.fault().is_empty() && Place { kind: "docker", image: "python:3.12-slim", folder: "/srv" }.fault().is_empty()
+    for p in [Place { kind: "ssh" }, Place { kind: "ssh", host: "-oProxyCommand=calc" }, Place { kind: "ssh", host: "a b" }, Place { kind: "docker", image: "--privileged" }, Place { kind: "docker", image: "a b" }, Place { kind: "docker", folder: "C:\\x" }, Place { kind: "podman" }] { assert !p.fault().is_empty() }
+}
+
+test "the container is made with few rights" {
+    let .Some(f) = new_far(Config { sandbox: .Some(Place { kind: "docker", mount: true, network: false, cpus: 2, memory_mb: 1024, args: ["-e", "A=1"] }) }, "h", "C:\\w") else { assert false; return }
+    let args = std.text.join(f.docker_args(), " ")
+    for part in ["run -d --init --name hermes-blood-", "--cap-drop ALL", "--security-opt no-new-privileges", "--pids-limit 256", "--cpus 2 --memory 1024m", "--network=none -v C:\\w:/workspace -e A=1 $FAR_IMAGE sh -c "] { assert args.contains(part) }
+    let .Some(plain) = new_far(Config { sandbox: .Some(Place { kind: "docker" }) }, "h", "C:\\w") else { assert false; return }
+    assert !std.text.join(plain.docker_args(), " ").contains(" -v ") && plain.name != f.name
+    assert new_far(Config {}, "h", "w") is .None
+}
+
+test "ssh never asks on the console" {
+    let .Some(f) = new_far(Config { sandbox: .Some(Place { kind: "ssh", host: "me@box", port: 2222, key_file: "C:\\k" }) }, "h", "w") else { assert false; return }
+    let args = std.text.join(f.ssh_args(), " ")
+    assert args.starts_with("-o BatchMode=yes") && args.contains("-p 2222") && args.contains("IdentitiesOnly=yes -i C:\\k") && args.ends_with("-- me@box")
+}
+
+test "nothing gets out of the quotes" {
+    assert sh_quote("a b") == "'a b'" && sh_quote("a'; echo out; '") == "'a'\\''; echo out; '\\'''"
+    assert sh_path("~") == "~" && sh_path("~/a b") == "~/'a b'" && sh_path("/x/$$HOME") == "'/x/$$HOME'" && sh_path("~root") == "'~root'"
+}
+
+test "a command's script carries its folder, variables and mark" {
+    let s = far_script("echo hi", "ab12", "/w x", "declare -x A=\"1\"", ":ab12:")
+    for part in ["__hb=/tmp/.hb-ab12\n", "cd -- '/w x' || exit 1\n", "declare -x A=\"1\"\n__o=$$(__hb_env)\necho hi\n", "\\n:ab12:%s\\n"] { assert s.contains(part) }
+    assert !far_script("x", "ab12", "/", "", "").contains("base64")
+}
+
+test "what Vercel sends back" {
+    let .Some(r) = vercel_end("{\"command\":{\"id\":\"c\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\\n\"}\n{\"stream\":\"stderr\",\"data\":\"b\"}\n{\"command\":{\"id\":\"c\",\"exitCode\":3}}\n") else { assert false; return }
+    assert r.code == 3 && r.text == "a\nb"
+    assert vercel_end("{\"command\":{\"id\":\"c\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}") is .None
+}
+
+test "on another machine, what lies outside the start folder asks" {
+    assert !far_needs_ok("/srv/app/a.py", "/srv/app", "/home/me", true) && !far_needs_ok("/srv/app", "/srv/app", "/home/me", false)
+    for real in ["/srv/apple", "/etc/passwd", "/srv/app/.env", "/srv/app/id_rsa"] { assert far_needs_ok(real, "/srv/app", "/home/me", false) }
+    assert far_needs_ok("/srv/app/.git/config", "/srv/app", "/home/me", true) && !far_needs_ok("/srv/app/.git/config", "/srv/app", "/home/me", false)
+    // Started in the home folder or the root, everything lies inside.
+    assert far_needs_ok("/home/me/a", "/home/me", "/home/me", false) && far_needs_ok("/a", "/", "/home/me", false)
+}
+
+test "the model is told where it works" {
+    assert where_line(.None, "C:\\w") == "System: Windows. Shell: Windows PowerShell 5.1. Working folder: C:\\w"
+    assert where_line(.Some(Place { kind: "docker", mount: true }), "C:\\w").contains("The user's folder C:\\w is /workspace there")
+    let words = far_words(CORE_TOOLS, Place { kind: "docker" })
+    assert !words.contains("PowerShell") && words.contains("Run a bash command in a Docker container") && !words.contains("The user is asked first unless")
+    assert far_words(CORE_TOOLS, Place { kind: "ssh", host: "me@box" }).contains("The user is asked first unless")
+    assert std.json.Value.parse("[${words.trim()}]")?.len() > 5
+}
+
+test "a search there is one quoted command" {
+    let s = far_search(SearchArgs { pattern: "it's", path: "~/a b", file_glob: "*.py" })
+    assert s.contains("-e 'it'\\''s' -- ~/'a b'") && s.contains("--include='*.py'") && s.contains("--exclude=.env")
+    assert far_search(SearchArgs { pattern: "*.md", target: "files" }).contains("-type f -name '*.md' -print")
+}

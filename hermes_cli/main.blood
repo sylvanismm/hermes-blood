@@ -14,7 +14,8 @@ hermes-blood setup           add or change a provider, its model and API key
 hermes-blood doctor          check that everything works
 hermes-blood browser         log in to sites for the browser hermes-blood uses
 hermes-blood cron            scheduled jobs; hermes-blood cron help shows how
-hermes-blood gateway         connect a chat app; hermes-blood gateway run answers there
+hermes-blood gateway         connect chat apps; hermes-blood gateway run answers there
+hermes-blood sandbox         run commands in a container, on another machine or in the cloud
 hermes-blood skills          list, install and remove skills
 hermes-blood kanban          a board of tasks that hermes-blood works on by itself
 hermes-blood serve           an OpenAI-style API and webhooks on this PC
@@ -63,6 +64,8 @@ const HELP: str = """
 /approvals [manual|smart|off]   when it asks; /yolo stops asking in this chat
 /mcp, /hooks, /plugins   servers, your own commands, and folders that add more
 /cron, /blueprint, /suggestions   scheduled jobs, and ready-made ones
+/gateway, /a2a    your chat apps, and other agents to ask
+/sandbox [docker|ssh USER@HOST|off]   where commands run
 /kanban           the board of tasks
 /browser [connect|disconnect]   drive a browser that is open already
 /pet [list|NAME|scale N|off], /hatch WORDS   a mascot above the prompt
@@ -123,9 +126,13 @@ fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> 
     if !args.is_empty() && args[0] == "skills" && !(rest.len() > 0 && review_writes(ui, home, "skill", rest)?) { skills_command(ui, home, cwd, rest, watch)?; return 0 }
     if !args.is_empty() && args[0] == "skills" { return 0 }
     if !args.is_empty() && args[0] == "vault" { vault_command(ui, home, rest, watch)?; return 0 }
-    let serves = args.len() == 2 && args[0] == "gateway" && args[1] == "run"
+    let serves = args.len() >= 2 && args[0] == "gateway" && args[1] == "run"
+    let app = std.text.join([args[i].clone() for i in 2..args.len() if serves], " ")
     let api = !args.is_empty() && args[0] == "serve"
     let acp = args.len() == 1 && args[0] == "acp"
+    if args.len() >= 3 && args[0] == "gateway" && args[1] == "door" { let g = find_gateway(home, std.text.join([args[i].clone() for i in 2..args.len()], " "))?; g.extra.insert("pass", std.sys.Env.var_non_empty("RAFT_CHANNEL_TOKEN") ?? ""); open_door(home, g, watch)?; return 0 }
+    if serves && app.is_empty() { let all = [g.kind.clone() for g in load_gateways(home)? if g.listens()]; if all.len() > 1 { return run_all(ui, home, all, watch)? } }
+    if !args.is_empty() && args[0] == "a2a" { a2a_command(ui, home, rest, watch)?; return 0 }
     if !serves && !args.is_empty() && args[0] == "gateway" { gateway_command(ui, home, rest, watch)?; return 0 }
     if !args.is_empty() && !args[0].starts_with("-") && !serves && !api && !acp && manage(ui, home, cwd, args, watch)? { return 0 }
     let question: str = ""
@@ -171,14 +178,15 @@ fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> 
     let secrets = env_secrets()
     // Short ones would blank out ordinary text.
     for p in providers { if p.key.len() >= 8 { secrets.push(p.key.clone()) } }
-    if (try load_gateway(home)) is .Ok(.Some(g)) { secrets.push(g.secret.clone()) }
+    for p in load_peers(home) ?? [] { if p.token.len() >= 8 { secrets.push(p.token.clone()) } }
+    for g in load_gateways(home) ?? [] { for s in [g.secret.clone(), g.more("app_secret"), g.more("channel_secret")] { if s.len() >= 8 { secrets.push(s.clone()) } } }
     let draws = ui.color && tty && question.is_empty() && !is_child && !serves && !api && !acp
     let early: Vec<Key> = []
     if draws { ui.light = is_light(mut early) }
     let a = Agent {
         ui, live: new_live(ui, draws, home, cwd), home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: now.active_key(), providers, secrets, can_ask: serves || acp || tty && question.is_empty() && !is_child && !api, input,
         id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(),
-        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [], sites: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear(), asides: Vec.new_linear(), refused: [], cron_told: [], given: [], tasks: [], browser: Vec.new_linear(), plugins: if is_child { [] } else { load_plugins(home) }, on_card: is_child && std.sys.Env.var_non_empty("HERMES_KANBAN_TASK") is .Some(_)
+        shell: Shell { env: [] }, far: new_far(cfg, home, cwd), grants: Grants { commands: [], reads: [], writes: [], sites: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear(), asides: Vec.new_linear(), helpers: Vec.new_linear(), refused: [], cron_told: [], given: [], tasks: [], browser: Vec.new_linear(), plugins: if is_child { [] } else { load_plugins(home) }, on_card: is_child && std.sys.Env.var_non_empty("HERMES_KANBAN_TASK") is .Some(_)
     }
     defer close_agent(move a)
     if draws && full { a.live.enter_full(); a.refresh_live() }
@@ -190,8 +198,11 @@ fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> 
     if !is_child { a.start_mcp() }
     for k in unknown_hooks(cfg) { say_error(ui, "hooks in config.json: there's no event '$k', so those hooks never run. Events: ${std.text.join([e.clone() for e in HOOK_EVENTS], ", ")}") }
     if serves {
-        let .Some(g) = load_gateway(home)? else { fail Failed { msg: "no chat app is set up yet. Run: hermes-blood gateway" } }
-        if !g.listens() { fail Failed { msg: "${g.kind} can't be answered from here, or it's a group. This works only in a private chat with ${std.text.join([k.clone() for k in LISTENERS], ", ")}. Set that up with: hermes-blood gateway" } }
+        // With one that can be answered, that one, even if results go elsewhere.
+        let all = load_gateways(home)?
+        if all.is_empty() { fail Failed { msg: "no chat app is set up yet. Run: hermes-blood gateway" } }
+        let g = if app.is_empty() { all.find({ g => g.listens() }) ?? all[0].clone() } else { find_gateway(home, app)? }
+        if !g.listens() { fail Failed { msg: "${g.kind} can't be answered from here, or it's a group. This works only in a private chat with ${std.text.join([k.0.clone() for k in LISTENERS], ", ")}. Set that up with: hermes-blood gateway" } }
         a.serve(g, watch)?
         return 0
     }
@@ -199,6 +210,7 @@ fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> 
     if api { a.serve_api(if rest.is_empty() { SERVE_PORT } else { std.text.parse_u64(rest[0]) ?? 0 }, watch)?; return 0 }
     if !question.is_empty() {
         let ok = a.turn(question, watch)
+        a.end_far("", watch)
         if a.on_card { ok = a.finish_card(ok, watch) }
         if is_child { for w in a.refused { say("\n$mark${std.json.encode(w)}\n") } }
         if is_child && ok { say("\n$mark\n${a.msgs[a.msgs.len() - 1].content}\n") }
@@ -231,12 +243,13 @@ fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> 
                     try { if s.starts_with("!") { a.own_command(s[1..].trim(), watch)? } else { let _ = a.turn(a.with_references(s, watch)?, watch); a.read_aloud(watch) } } catch { Failed { msg } => { log_error(home, msg); say_error(a.ui, msg) } }
                     continue
                 }
-                let more = try { a.command(s, watch)? } catch { Failed { msg } => { log_error(home, msg); say_error(a.ui, msg); true } }
+                let more = try { if a.connects(s, watch)? { true } else { a.command(s, watch)? } } catch { Failed { msg } => { log_error(home, msg); say_error(a.ui, msg); true } }
                 if a.live.full.on { a.live.full_page(capital(clean(std.text.splitn(s, " ", 2)[0][1..].clone()))) }
                 if !more { break }
             }
         }
     }
+    a.end_far("", watch)
     let was_full = a.live.full.on
     a.live.leave_full()
     a.goodbye(was_full)
@@ -310,8 +323,7 @@ fn Agent.resume(mut a: Agent, id: str) needs { ConsoleInput, std.sys.Env, std.sy
     a.forget_shell()
     // A session that stopped mid-call has calls without answers, which servers refuse.
     a.msgs = repair(msgs)
-    // What is said next must not land behind the broken part, where the next resume would drop it.
-    if a.msgs.len() < msgs.len() { rewrite_session(a.home, id, a.msgs)? }
+    if a.msgs != msgs { rewrite_session(a.home, id, a.msgs)? }
     // The system prompt has changed since, so Anthropic would refuse the thinking that followed the old one.
     for i in 0..a.msgs.len() { a.msgs[i].blocks = "" }
     a.saved = a.msgs.len()
@@ -330,22 +342,36 @@ fn Agent.resume(mut a: Agent, id: str) needs { ConsoleInput, std.sys.Env, std.sy
     if a.ui.color { a.show_recap() }
 }
 
-/// Drops the end of a chat from the first tool call that never got its answers.
+/// Makes every tool call have its answer and every answer its call, as servers insist on.
 pub fn repair(msgs: Vec<Msg>) -> Vec<Msg> {
     let out: Vec<Msg> = []
     let i: u64 = 0
     while i < msgs.len() {
-        let n = msgs[i].tool_calls.len()
-        for k in 0..n {
-            if i + 1 + k >= msgs.len() || msgs[i + 1 + k].tool_call_id != msgs[i].tool_calls[k].id { return out }
+        let m = msgs[i].clone()
+        i += 1
+        if m.role == "tool" { continue }
+        out.push(m.clone())
+        for c in m.tool_calls {
+            if i < msgs.len() && msgs[i].tool_call_id == c.id { out.push(msgs[i].clone()); i += 1 }
+            else { out.push(Msg.tool(c.id, "[hermes-blood ended before this was done. It may have run in part or not at all: look before doing it again]")) }
         }
-        for k in 0..n + 1 { out.push(msgs[i + k].clone()) }
-        i += n + 1
     }
     out
 }
 
 /// Runs a slash command. False means leave.
+/// /gateway and /a2a ask for tokens, which only a chat at the terminal can do. False for every other line.
+fn Agent.connects(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Tty, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let w = shell_words(line)
+    if w.is_empty() || !["/gateway", "/platforms", "/a2a"].any({ c => c == w[0] }) { return false }
+    let rest = [w[i].clone() for i in 1..w.len()]
+    if rest.len() > 0 && rest[0] == "run" { fail Failed { msg: "run that in a terminal of its own: hermes-blood gateway run" } }
+    if w[0] == "/a2a" { a2a_command(a.ui, a.home, rest, watch)? } else { gateway_command(a.ui, a.home, rest, watch)? }
+    a.reload_settings()?
+    true
+}
+
 fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let parts = std.text.splitn(line, " ", 2)
@@ -428,7 +454,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
         "/btw" => a.btw(rest, watch)?
         "/bg" => a.start_bg(rest)?
         "/agents" => a.ui.tell("${clean(a.jobs.list().trim())}\n")
-        "/stop" => { a.jobs.clear(false); a.tasks = []; a.ui.tell("${a.ui.dim("background jobs and tasks are stopped")}\n") }
+        "/stop" => { a.end_far("", watch); a.jobs.clear(false); a.tasks = []; a.ui.tell("${a.ui.dim("background jobs and tasks are stopped")}\n") }
         "/personality" => a.personality(rest)?
         "/reasoning" => a.reasoning(rest)?
         "/tools" => a.show_tools(rest)?

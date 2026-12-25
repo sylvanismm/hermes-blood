@@ -27,7 +27,7 @@ const CORE_TOOLS: str = r#"
 {"type":"function","function":{"name":"write_file","description":"Create a file or replace all of it. Read an existing file first, or this refuses. Use patch for small edits.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
 {"type":"function","function":{"name":"patch","description":"Replace old_string with new_string in a file. old_string must match exactly and be unique unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
 {"type":"function","function":{"name":"search_files","description":"Search inside files with a regular expression, or find files by name with target 'files' and a glob such as *.py.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"target":{"type":"string","enum":["content","files"]},"path":{"type":"string"},"file_glob":{"type":"string","description":"Content search only: which file names to look in."},"limit":{"type":"integer"}},"required":["pattern"]}}},
-{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. The folder and environment variables carry over to the next call; aliases, functions and other variables don't, and the file tools stay in the working folder. The user is asked first unless it only looks or they allowed it before. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Return at once and leave it running, for servers and long jobs. Then use process_manage. It ends when hermes-blood does."},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string","description":"A folder for this command only."}},"required":["command"]}}},
+{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. The folder and environment variables carry over to the next call; aliases, functions and other variables don't, and the file tools stay in the working folder. Variables that look like keys or tokens are left out, unless the user names them in env_passthrough in config.json. The user is asked first unless it only looks or they allowed it before. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Return at once and leave it running, for servers and long jobs. Then use process_manage. It ends when hermes-blood does."},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string","description":"A folder for this command only."}},"required":["command"]}}},
 {"type":"function","function":{"name":"todo_list","description":"Keep a task list for work with 3 or more steps. Call without todos to read it. One item in_progress at a time; mark an item completed only once it's verified.","parameters":{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]}},"required":["id","content","status"]}},"merge":{"type":"boolean","description":"true updates items by id and adds new ones; false replaces the list."}}}}},
 {"type":"function","function":{"name":"clarify","description":"Ask the user questions when a decision is really theirs. Put the recommended choice first. Leave choices out for an open question.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question"]}}},"required":["questions"]}}},
 {"type":"function","function":{"name":"memory","description":"Save facts that matter in every session. target 'user' is who the user is; 'memory' is your notes on the environment and conventions. All operations apply together and the size limit counts only for the result. Don't store secrets, task progress or things that are easy to find again; procedures belong in a skill.","parameters":{"type":"object","properties":{"target":{"type":"string","enum":["memory","user"]},"operations":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string","enum":["add","patch","remove"]},"content":{"type":"string","description":"The new entry, or what replaces old_text."},"old_text":{"type":"string","description":"For patch and remove: text from exactly one entry."}},"required":["action"]}}},"required":["target","operations"]}}},
@@ -70,6 +70,8 @@ pub struct Agent {
     /// Set when the user presses Ctrl+C, so the turn ends.
     pub stop: bool = false
     pub shell: Shell
+    /// Where commands run, when that isn't this PC.
+    pub far: Option<Far> = .None
     pub grants: Grants
     pub jobs: view Jobs
     /// A subagent: it can't start others, change memory or skills, or save its chat.
@@ -95,6 +97,7 @@ pub struct Agent {
     pub tasks: Vec<(str, str)>
     /// The Telegram chat this session is held in.
     pub phone: Option<Phone> = .None
+    helpers: Vec<Job>
     /// The editor that started this with `hermes-blood acp`.
     pub editor: Option<Editor> = .None
     /// When that chat was last looked at.
@@ -148,7 +151,8 @@ pub fn tool_names(list: str) -> Vec<str> {
 
 /// Every tool there is, also those turned off. A feature adds its own definitions here.
 pub fn Agent.all_tools(a: Agent) -> str {
-    let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL]
+    let core = if a.far is .Some(f) { far_words(CORE_TOOLS.trim(), f.p) } else { CORE_TOOLS.trim() }
+    let groups: Vec<str> = [core, JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL]
     if has_toolset(a.cfg, "kanban") || a.on_card { groups.push(BOARD_TOOLS.trim()) }
     if !a.is_child { groups.push(DELEGATE_TOOLS.trim()); groups.push(CRON_TOOL.clone()); groups.push(CODE_TOOL.clone()); groups.push(BROWSER_TOOL.clone()) }
     groups.push(SPEECH_TOOL.clone())
@@ -158,6 +162,7 @@ pub fn Agent.all_tools(a: Agent) -> str {
         if a.cfg.video_model is .Some(f) && a.host_of_provider(f) == "api.x.ai" { groups.push(XAI_VIDEO_TOOLS.trim()) }
     }
     if has_toolset(a.cfg, "vault") && !a.is_child { groups.push(VAULT_TOOL.clone()) }
+    if has_toolset(a.cfg, "a2a") && !a.is_child { groups.push(A2A_TOOL.trim()) }
     if has_toolset(a.cfg, "discord") { groups.push(discord_tools()) }
     if has_toolset(a.cfg, "computer_use") && a.can_ask { groups.push(DESK_TOOL.clone()) }
     if has_toolset(a.cfg, "x_search") { groups.push(X_TOOL.clone()) }
@@ -273,7 +278,7 @@ fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.
 fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "this needs the user's approval, and nobody can be asked in this mode. Not done." } }
     // Only what an answer could cover for longer: secrets, .git and hermes-blood's own folder offer none.
-    if (a.yolo || a.cfg.approvals == "off") && (!always.is_empty() || !forever.is_empty()) && !is_ruinous(what) { return .Once }
+    if (a.yolo || a.cfg.approvals == "off") && (!always.is_empty() || !forever.is_empty()) && !is_ruinous(what) && !touches_secret(what) { return .Once }
     if a.editor is .Some(_) { return a.ask_editor(what, always, forever, watch)? }
     if a.phone is .Some(_) {
         let yes = std.text.ascii_lower_str(a.ask_phone("${reveal(what)}\n\nAllow? Answer yes or no${if always.is_empty() { "" } else { ", or always for this session: ${reveal(always)}" }}", watch)?)
@@ -329,6 +334,10 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
     if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob" || name == "cronjob_manage" || name == "execute_code" || name == "browser") { fail Failed { msg: "a subagent can't use $name" } }
     if a.cfg.disabled_tools.contains(name) { fail Failed { msg: "the user turned $name off" } }
     match name {
+        "read_file" if a.far is .Some(_) => a.read_far(decode_args<ReadArgs>(raw)?, watch)?
+        "write_file" if a.far is .Some(_) => { let x = decode_args<WriteArgs>(raw)?; a.write_far(x.path, x.content, watch)? }
+        "patch" if a.far is .Some(_) => a.patch_far(decode_args<PatchArgs>(raw)?, watch)?
+        "search_files" if a.far is .Some(_) => a.search_far(decode_args<SearchArgs>(raw)?, watch)?
         "read_file" => {
             let x = decode_args<ReadArgs>(raw)?
             a.mark(name, x.path)
@@ -428,6 +437,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         "video_generate" | "xai_video_edit" | "xai_video_extend" => a.make_video(name, decode_args<VideoArgs>(raw)?, watch)?
         "video_analyze" => a.watch_video(decode_args<WatchArgs>(raw)?, watch)?
         "browser_vault" => a.use_vault(decode_args<VaultArgs>(raw)?, watch)?
+        "a2a" => a.use_a2a(decode_args<A2aArgs>(raw)?, watch)?
         "discord" | "discord_admin" => a.use_discord(name, decode_args<DiscordArgs>(raw)?, watch)?
         "computer_use" => a.use_computer(decode_args<DeskArgs>(raw)?, watch)?
         "x_search" => a.search_posts(decode_args<PostArgs>(raw)?, watch)?

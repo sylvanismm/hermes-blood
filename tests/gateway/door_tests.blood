@@ -1,0 +1,96 @@
+namespace hermes
+
+fn call(g: Gateway, how: str, target: str, name: str, value: str, body: str, now: i64) -> (str, str, Vec<str>) fails { Failed } {
+    let .Some(q) = read_request(std.bytes.of_str("$how $target HTTP/1.1\r\n$name: $value\r\nContent-Length: ${body.len()}\r\n\r\n$body"))? else { fail Failed { msg: "none" } }
+    g.door_says(q, now)
+}
+
+fn with(kind: str, more: Vec<(str, str)>) -> Gateway { let g = Gateway { kind: kind.clone(), secret: "s", chat: "49170", url: "p1", user: "me" }; for (k, v) in more { g.extra.insert(k.clone(), v.clone()) }; g }
+fn line_event(from: str) -> str { "{\"events\":[{\"type\":\"message\",\"webhookEventId\":\"e1\",\"timestamp\":1000000,\"source\":$from,\"message\":{\"type\":\"text\",\"text\":\"hi\"}}]}" }
+fn teams_token(claims: str) -> str { "${url64("{\"alg\":\"RS256\"}")}.${url64(claims)}.c2ln" }
+fn claims_of(iss: str, aud: str, exp: u64, url: str) -> str { "{\"iss\":\"$iss\",\"aud\":\"$aud\",\"exp\":$exp,\"nbf\":900,\"serviceurl\":\"$url\"}" }
+fn chat_says(who: str, kind: str, space: str) -> str { "{\"sender\":{\"email\":\"$who\",\"type\":\"$kind\"},\"text\":\"hi\",\"space\":{\"name\":\"$space\",\"type\":\"DM\"}}" }
+fn simplex_item(id: u64, kind: str) -> str { "{\"chatInfo\":{\"type\":\"$kind\",\"contact\":{\"contactId\":$id}},\"chatItem\":{\"chatDir\":{\"type\":\"directRcv\"},\"content\":{\"type\":\"rcvMsgContent\",\"msgContent\":{\"type\":\"text\",\"text\":\"hi\"}}}}" }
+fn ask_line_app(body: str) -> (str, str, Vec<str>) fails { Failed } { call(with("LINE", [("channel_secret", "chan")]), "POST", "/line/webhook", "X-Line-Signature", std.enc.base64_str(std.crypto.hmac_sha256(std.bytes.of_str("chan"), std.bytes.of_str(body)), .Standard), body, 1000)? }
+fn json(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+test "WhatsApp: only signed, new messages of the user" {
+    let g = with("WhatsApp", [("app_secret", "app")])
+    let body = "{\"entry\":[{\"changes\":[{\"value\":{\"metadata\":{\"phone_number_id\":\"p1\"},\"messages\":[{\"id\":\"a\",\"from\":\"49170\",\"timestamp\":\"1000\",\"type\":\"text\",\"text\":{\"body\":\"hi\"}},{\"id\":\"b\",\"from\":\"666\",\"timestamp\":\"1000\",\"type\":\"text\",\"text\":{\"body\":\"stranger\"}},{\"id\":\"c\",\"from\":\"49170\",\"timestamp\":\"1\",\"type\":\"text\",\"text\":{\"body\":\"old\"}}]}}]}]}"
+    let sig = "sha256=${mac_hex("app", std.bytes.of_str(body))}"
+    let good = call(g, "POST", "/whatsapp/webhook", "X-Hub-Signature-256", sig, body, 1010)?
+    assert good.0 == "200 OK" && good.2.len() == 1 && good.2[0].contains("\"text\":\"hi\"")
+    assert call(g, "POST", "/whatsapp/webhook", "X-Hub-Signature-256", sig, "$body ", 1010)?.0.starts_with("401") && call(with("WhatsApp", []), "POST", "/whatsapp/webhook", "X-Hub-Signature-256", "sha256=${mac_hex("", std.bytes.of_str(body))}", body, 1010)?.0.starts_with("401")
+    assert call(g, "GET", "/whatsapp/webhook?hub.mode=subscribe&hub.challenge=77&hub.verify_token=${g.verify_word()}", "A", "b", "", 0)?.1 == "77"
+    assert call(g, "GET", "/whatsapp/webhook?hub.challenge=77&hub.verify_token=x", "A", "b", "", 0)?.0.starts_with("403") && call(g, "POST", "/other", "A", "b", "", 0)?.0.starts_with("404")
+}
+
+test "LINE: signed, from the user, not from a group" {
+    let g = with("LINE", [("channel_secret", "chan")])
+    assert ask_line_app(line_event("{\"type\":\"user\",\"userId\":\"49170\"}"))?.2.len() == 1 && ask_line_app(line_event("{\"type\":\"group\",\"groupId\":\"g\",\"userId\":\"49170\"}"))?.2.is_empty() && ask_line_app(line_event("{\"type\":\"user\",\"userId\":\"x\"}"))?.2.is_empty()
+    assert call(g, "POST", "/line/webhook", "X-Line-Signature", "bad", line_event("{}"), 1000)?.0.starts_with("401")
+}
+
+test "Teams: a token for this bot, a private chat, Microsoft's own server" {
+    let g = with("Teams bot", [])
+    let at = "https://smba.trafficmanager.net/emea/"
+    let body = json("{\"type\":\"message\",\"id\":\"1\",\"text\":\"hi\",\"serviceUrl\":\"$at\",\"from\":{\"aadObjectId\":\"me\"},\"conversation\":{\"id\":\"a:1_x\",\"conversationType\":\"personal\"}}")
+    let api = "https://api.botframework.com"
+    assert teams_claims(g, teams_token(claims_of(api, "p1", 2000, at)), body, 1000)
+    for bad in [claims_of("https://evil.org", "p1", 2000, at), claims_of(api, "p2", 2000, at), claims_of(api, "p1", 900, at), claims_of(api, "p1", 2000, "https://evil.org/")] { assert !teams_claims(g, teams_token(bad), body, 1000) }
+    assert !teams_claims(g, "${url64("{\"alg\":\"none\"}")}.${url64(claims_of(api, "p1", 2000, at))}.", body, 1000) && !teams_claims(g, "junk", body, 1000)
+    assert read_teams(g, body).len() == 1 && read_teams(with("Teams bot", []), json("{\"type\":\"message\",\"text\":\"hi\",\"serviceUrl\":\"$at\",\"from\":{\"aadObjectId\":\"you\"},\"conversation\":{\"id\":\"a\",\"conversationType\":\"personal\"}}")).is_empty()
+    for (url, good) in [(at, true), ("http://smba.trafficmanager.net/", false), ("https://smba.trafficmanager.net.evil.org/", false), ("https://evil.org/smba.trafficmanager.net", false), ("https://smba.trafficmanager.net@evil.org/", false)] { assert is_teams_host(url) == good }
+}
+
+test "Raft only wakes, and only with this run's word" {
+    let g = with("Raft", [("pass", "word")])
+    assert call(g, "POST", "/wake", "x-raft-bridge-token", "word", "{}", 0)?.2.len() == 1 && call(g, "POST", "/wake", "x-raft-bridge-token", "other", "{}", 0)?.2.is_empty() && call(with("Raft", []), "POST", "/wake", "x-raft-bridge-token", "", "{}", 0)?.2.is_empty()
+}
+
+test "what isn't new isn't said twice" {
+    assert unseen([("a", "one"), ("b", "two")], "") == ([], "a,b") && unseen([("a", "one"), ("b", " two "), ("c", "")], "a") == (["two"], "a,b,c") && unseen([], "") == ([], "0") && unseen([], "a") == ([], "a") && unseen([("a", "first")], "0") == (["first"], "a")
+    let rows = json_rows("{\"id\":\"x\",\"time\":10,\"event\":\"message\",\"message\":\"one\"}\n{\"id\":\"y\",\"time\":10,\"event\":\"message\",\"message\":\"two\"}\n{\"event\":\"open\",\"time\":99}\n")
+    assert read_notes(rows, "9") == (["one", "two"], "10,x,y") && read_notes(rows, "10,x").0 == ["two"] && read_notes(rows, "10,x,y").0.is_empty() && read_notes([], "10,x") == ([], "10,x")
+}
+
+test "each app's own form of the user's message" {
+    let sms = Gateway { kind: "SMS", secret: "s", user: "AC", url: "+1", chat: "+49" }
+    assert read_sms(sms, json("{\"messages\":[{\"sid\":\"2\",\"from\":\"+49\",\"to\":\"+1\",\"direction\":\"inbound\",\"body\":\"later\"},{\"sid\":\"1\",\"from\":\"+49\",\"to\":\"+1\",\"direction\":\"inbound\",\"body\":\"first\"},{\"sid\":\"3\",\"from\":\"+1\",\"to\":\"+49\",\"direction\":\"outbound-api\",\"body\":\"mine\"}]}")) == [("1", "first"), ("2", "later")]
+    let b = json("[{\"id\":\"2\",\"kind\":9,\"pubkey\":\"ME\",\"created_at\":5,\"content\":\"b\"},{\"id\":\"1\",\"kind\":9,\"pubkey\":\"me\",\"created_at\":4,\"content\":\"a\"},{\"id\":\"3\",\"kind\":7,\"pubkey\":\"me\",\"created_at\":6,\"content\":\"+\"},{\"id\":\"4\",\"kind\":9,\"pubkey\":\"you\",\"created_at\":6,\"content\":\"no\"}]")
+    assert read_buzz(with("Buzz", []), b) == [("1", "a"), ("2", "b")]
+    let g = with("Google Chat bot", [])
+    assert read_google(g, json("{\"type\":\"MESSAGE\",\"message\":${chat_says("Me", "HUMAN", "spaces/A1")}}")) == ("hi", "spaces/A1") && read_google(g, json("{\"chat\":{\"messagePayload\":{\"message\":${chat_says("me", "HUMAN", "spaces/A1")}}}}")) == ("hi", "spaces/A1")
+    for bad in ["{\"type\":\"MESSAGE\",\"message\":${chat_says("you", "HUMAN", "spaces/A1")}}", "{\"type\":\"MESSAGE\",\"message\":${chat_says("me", "BOT", "spaces/A1")}}", "{\"type\":\"MESSAGE\",\"message\":${chat_says("me", "HUMAN", "spaces/../x")}}", "{\"type\":\"ADDED_TO_SPACE\",\"message\":${chat_says("me", "HUMAN", "spaces/A1")}}", "{\"type\":\"MESSAGE\",\"space\":{\"name\":\"spaces/B\",\"type\":\"ROOM\"},\"message\":${chat_says("me", "HUMAN", "spaces/A1")}}"] { assert read_google(g, json(bad)).0 == "" }
+    let p = with("Photon", [])
+    assert spool_row(p, json("{\"space\":{\"id\":\"s1\",\"type\":\"dm\"},\"sender\":{\"id\":\"me\"},\"content\":{\"type\":\"reply\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}")) == (["hi"], "s1") && spool_row(p, json("{\"space\":{\"id\":\"s1\",\"type\":\"group\"},\"sender\":{\"id\":\"me\"},\"content\":{\"type\":\"text\",\"text\":\"hi\"}}")).0.is_empty()
+    let x = Gateway { kind: "SimpleX", secret: "", chat: "4", user: "4" }
+    assert spool_row(x, json("{\"resp\":{\"Right\":{\"type\":\"newChatItems\",\"chatItems\":[${simplex_item(4, "direct")},${simplex_item(5, "direct")},${simplex_item(4, "group")}]}}}")).0 == ["hi"]
+}
+
+test "IRC lines are short and none hides a command" {
+    assert irc_lines("a\r\nQUIT\n\nb ") == ["a", "QUIT", "b"]
+    let long = irc_lines(std.text.join(["wörd" for _ in 0..200], " "))
+    assert long.len() > 2 && long.all({ l => l.len() <= 400 && !l.contains("\n") }) && std.text.join(long, " ") == std.text.join(["wörd" for _ in 0..200], " ")
+}
+
+test "several apps are kept, and an old file still counts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("apps")?
+        defer t.close()?
+        let home = t.path().clone()
+        assert load_gateways(home)?.is_empty()
+        save(gateway_path(home), "{\"kind\":\"Telegram\",\"secret\":\"1:a\",\"chat\":\"5\"}")?
+        assert load_gateway(home)? is .Some(g) && g.listens()
+        add_gateway(home, Gateway { kind: "Discord bot", secret: "d", chat: "1", user: "2" })?
+        add_gateway(home, Gateway { kind: "Teams bot", secret: "t", chat: "1", user: "2" })?
+        add_gateway(home, find_gateway(home, "telegram")?)?
+        assert [g.kind.clone() for g in load_gateways(home)?] == ["Telegram", "Teams bot", "Discord bot"] && find_gateway(home, "discord")?.secret == "d" && (try find_gateway(home, "slack")) is .Err(_)
+        let g = find_gateway(home, "teams-bot")?
+        g.extra.insert("room", "r1")
+        g.extra.insert("token", "never")
+        keep_room(home, g)?
+        assert find_gateway(home, "teams bot")?.more("room") == "r1" && !read_if_exists(gateway_path(home))?.contains("never")
+        assert read_if_exists(spool_path(home, "Teams bot"))?.is_empty()
+    }
+}

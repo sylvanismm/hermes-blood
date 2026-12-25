@@ -17,3 +17,25 @@ test "patch refuses anything looser" {
     // Tabs in the file and new, deeper spaces: a guess could change what the code does.
     assert (try replace_text("\tif a:\n", "    if a:\n", "    if a:\n        b()\n", false)) is .Err(_)
 }
+
+@derive(std.Json)
+struct Edit { text: str, old: str, new: str, all: bool, out: Option<str>, how: Option<str> }
+
+// edits.json: what the original's edit-matching tests ask for, with its answers. Refusing is fine, another result isn't.
+// Left out: four where this one is better, since it moves new lines to the file's indentation and keeps a typed `\t` as it is.
+test "an edit gives what the original gives, or is refused" {
+    provide { std.sys.Host } {
+        let edits = std.json.decode<Vec<Edit>>(read_text_file("tests/tools/edits.json")?)?
+        assert edits.len() > 40
+        let wrong: Vec<str> = []
+        let same: u64 = 0
+        for e in edits {
+            let got = try replace_text(e.text, e.old, e.new, e.all)
+            if got is .Ok(t) {
+                if e.out is .Some(o) && o == t { same += 1 } else { wrong.push("${e.how ?? "-"}: ${e.old} => $t") }
+            } else if e.how is .Some(h) && h == "exact" { wrong.push("refused: ${e.old}") }
+        }
+        if !wrong.is_empty() { fail Failed { msg: std.text.join(wrong, "\n----\n") } }
+        assert same >= 13
+    }
+}

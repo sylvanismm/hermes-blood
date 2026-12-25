@@ -10,6 +10,10 @@ pub struct Config {
     pub context_tokens: u64 = 128000
     /// Commands that run without asking, such as `npm test` or `cargo build *`. Only the user adds to it: by hand, or with a yes.
     @std.Json(omit_empty: true) pub allow_commands: Vec<str> = []
+    /// Environment variables that look like keys but that commands and scripts may have, such as "GH_TOKEN".
+    @std.Json(omit_empty: true) pub env_passthrough: Vec<str> = []
+    /// Where commands, the file tools and scripts run, when that isn't this PC. See hermes-blood sandbox.
+    @std.Json(omit_empty: true) pub sandbox: Option<Place> = .None
     /// How many subagents run at the same time, and how long each may take.
     pub subagents: u64 = 3
     pub subagent_seconds: u64 = 900
@@ -145,6 +149,13 @@ pub fn env_secrets() -> Vec<str> needs { std.sys.Env } {
         if secret && value.len() >= 8 && !value.contains("\\") { out.push(value.clone()) }
     }
     out
+}
+
+/// The environment for what the model runs: without what looks like a secret, except the variables named in `keep`.
+pub fn plain_env(keep: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let hidden = env_secrets()
+    let names = [std.text.ascii_upper_str(n) for n in keep]
+    ["$k=$v" for (k, v) in std.sys.Env.vars() if !hidden.contains(v) || names.contains(std.text.ascii_upper_str(k))]
 }
 
 /// Writes a whole file, making its folder first. The old file survives a failed write.

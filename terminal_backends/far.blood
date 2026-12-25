@@ -1,0 +1,298 @@
+/// The terminal, the file tools and scripts, when the setting `sandbox` sends them somewhere else. See sandbox.blood.
+namespace hermes
+
+/// What the system prompt says about where things run.
+pub fn where_line(sandbox: Option<Place>, cwd: str) -> str {
+    let .Some(p) = sandbox else { return "System: Windows. Shell: Windows PowerShell 5.1. Working folder: $cwd" }
+    let here = if p.kind == "docker" && p.mount { "The user's folder $cwd is /workspace there." } else { "The user's PC, with the folder $cwd, can't be seen from there." }
+    "Commands, the file tools and scripts run in ${p.label()}. Shell: bash. Working folder: ${p.start()}. $here"
+}
+
+/// The description of the terminal tool for that place.
+pub fn far_words(tools: str, p: Place) -> str {
+    let text = tools.replace("Run a Windows PowerShell 5.1 command and get its output.", "Run a bash command in ${std.json.encode(p.label()).trim_matches("\"")} and get its output.")
+    if p.is_apart() { text.replace(" The user is asked first unless it only looks or they allowed it before.", "") } else { text }
+}
+
+/// Takes over the setting, also when it changes during a chat.
+pub fn Agent.set_far(mut a: Agent, cfg: Config) {
+    let new = new_far(cfg, a.home, a.cwd)
+    let old = if a.far is .Some(f) { Option<Place>.Some(f.p.clone()) } else { Option<Place>.None }
+    if old == cfg.sandbox { return }
+    a.system = a.system.replace(where_line(old, a.cwd), where_line(cfg.sandbox, a.cwd))
+    a.far = new
+    a.seen = Map.new()
+}
+
+/// Ends background jobs there: the one called `id`, or all.
+pub fn Agent.end_far(mut a: Agent, id: str, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let .Some(f) = a.far.clone() else { return }
+    for (job, at) in f.jobs { if id.is_empty() || job == id { f.end_job(at, watch) } }
+    f.jobs = [j.clone() for j in f.jobs if !id.is_empty() && j.0 != id]
+    a.far = .Some(f)
+}
+
+/// Runs a script there and keeps what was learned about the place.
+fn Agent.in_far(mut a: Agent, script: str, id: str, limit: u64, watch: std.sys.SignalWatcher) -> FarEnd
+    needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let .Some(f) = a.far.clone() else { fail Failed { msg: "there's no sandbox" } }
+    let stop = false
+    let got = try f.run(script, id, limit, watch, mut stop) { a.live.tick(watch) }
+    a.live.wipe()
+    a.stop = a.stop || stop
+    a.far = .Some(f)
+    got?
+}
+
+fn Agent.far_place(a: Agent) -> Far fails { Failed } { a.far.clone() ?? fail Failed { msg: "there's no sandbox" } }
+
+fn Agent.run_far(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let f = a.far_place()?
+    a.mark("terminal", x.command)
+    let dir = if !x.workdir.is_empty() { x.workdir.clone() } else if f.dir.is_empty() { f.p.start() } else { f.dir.clone() }
+    let grant = "${f.p.kind} ${f.p.host}\n${f.env}\n$dir\n${x.command}"
+    // `git` can run programs that the folder's own settings name, and here nobody checks whose folder it is.
+    let looks = is_read_only(x.command) && !x.command.trim().starts_with("git")
+    if !f.p.is_apart() && !looks && !a.grants.commands.contains(grant) {
+        if a.approve_or_always("  in $dir, ${f.p.label()}\n  ${x.command.replace("\n", "\n  ")}", "this exact command", watch)? { a.grants.commands.push(grant) }
+    }
+    let mark = new_mark()?
+    let id = mark.trim_matches(":")
+    let env = std.sys.Env.vars()
+    let took = std.text.join(["export $k=${sh_quote(v)}\n" for (k, v) in env if f.keep.contains(k)], "")
+    let script = far_script(x.command, id, dir, "$took${f.env}", if x.background { "" } else { mark })
+    if x.background {
+        if f.p.is_cloud() { fail Failed { msg: "background commands can't be watched in ${f.p.label()}. Start it with nohup, > FILE 2>&1 and &, and read the file" } }
+        let stop = false
+        f.start(watch, mut stop) { a.live.tick(watch) }?
+        a.live.wipe()
+        let job = a.jobs.start(x.command, f.client(FAR_RUN.replace("LIMIT", "0"))?, "${std.enc.base64_str(std.bytes.of_str(script), .Standard)}\n")?
+        f.jobs.push((job.clone(), id))
+        a.far = .Some(f)
+        a.note("started as $job")
+        return "Started as $job. Use process_manage to read it, wait for it or stop it."
+    }
+    let limit = if x.timeout == 0 || x.timeout > 600 { 600 } else { x.timeout }
+    let end = a.in_far(script, id, limit, watch)?
+    let (text, state) = split_state(end.text, mark)
+    if !state.is_empty() && a.far.clone() is .Some(now) {
+        let parts = std.text.splitn(state[0], "\n", 2)
+        if x.workdir.is_empty() { now.dir = parts[0].clone() }
+        if parts.len() > 1 && !parts[1].trim().is_empty() { now.env = parts[1].clone() }
+        a.far = .Some(now)
+    }
+    let out = squeeze(text.trim(), 30000)
+    if end.cut { out = "[only the last 5 MB of output was kept]\n$out" }
+    let last = if end.late { "stopped after $limit seconds" } else { "exit code ${end.code}" }
+    let lines = count_lines(out)
+    a.note("$last, $lines line${if lines == 1 { "" } else { "s" }}")
+    if a.far.clone() is .Some(now) && !now.dir.is_empty() && now.dir != f.p.start() { last.push(", now in ${now.dir}") }
+    if out.is_empty() { "[$last, no output]" } else { "$out\n[$last]" }
+}
+
+/// A script of hermes-blood's own in the start folder. It answers with "E REASON" where something is wrong.
+fn Agent.far_step(mut a: Agent, script: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let f = a.far_place()?
+    let mark = new_mark()?
+    let id = mark.trim_matches(":")
+    let got = a.in_far(far_script("printf '\\n$mark\\n'\n$script", id, f.p.start(), "", ""), id, 60, watch)?
+    if got.late { fail Failed { msg: "it took longer than 60 seconds" } }
+    // What a login prints comes before the mark.
+    let at = std.text.find(got.text, "\n$mark\n") ?? fail Failed { msg: if got.text.trim().is_empty() { "the sandbox gave no answer" } else { one_line(got.text, 400) } }
+    let text = got.text[at + mark.len() + 2..].clone()
+    if text.starts_with("E ") { fail Failed { msg: one_line(text[2..].clone(), 400) } }
+    text
+}
+
+const FAR_REAL: str = r#"f=PATH; pwd -P; (cd && pwd -P); realpath -m -- "$f" 2>/dev/null || (cd -- "$(dirname -- "$f")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$f")")"#
+
+/// Whether touching `real` needs a yes: outside the start folder, or the name of a secret. In a home folder everything does.
+pub fn far_needs_ok(real: str, start: str, home: str, writes: bool) -> bool {
+    let inside = real == start || real.starts_with("$start/")
+    let parts = real.split("/")
+    !inside || start == home || start == "/" || is_secret_name(real) || (writes && parts.contains(".git"))
+}
+
+/// Asks about a path where that place isn't cut off from what is the user's.
+fn Agent.check_far(mut a: Agent, path: str, what: str, writes: bool, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let f = a.far_place()?
+    if f.p.is_apart() { return }
+    let lines = a.far_step(FAR_REAL.replace("PATH", sh_path(path)), watch)?.trim().split("\n")
+    if lines.len() != 3 { fail Failed { msg: "couldn't find out where $path is there" } }
+    let real = lines[2].clone()
+    if !far_needs_ok(real, lines[0], lines[1], writes) { return }
+    let folder = real[0..std.text.rfind(real, "/") ?? 0].clone()
+    let grant = "${if writes { "write" } else { "read" }} ${f.p.host} $folder"
+    if a.grants.commands.contains(grant) { return }
+    let secret = is_secret_name(real) || real.split("/").contains(".git")
+    if a.approve_or_always("  $what $real\n  in ${f.p.label()}", if secret { "" } else { folder }, watch)? { a.grants.commands.push(grant) }
+}
+
+const FAR_READ: str = r#"f=PATH
+if [ -d "$f" ]; then echo D; ls -lA -- "$f"; exit; fi
+[ -f "$f" ] || { echo "E there's no file PATH"; exit; }
+[ "$(wc -c < "$f")" -le 3500000 ] || { echo "E the file is over 3.5 MB. Use the terminal to read a part of it"; exit; }
+[ -r "$f" ] || { echo "E no right to read it"; exit; }
+echo F; cksum < "$f" | cut -d ' ' -f 1; base64 < "$f" | tr -d '\n'"#
+
+/// The text of a file there and its checksum, or a folder's list.
+fn Agent.load_far(mut a: Agent, path: str, watch: std.sys.SignalWatcher) -> (str, str)
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let got = std.text.splitn(a.far_step(FAR_READ.replace("PATH", sh_path(path)), watch)?, "\n", 3)
+    if got[0] == "D" { return ("", std.text.join([got[i].clone() for i in 1..got.len()], "\n")) }
+    if got.len() < 3 || got[0] != "F" { fail Failed { msg: one_line(std.text.join(got, " "), 300) } }
+    let bytes = try { std.enc.base64_decode_vec(got[2].trim(), .Standard)? } catch { _ => fail Failed { msg: "the file didn't come over whole" } }
+    let text = try { std.text.from_utf8(bytes)? } catch { _ => fail Failed { msg: "$path isn't UTF-8 text" } }
+    (got[1].trim(), text)
+}
+
+fn Agent.read_far(mut a: Agent, x: ReadArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("read_file", x.path)
+    a.check_far(x.path, "read", false, watch)?
+    let (sum, text) = a.load_far(x.path, watch)?
+    if sum.is_empty() { return squeeze(text, 50000) }
+    a.seen.insert(x.path.clone(), (std.text.parse_u64(sum) ?? 0).to_i64())
+    number_lines(text, x.offset, x.limit)?
+}
+
+const FAR_WRITE: str = r#"f=PATH; p=/tmp/.hb-PART
+[ -d "$f" ] && { echo "E PATH is a folder"; rm -f $p; exit; }
+if [ -e "$f" ] && [ "$(cksum < "$f" | cut -d ' ' -f 1)" != "SUM" ]; then echo "E PATH exists and you haven't read its current version. Read it first, then write."; rm -f $p; exit; fi
+mkdir -p -- "$(dirname -- "$f")" && cat $p > "$f" || { echo "E couldn't write it"; rm -f $p; exit; }
+rm -f $p; echo "OK $(cksum < "$f" | cut -d ' ' -f 1)""#
+
+/// Puts `text` in the file, in pieces, and only over the version with that checksum.
+fn Agent.store_far(mut a: Agent, path: str, text: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let part = "${new_mark()?.trim_matches(":")}.part"
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let script = "umask 077; : > /tmp/.hb-$part\n"
+    while at < bytes.len() {
+        let to = std.num.min(at + FAR_PIECE, bytes.len())
+        script.push("echo '${std.enc.base64_str(bytes[at..to], .Standard)}' | base64 -d >> /tmp/.hb-$part\n")
+        at = to
+        if at < bytes.len() { let _ = a.far_step(script, watch)?; script = "" }
+    }
+    let end = FAR_WRITE.replace("PART", part).replace("SUM", "${a.seen.get(path) ?? -1}").replace("PATH", sh_path(path))
+    let said = a.far_step("${script}umask 022\n$end", watch)?
+    let sum = std.text.parse_u64(said.replace("OK", "").trim()) ?? fail Failed { msg: "couldn't write it: ${one_line(said, 300)}" }
+    a.seen.insert(path.clone(), sum.to_i64())
+}
+
+fn Agent.write_far(mut a: Agent, path: str, text: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.marks("write_file", "$path (${count_lines(text)} lines)", path)
+    a.check_far(path, "write", true, watch)?
+    a.store_far(path, text, watch)?
+    "Wrote $path (${text.len()} bytes).${if a.cfg.security_guidance { security_notes(path, text) } else { "" }}"
+}
+
+fn Agent.patch_far(mut a: Agent, x: PatchArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("patch", x.path)
+    a.check_far(x.path, "change", true, watch)?
+    let (sum, old) = a.load_far(x.path, watch)?
+    if sum.is_empty() { fail Failed { msg: "${x.path} is a folder" } }
+    a.seen.insert(x.path.clone(), (std.text.parse_u64(sum) ?? 0).to_i64())
+    a.store_far(x.path, replace_text(old, x.old_string, x.new_string, x.replace_all)?, watch)?
+    if !a.ui.color { say(clean(clip("${marked(x.old_string, "  - ")}${marked(x.new_string, "  + ")}", 1200))) }
+    "Changed ${x.path}.${if a.cfg.security_guidance { security_notes(x.path, x.new_string) } else { "" }}"
+}
+
+const FAR_SKIP: str = "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=__pycache__ --exclude-dir=.venv --exclude-dir=target --exclude=.env --exclude='.env.*' --exclude='id_*' --exclude='*.pem' --exclude='*.key' --exclude='credentials*'"
+
+/// The command that looks for `x` there.
+pub fn far_search(x: SearchArgs) -> str {
+    let max = if x.limit == 0 || x.limit > 500 { 500 } else { x.limit }
+    let root = sh_path(x.path)
+    let start = "[ -e $root ] || { echo \"E there's no such file or folder\"; exit; }\n"
+    if x.target == "files" { return "${start}find $root \\( -name .git -o -name node_modules -o -name __pycache__ -o -name .venv -o -name target \\) -prune -o -type f -name ${sh_quote(x.pattern)} -print 2>/dev/null | head -n $max" }
+    let only = if x.file_glob.is_empty() { "" } else { " --include=${sh_quote(x.file_glob)}" }
+    "${start}m=-E; echo a | grep -qP a 2>/dev/null && m=-P\ngrep -rnI $$m $FAR_SKIP$only -e ${sh_quote(x.pattern)} -- $root 2>&1 | cut -c 1-400 | head -n $max"
+}
+
+fn Agent.search_far(mut a: Agent, x: SearchArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("search_files", x.pattern)
+    a.check_far(x.path, "search", false, watch)?
+    let out = a.far_step(far_search(x), watch)?.trim()
+    if out.is_empty() { "No matches." } else { squeeze(out, 50000) }
+}
+
+/// Where a script's Python runs there: the command for this PC, and the id that ends it.
+fn Agent.far_python(mut a: Agent, start: str, watch: std.sys.SignalWatcher) -> (std.sys.Command, str)
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let f = a.far_place()?
+    let stop = false
+    f.start(watch, mut stop) { a.live.tick(watch) }?
+    a.live.wipe()
+    a.far = .Some(f.clone())
+    let id = new_mark()?.trim_matches(":")
+    let code = std.enc.base64_str(std.bytes.of_str(start), .Standard)
+    // A `~` only works outside quotes, which sh_path sees to.
+    (f.client("echo $$$$ > /tmp/.hb-$id; cd -- ${sh_path(f.p.start())} && exec python3 -u -X utf8 -c \"$$(echo $code | base64 -d)\"")?, id)
+}
+
+/// A cloud with an HTTP interface runs the script to its end and then answers, so it can't call tools.
+fn Agent.cloud_code(mut a: Agent, code: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let f = a.far_place()?
+    if code.contains("hermes_tools") { fail Failed { msg: "scripts can't call your tools in ${f.p.label()}. Use plain Python there" } }
+    let id = new_mark()?.trim_matches(":")
+    let got = a.in_far(far_script("echo '${std.enc.base64_str(std.bytes.of_str(code), .Standard)}' | base64 -d > /tmp/.hb-$id.py; python3 -u -X utf8 /tmp/.hb-$id.py; c=$$?; rm -f /tmp/.hb-$id.py; exit $$c", id, f.p.start(), "", ""), id, CODE_SECONDS, watch)?
+    let how = if got.late { "stopped after $CODE_SECONDS seconds" } else { "exit code ${got.code}" }
+    let text = squeeze(got.text.trim(), 50000)
+    a.note("$how, ${count_lines(text)} lines of output")
+    if text.is_empty() { "[$how, no output. Print what you want to see]" } else { "$text\n[$how]" }
+}
+
+/// `hermes-blood sandbox`.
+pub fn sandbox_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cfg = load_config(home)?
+    if w.is_empty() || w[0] == "show" {
+        ui.tell(if cfg.sandbox is .Some(p) { "commands, file tools and scripts run in ${clean(p.label())}, in ${clean(p.start())}\n${ui.dim(if p.is_apart() { "nothing there needs your yes: it can't reach this PC" } else { "it can reach what is yours, so you're asked as usual" })}\n" } else { "commands run on this PC\n" })
+        ui.tell("${ui.dim("hermes-blood sandbox docker [IMAGE] [--mount], ssh USER@HOST [--port N] [--key FILE], modal, daytona or vercel [IMAGE], off, check, clear\nalso --folder DIR, --cpus N, --memory MB, --no-network")}\n")
+        return
+    }
+    if w[0] == "check" || w[0] == "clear" {
+        let .Some(f) = new_far(cfg, home, cwd) else { fail Failed { msg: "commands run on this PC, so there's nothing to do. Pick a place first: hermes-blood sandbox docker" } }
+        if w[0] == "clear" { f.clear(watch)?; ui.tell("${ui.dim("gone, with the files in it. The next command starts afresh")}\n"); return }
+        let id = new_mark()?.trim_matches(":")
+        let stop = false
+        let got = f.run(far_script("uname -sm; pwd; command -v python3 git", id, f.p.start(), "", ""), id, 60, watch, mut stop) { false }?
+        if got.code > 1 { fail Failed { msg: "it answered: ${one_line(got.text, 400)}" } }
+        ui.tell("${clean(got.text.trim())}\n${ui.dim("${clean(f.p.label())} works")}\n")
+        return
+    }
+    if w[0] == "off" { cfg.sandbox = .None; save_config(home, cfg)?; ui.tell("${ui.dim("commands run on this PC again")}\n"); return }
+    let p = Place { kind: w[0].clone() }
+    let i: u64 = 1
+    while i < w.len() {
+        let next = if i + 1 < w.len() { w[i + 1].clone() } else { "" }
+        let takes = true
+        match w[i] {
+            "--mount" if p.kind == "docker" => { p.mount = true; takes = false }
+            "--no-network" if p.kind != "ssh" => { p.network = false; takes = false }
+            "--port" => p.port = std.text.parse_u64(next) ?? fail Failed { msg: "--port needs a number" }
+            "--key" => p.key_file = full_path(next, cwd)
+            "--folder" => p.folder = next.clone()
+            "--cpus" => p.cpus = std.text.parse_u64(next) ?? fail Failed { msg: "--cpus needs a number" }
+            "--memory" => p.memory_mb = std.text.parse_u64(next) ?? fail Failed { msg: "--memory needs a number of MB" }
+            _ => { if w[i].starts_with("-") { fail Failed { msg: "there's no option ${w[i]} for ${p.kind}" } }; if p.kind == "ssh" { p.host = w[i].clone() } else { p.image = w[i].clone() }; takes = false }
+        }
+        if takes && next.is_empty() { fail Failed { msg: "${w[i]} needs a value" } }
+        i += if takes { 2 } else { 1 }
+    }
+    let why = p.fault()
+    if !why.is_empty() { fail Failed { msg: why } }
+    cfg.sandbox = .Some(p.clone())
+    save_config(home, cfg)?
+    let key = match p.kind { "daytona" => "\nit needs the environment variable DAYTONA_API_KEY", "vercel" => "\nit needs the environment variables VERCEL_TOKEN, VERCEL_TEAM_ID and VERCEL_PROJECT_ID", "modal" => "\nit needs Modal's Python package: pip install modal, then modal setup", _ => "" }
+    ui.tell("commands, file tools and scripts now run in ${clean(p.label())}\n${ui.dim("try it with: hermes-blood sandbox check$key")}\n")
+}

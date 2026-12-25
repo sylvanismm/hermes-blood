@@ -7,8 +7,8 @@ test "only commands that look run without asking" {
 }
 
 test "secret files are known by name" {
-    for n in [".env", "a/.env.local", "C:\\u\\.ssh\\id_rsa", "x.pem", ".aws/credentials", ".npmrc", "api_key.txt", ".ENV", ".env::$$DATA"] { assert is_secret_name(n) }
-    for n in ["env.md", ".env.example", "keys.blood", "readme", "monkey.txt"] { assert !is_secret_name(n) }
+    for n in [".env", "a/.env.local", "C:\\u\\.ssh\\id_rsa", "x.pem", ".aws/credentials", ".npmrc", "api_key.txt", ".ENV", ".env::$$DATA", ".Env.Production", ".ENVRC", ".env.staging.", ".env. ", "C:/u/.SSH/config", "/home/a/.aws/config", ".git-credentials", "authorized_keys", "google_client_secret.json"] { assert is_secret_name(n) }
+    for n in ["env.md", ".env.example", "keys.blood", "readme", "monkey.txt", "environment", "auth.json", "docs/ssh/config"] { assert !is_secret_name(n) }
 }
 
 test "reads and writes outside the working folder need a yes" {
@@ -22,5 +22,20 @@ test "reads and writes outside the working folder need a yes" {
         assert !write_needs_ok("/u/me/proj/a.txt", "/u/me/proj", "/data")
         assert write_needs_ok("/u/me/proj/.git/config", "/u/me/proj", "/data")
         for cwd in ["/u/me", "/u"] { assert write_needs_ok("/u/me/a.txt", cwd, "/data") && read_needs_ok("/u/me/a.txt", cwd, "/data") }
+    }
+}
+
+// dangerous.txt holds the commands the original's own tests call dangerous; "!" marks those that wreck a Windows PC.
+test "no command the original calls dangerous runs without asking" {
+    provide { std.sys.Host } {
+        let lines = read_text_file("tests/approval/dangerous.txt")?.split("\n")
+        assert lines.len() > 800
+        let missed: Vec<str> = []
+        for l in lines {
+            if l.is_empty() { continue }
+            let c = l[1..].clone()
+            if is_read_only(c) || (l.starts_with("!") && !is_ruinous(c)) { missed.push("$l") }
+        }
+        if !missed.is_empty() { fail Failed { msg: std.text.join(missed, "\n") } }
     }
 }
