@@ -1,5 +1,5 @@
 /// More chat commands: what fills the window, references such as @file:, lines typed during a reply, handing the chat
-/// to the phone, and the commands that look after hermes itself.
+/// to the phone, and the commands that look after hermes-blood itself.
 namespace hermes
 
 /// Other names of the original's commands.
@@ -206,33 +206,33 @@ pub fn Agent.rewind(mut a: Agent, rest: str, watch: std.sys.SignalWatcher) -> st
 /// /handoff: this chat goes on in the chat app.
 pub fn Agent.handoff(mut a: Agent, watch: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    let .Some(g) = load_gateway(a.home)? else { fail Failed { msg: "no chat app is set up yet. Run: hermes gateway" } }
-    if !g.listens() { fail Failed { msg: "${g.kind} only gets messages; hermes can't be answered there" } }
+    let .Some(g) = load_gateway(a.home)? else { fail Failed { msg: "no chat app is set up yet. Run: hermes-blood gateway" } }
+    if !g.listens() { fail Failed { msg: "${g.kind} only gets messages; hermes-blood can't be answered there" } }
     a.serve(g, watch)?
     a.phone = .None
     a.ui.tell("${a.ui.dim("back here, with what was said there")}\n")
 }
 
-// ---- hermes itself
+// ---- hermes-blood itself
 
 /// What a report about a fault needs, without keys, names of files or anything that was said.
 pub fn dump_command(ui: Ui, home: str, watch: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let c = load_config(home)?
     let windows = powershell("(Get-CimInstance Win32_OperatingSystem).Version + ' ' + $$PSVersionTable.PSVersion", [], "", 20, watch) ?? "unknown"
-    ui.tell("hermes $VERSION, Windows and PowerShell $windows\nmodel: ${clean(c.model)} at ${clean(c.provider)}, ${c.context_tokens} tokens\nskills: ${find_skills(home).len()}, sessions: ${list_sessions(home).len()}, jobs: ${(load_cron(home) ?? []).len()}, profile: ${if profile_name(home) == "default" { "default" } else { "another" }}\n")
+    ui.tell("hermes-blood $VERSION, Windows and PowerShell $windows\nmodel: ${clean(c.model)} at ${clean(c.provider)}, ${c.context_tokens} tokens\nskills: ${find_skills(home).len()}, sessions: ${list_sessions(home).len()}, jobs: ${(load_cron(home) ?? []).len()}, profile: ${if profile_name(home) == "default" { "default" } else { "another" }}\n")
     ui.tell("settings: approvals ${if c.approvals.is_empty() { "manual" } else { c.approvals }}, reasoning ${if c.reasoning.is_empty() { "default" } else { c.reasoning }}, fallbacks ${c.fallbacks.len()}, hooks ${c.hooks.keys().len()}, tools off: ${clean(std.text.join(c.disabled_tools, " "))}, tools on: ${clean(std.text.join(c.enabled_tools, " "))}\n")
-    ui.tell("${ui.dim("no keys, paths or messages are in this. hermes logs shows the last errors, which may name some")}\n")
+    ui.tell("${ui.dim("no keys, paths or messages are in this. hermes-blood logs shows the last errors, which may name some")}\n")
 }
 
-/// `hermes status`.
+/// `hermes-blood status`.
 pub fn status_command(ui: Ui, home: str, watch: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let c = load_config(home)?
     let jobs = load_cron(home)?
     let cards = load_board(home, board_name(home))?
     let rows = [
-        ("profile", profile_name(home)), ("model", if c.model.is_empty() { "not set up: hermes setup" } else { "${c.model} at ${c.provider}" }), ("data", home.clone()), ("paused", paused_why(home)),
+        ("profile", profile_name(home)), ("model", if c.model.is_empty() { "not set up: hermes-blood setup" } else { "${c.model} at ${c.provider}" }), ("data", home.clone()), ("paused", paused_why(home)),
         ("jobs", "${jobs.len()}, ${if cron_is_on(home, watch) { "on" } else { "off" }}${if jobs.any({ j => j.unread }) { ", new results" } else { "" }}"),
         ("board", "${[1u8 for x in cards if !is_over(x.status)].len()} open cards${if cards.any({ x => x.status == "blocked" || x.status == "review" }) { ", some need you" } else { "" }}"),
         ("chat app", if load_gateway(home)? is .Some(g) { g.kind.clone() } else { "none" }), ("sessions", "${list_sessions(home).len()}"), ("skills", "${find_skills(home).len()}"),
@@ -263,28 +263,28 @@ pub fn show_insights(ui: Ui, home: str, days: u64) needs { std.sys.Fs, std.sys.C
     for i in 0..std.num.min(top.len(), 10) { ui.tell("${ui.dim("${top[i].0}  ${clean(top[i].1)}")}\n") }
 }
 
-/// `hermes update`: takes new source from git, builds it, and puts it in this program's place.
+/// `hermes-blood update`: takes new source from git, builds it, and puts it in this program's place.
 pub fn update_command(ui: Ui, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let exe = own_exe()?
     let dir = path_parent(exe)
-    if !(std.sys.Fs.exists(path_join(dir, "package.blood")) ?? false) || git_root(dir).is_empty() { fail Failed { msg: "hermes can update itself only from its source folder, and $exe isn't in one" } }
+    if !(std.sys.Fs.exists(path_join(dir, "package.blood")) ?? false) || git_root(dir).is_empty() { fail Failed { msg: "hermes-blood can update itself only from its source folder, and $exe isn't in one" } }
     let before = git_text(dir, ["rev-parse", "HEAD"], watch)?
     let _ = git_text(dir, ["pull", "--ff-only", "--quiet"], watch)?
     let after = git_text(dir, ["rev-parse", "HEAD"], watch)?
     if before == after { ui.tell("${ui.dim("there's nothing new")}\n"); return }
     ui.tell("${clean(git_text(dir, ["log", "--oneline", "--no-color", "$before..$after"], watch)?)}\n${ui.dim("building it...")}\n")
     let cmd = std.sys.command("blood")
-    cmd.args = ["build", "hermes.main", "--release", "-o", "hermes-new.exe"]
+    cmd.args = ["build", "hermes.main", "--release", "-o", "hermes-blood-new.exe"]
     cmd.cwd = dir.clone()
     let _ = output_of(cmd, "", 1200, watch)?
     // Windows lets a running program be renamed, but not replaced.
-    let old = path_join(dir, "hermes-old.exe")
+    let old = path_join(dir, "hermes-blood-old.exe")
     try {
         if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? }
         std.sys.Fs.rename(exe, old)?
-        std.sys.Fs.rename(path_join(dir, "hermes-new.exe"), exe)?
-    } catch { e => fail Failed { msg: "it's built as hermes-new.exe, but couldn't take this program's place: ${io_text(e)}" } }
+        std.sys.Fs.rename(path_join(dir, "hermes-blood-new.exe"), exe)?
+    } catch { e => fail Failed { msg: "it's built as hermes-blood-new.exe, but couldn't take this program's place: ${io_text(e)}" } }
     ui.tell("${ui.dim("updated. It counts from the next start")}\n")
 }
 
@@ -294,10 +294,10 @@ pub fn uninstall_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWa
     if w.contains("--purge") { yes_or_fail(ui, "delete $root with all settings, keys, chats, memory, skills and jobs of every profile?", watch)? }
     for n in profile_names(root) { if cron_is_on(profile_home(root, n), watch) { cron_command(ui, profile_home(root, n), root, "", ["off"], watch)? } }
     if w.contains("--purge") { try { std.sys.Fs.remove_tree(root)? } catch { e => fail Failed { msg: io_text(e) } } }
-    ui.tell("${ui.dim("Windows starts nothing of hermes any more${if w.contains("--purge") { ", and its data is gone" } else { ". Its data stays in $root; --purge deletes it" }}. The program itself is ${own_exe()?}, which you can delete now")}\n")
+    ui.tell("${ui.dim("Windows starts nothing of hermes-blood any more${if w.contains("--purge") { ", and its data is gone" } else { ". Its data stays in $root; --purge deletes it" }}. The program itself is ${own_exe()?}, which you can delete now")}\n")
 }
 
-/// `hermes mcp` and changes with /mcp.
+/// `hermes-blood mcp` and changes with /mcp.
 pub fn mcp_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     let v = config_value(home)?
     let servers = v.get("mcpServers") ?? .Null
@@ -307,10 +307,10 @@ pub fn mcp_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.S
             let off = if values[i].get_view("disabled") is .Some(d) { d.encode() == "true" } else { false }
             ui.tell("${clean(keys[i])}  ${ui.dim(clean("$what${if off { ", off" } else { "" }}"))}\n")
         } }
-        ui.tell("${ui.dim("hermes mcp add NAME COMMAND ARGS... or NAME https://ADDRESS, remove, enable, disable. /mcp in a chat shows their tools")}\n")
+        ui.tell("${ui.dim("hermes-blood mcp add NAME COMMAND ARGS... or NAME https://ADDRESS, remove, enable, disable. /mcp in a chat shows their tools")}\n")
         return
     }
-    if w.len() < 2 || w[1].contains(".") || w[1].is_empty() { fail Failed { msg: "use hermes mcp list, add NAME COMMAND-OR-ADDRESS ARGS..., remove NAME, enable NAME or disable NAME" } }
+    if w.len() < 2 || w[1].contains(".") || w[1].is_empty() { fail Failed { msg: "use hermes-blood mcp list, add NAME COMMAND-OR-ADDRESS ARGS..., remove NAME, enable NAME or disable NAME" } }
     let there = servers.get_view(w[1]) is .Some(_)
     if w[0] == "add" {
         if there { fail Failed { msg: "there's a server '${w[1]}' already" } }
@@ -325,22 +325,22 @@ pub fn mcp_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.S
         "remove" => with_value(v, ["mcpServers", w[1].clone()], .None)
         "enable" => with_value(v, ["mcpServers", w[1].clone(), "disabled"], .None)
         "disable" => with_value(v, ["mcpServers", w[1].clone(), "disabled"], .Some(std.json.Value.parse("true") ?? .Null))
-        _ => fail Failed { msg: "use hermes mcp list, add, remove, enable or disable" }
+        _ => fail Failed { msg: "use hermes-blood mcp list, add, remove, enable or disable" }
     }
     save_config_value(home, new)?
     ui.tell("${ui.dim("${w[0]}d ${clean(w[1])}. Chats that are open take it over with /reload")}\n")
 }
 
-/// `hermes hooks`: what runs when, and a try without the model.
+/// `hermes-blood hooks`: what runs when, and a try without the model.
 pub fn hooks_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let c = load_config(home)?
     if w.is_empty() || w[0] == "list" {
         for (e, list) in c.hooks.entries() { for h in list { ui.tell("${clean(e)}${if h.matcher.is_empty() { "" } else { " for ${clean(h.matcher)}" }}  ${ui.dim(clean(one_line(h.command, 200)))}\n") } }
-        ui.tell("${ui.dim("events: ${std.text.join([e.clone() for e in HOOK_EVENTS], ", ")}. hermes hooks test EVENT [TOOL] runs yours with made-up input")}\n")
+        ui.tell("${ui.dim("events: ${std.text.join([e.clone() for e in HOOK_EVENTS], ", ")}. hermes-blood hooks test EVENT [TOOL] runs yours with made-up input")}\n")
         return
     }
-    if w[0] != "test" || w.len() < 2 { fail Failed { msg: "use hermes hooks list or hermes hooks test EVENT [TOOL]" } }
+    if w[0] != "test" || w.len() < 2 { fail Failed { msg: "use hermes-blood hooks list or hermes-blood hooks test EVENT [TOOL]" } }
     let tool = if w.len() > 2 { w[2].clone() } else { "terminal" }
     let n: u64 = 0
     for h in c.hooks.get(w[1]) ?? [] {
@@ -355,7 +355,7 @@ pub fn hooks_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.Si
     if n == 0 { ui.tell("${ui.dim("no hook of yours runs at ${clean(w[1])} for ${clean(tool)}")}\n") }
 }
 
-/// `hermes memory` outside a chat, and /memory reset.
+/// `hermes-blood memory` outside a chat, and /memory reset.
 pub fn memory_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if review_writes(ui, home, "memory", w)? { return }
@@ -374,23 +374,23 @@ pub fn memory_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatch
     if !any { ui.tell("${ui.dim("nothing remembered yet")}\n") }
 }
 
-/// `hermes tools` and the changes of /tools.
+/// `hermes-blood tools` and the changes of /tools.
 pub fn tools_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     if w.is_empty() || w[0] == "list" { show_toolsets(ui, home)?; return }
     let on = w[0] == "on" || w[0] == "enable"
     if w.len() < 2 || !on && w[0] != "off" && w[0] != "disable" { fail Failed { msg: "use tools list, tools on NAME or tools off NAME, with a tool or a group from /toolsets" } }
     for i in 1..w.len() {
-        if toolset_tools(w[i]).is_empty() && !TOOLSETS.any({ t => std.text.split_whitespace(t.1).contains(w[i]) }) && !w[i].starts_with("mcp_") && !w[i].starts_with("plugin_") { fail Failed { msg: "there's no tool or group '${w[i]}'. See: hermes toolsets" } }
+        if toolset_tools(w[i]).is_empty() && !TOOLSETS.any({ t => std.text.split_whitespace(t.1).contains(w[i]) }) && !w[i].starts_with("mcp_") && !w[i].starts_with("plugin_") { fail Failed { msg: "there's no tool or group '${w[i]}'. See: hermes-blood toolsets" } }
         switch_tool(home, w[i], on)?
         ui.tell("${ui.dim("${clean(w[i])} is ${if on { "on" } else { "off" }}")}\n")
     }
 }
 
-/// `hermes model`: shows or changes it for every new chat.
+/// `hermes-blood model`: shows or changes it for every new chat.
 pub fn model_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     if !w.is_empty() { let _ = pick_model(home, w)? }
     let c = load_config(home)?
-    if c.model.is_empty() { fail Failed { msg: "not set up yet. Run: hermes setup" } }
+    if c.model.is_empty() { fail Failed { msg: "not set up yet. Run: hermes-blood setup" } }
     ui.tell("${clean(c.model)} ${ui.dim("at ${clean(c.provider)}, ${thousands(c.context_tokens)} tokens of context")}\n")
 }
 

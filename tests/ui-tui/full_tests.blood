@@ -55,13 +55,14 @@ test "the window shows the end of the chat, scrolls, and has room for what stand
 
 test "the status line leaves out what doesn't fit, but never the model" {
     let l = full_live(0)
-    l.took = 1
     let wide = bare(l.full_status(0, 108))
-    assert wide.starts_with("─ ready │ m │ 60k/100k │ [██████░░░░] 60% │ 0s │ ✓ 0s  ") && wide.ends_with("   ─  Named ") && std.text.str_width(wide) == 108
-    assert bare(l.full_status(0, 40)) == "─ ready │ m │ 60k tok${" ".repeat(9)} ─  Named "
-    assert bare(l.full_status(0, 24)).starts_with("─ ready │ m │ 60k")
+    assert wide.starts_with(" ready · m · ━━━━━━━━━━ 60% of 100K · 0s  ") && wide.ends_with("  Named") && std.text.str_width(wide) == 107
+    assert bare(l.full_status(0, 60)).starts_with(" ready · m · 60% · 0s  ")
+    assert bare(l.full_status(0, 24)).starts_with(" ready · m")
+    l.facts.yolo = true
+    assert bare(l.full_status(0, 40)).contains(" m · YOLO · ")
     l.facts.title = ""
-    assert bare(l.full_status(0, 108)).ends_with(" ─ …ery\\long\\folder\\that\\is\\cut")
+    assert bare(l.full_status(0, 108)).ends_with("  …ery\\long\\folder\\that\\is\\cut")
 }
 
 test "a yes is only asked for when all of it can be seen" {

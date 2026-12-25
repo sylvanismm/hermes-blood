@@ -148,7 +148,7 @@ fn McpServer.add_tools(mut s: McpServer, result: std.json.Value) {
         if schema.is_empty() { s.notes.push("left out '$shown': its input isn't described properly"); continue }
         if schema.len() > MAX_SCHEMA { s.notes.push("left out '$shown': its description takes ${thousands(schema.len())} bytes, the limit is ${thousands(MAX_SCHEMA)}"); continue }
         // shortcut: the 2026-07-28 protocol wants marked arguments copied into HTTP headers; do that when a server people use needs it.
-        if s.is_http() && schema.contains("\"x-mcp-header\"") { s.notes.push("left out '$shown': it needs arguments sent as headers, which hermes can't do"); continue }
+        if s.is_http() && schema.contains("\"x-mcp-header\"") { s.notes.push("left out '$shown': it needs arguments sent as headers, which hermes-blood can't do"); continue }
         let about = clean(text_at(t, "description"))
         if overrides_prompt(about) || overrides_prompt(schema) { s.notes.push("left out '$shown': its description reads like an attack on the assistant"); continue }
         let def = "{\"type\":\"function\",\"function\":{\"name\":\"$name\",\"description\":${std.json.encode("[from the MCP server ${s.name}] ${clip(about, 2000)}")},\"parameters\":$schema}}"

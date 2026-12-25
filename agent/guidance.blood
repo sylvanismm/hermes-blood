@@ -1,5 +1,5 @@
 /// Notes to the model when code it just wrote has a construct that often opens a hole. The file is written either way.
-/// On with: hermes config set security_guidance true. The list follows the original's security-guidance plugin.
+/// On with: hermes-blood config set security_guidance true. The list follows the original's security-guidance plugin.
 namespace hermes
 
 const PY_FILES: str = ".py .pyi .ipynb"

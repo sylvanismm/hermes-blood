@@ -1,4 +1,4 @@
-/// `hermes gateway run`: hermes answers in the private chat that `hermes gateway` was set up with.
+/// `hermes-blood gateway run`: hermes-blood answers in the private chat that `hermes-blood gateway` was set up with.
 /// Whoever writes there commands this PC, so only the user's own messages in that chat count, never a group's.
 namespace hermes
 
@@ -145,7 +145,7 @@ fn Agent.phone_command(mut a: Agent, text: str, watch: std.sys.SignalWatcher) ->
     let rest = if parts.len() > 1 { parts[1].trim() } else { "" }
     match plain_name(parts[0]) {
         "/new" => { let _ = a.command("/new", watch)?; "A new session." }
-        "/start" | "/help" => "Write what hermes should do, or send a file. While it works, /stop ends it.\n/new, /undo, /retry, /compress, /status, /model [NAME], /sessions, /resume ID, /footer, and /SKILL for a skill. The other commands only work on the PC."
+        "/start" | "/help" => "Write what hermes-blood should do, or send a file. While it works, /stop ends it.\n/new, /undo, /retry, /compress, /status, /model [NAME], /sessions, /resume ID, /footer, and /SKILL for a skill. The other commands only work on the PC."
         "/stop" => "Nothing is running."
         "/status" => "${a.cfg.model} at ${a.cfg.provider}\n${thousands(a.used_tokens())} of ${thousands(a.cfg.context_tokens)} tokens, ${a.msgs.len()} messages\nin ${a.cwd}\njobs: ${(load_cron(a.home) ?? []).len()}${if paused_why(a.home).is_empty() { "" } else { "\npaused: ${paused_why(a.home)}" }}"
         "/model" => { if !rest.is_empty() { a.switch_model(rest)? }; "${a.cfg.model} at ${a.cfg.provider}" }
@@ -157,7 +157,7 @@ fn Agent.phone_command(mut a: Agent, text: str, watch: std.sys.SignalWatcher) ->
         "/footer" => { let on = !a.cfg.footer; change_config(a.home) { mut c => c.footer = on }?; a.cfg.footer = on; if on { "Answers end with the model and the size of the chat." } else { "No more line under the answers." } }
         name => {
             let skill = name[1..].clone()
-            if skill_dir(a.home, skill).is_empty() { return "Write what hermes should do. /help lists what works here; the other commands only work on the PC." }
+            if skill_dir(a.home, skill).is_empty() { return "Write what hermes-blood should do. /help lists what works here; the other commands only work on the PC." }
             note_skill(a.home, skill, false)
             a.phone_turn("Use the skill '$skill' below.${if rest.is_empty() { "" } else { " Request: $rest" }}\n\n${view_skill(a.home, skill, "")?}", watch)
         }
@@ -207,8 +207,8 @@ pub fn Agent.serve(mut a: Agent, g: Gateway, watch: std.sys.SignalWatcher)
     p.queue = []
     a.phone = .Some(p)
     if g.kind == "Telegram" || g.kind == "Discord bot" { a.system.push("\n\nThis chat is held in ${g.kind}. To send the user a file, write a line of its own: MEDIA: and the file's full path.") }
-    a.ui.tell("${a.ui.red("hermes")} ${a.ui.dim("answers in your ${clean(g.kind)} chat, in ${clean(a.cwd)}. Ctrl+C ends it")}\n")
-    g.send("hermes is listening. It works in ${a.cwd} on your PC. /help says what you can do here.", watch)?
+    a.ui.tell("${a.ui.red("hermes-blood")} ${a.ui.dim("answers in your ${clean(g.kind)} chat, in ${clean(a.cwd)}. Ctrl+C ends it")}\n")
+    g.send("hermes-blood is listening. It works in ${a.cwd} on your PC. /help says what you can do here.", watch)?
     let broken = false
     while true {
         let .Some(p) = a.phone.clone() else { return }
@@ -229,7 +229,7 @@ pub fn Agent.serve(mut a: Agent, g: Gateway, watch: std.sys.SignalWatcher)
         a.ui.tell("\n${a.ui.red("❯")} ${clean(text)}\n")
         let why = paused_why(a.home)
         let reply = try {
-            if !text.starts_with("/") && !why.is_empty() { "hermes is paused: $why. On the PC: hermes pause off" }
+            if !text.starts_with("/") && !why.is_empty() { "hermes-blood is paused: $why. On the PC: hermes-blood pause off" }
             else if text.starts_with("/") { a.phone_command(text, watch)? }
             else if text.starts_with(FILE_MARK) { a.phone_turn(a.phone_file(text, watch)?, watch) }
             else { a.phone_turn(text, watch) }

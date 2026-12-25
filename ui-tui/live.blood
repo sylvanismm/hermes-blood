@@ -34,8 +34,6 @@ pub struct Live {
     pub ui: Ui
     pub cwd: str = ""
     pub home: str = ""
-    symbol: str = "❯"
-    glyph: str = "☤"
     /// What is typed, and the byte the cursor stands at.
     text: str = ""
     at: u64 = 0
@@ -59,16 +57,11 @@ pub struct Live {
     pub busy: bool = false
     pub mode: str = ""
     pub doing: str = ""
-    /// Times in ns: the start of the chat, of the turn, its length, and when it ended.
+    /// Times in ns: the start of the chat and of the turn.
     pub born: u64 = 0
     turn: u64 = 0
-    took: u64 = 0
-    ended: u64 = 0
-    /// Tokens the model wrote this turn; all it wrote, the ns that took, and the calls.
-    out: u64 = 0
-    wrote: u64 = 0
-    wrote_ns: u64 = 0
-    calls: u64 = 0
+    /// Tokens the model wrote this turn.
+    pub out: u64 = 0
     /// Rows above the line: jobs, or a question.
     pub above: Vec<str> = []
     /// What asks: "⚠" for a yes, "?" and "✎" for an answer.
@@ -92,7 +85,7 @@ pub struct Live {
     shape: Vec<u64> = []
     seen: str = ""
     drawn: u64 = 0
-    /// The blank line that belongs under the last bar printed.
+    /// The blank line that belongs under what was printed last.
     pub owed: bool = false
     /// What was typed while a reply ran: to go into it, and to follow it.
     pub heard: Vec<str> = []
@@ -146,17 +139,7 @@ fn screen_size() -> (u64, u64) needs { ConsoleInput } {
 
 pub fn new_live(ui: Ui, on: bool, home: str, cwd: str) -> Live needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let l = Live { on, ui, cwd: cwd.clone(), home: home.clone(), born: now, ended: now, past: if on { load_past(home) } else { [] }, idea: IDEAS[now / 1_000_000 % IDEAS.len].clone() }
-    l.dress(ui)
-    l
-}
-
-/// Takes over the colors and signs of a skin.
-pub fn Live.dress(mut l: Live, ui: Ui) {
-    let s = skin_at(ui.skin)
-    l.ui = ui
-    l.symbol = s.symbol
-    l.glyph = s.brand.split(" ")[0].clone()
+    Live { on, ui, cwd: cwd.clone(), home: home.clone(), born: now, past: if on { load_past(home) } else { [] }, idea: IDEAS[now / 1_000_000 % IDEAS.len].clone() }
 }
 
 // ---- typing
@@ -437,22 +420,15 @@ pub fn short_tokens(n: u64) -> str {
     "$text$unit"
 }
 
-/// A face and a word for a model that thinks.
-fn thinking(ui: Ui, now: u64) -> str {
-    let s = skin_at(ui.skin)
-    "${s.faces[now / 7_000_000 % s.faces.len()]} ${s.verbs[now / 1_000_000 % s.verbs.len()]}..."
-}
+fn spinner(now: u64) -> str { let s = ""; let _ = s.push_scalar([x for x in SPIN.chars()][now / 100_000_000 % 10]); s }
 
-/// What goes on, for the rule above the line: `⠹ ◉_◉ pondering... · 2s · ↓ 50 tok`.
+/// What goes on, for the rule above the line: `⠹ Thinking · 2s · 50 tokens`.
 fn Live.activity(l: Live, now: u64) -> str {
     let ui = l.ui
-    let frame = [x for x in SPIN.chars()][now / 100_000_000 % 10]
-    let sign: str = ""
-    let _ = sign.push_scalar(frame)
-    let what = if l.doing.is_empty() { "Working…" } else { l.doing.clone() }
-    let notes = " · ${short_time((now - l.turn) / 1_000_000_000)}${if l.out > 0 { " · ↓ ${short_tokens(l.out)} tok" } else { "" }}"
+    let what = if l.doing.is_empty() { "Working" } else { l.doing.clone() }
+    let notes = " · ${short_time((now - l.turn) / 1_000_000_000)}${if l.out > 0 { " · ${short_tokens(l.out)} tokens" } else { "" }}"
     let room = std.num.max(l.ui.width, 30) - 12 - std.num.min(std.text.str_width(notes), 16)
-    "${ui.strong(ACCENT, sign)} ${if std.text.str_width(what) > room { fit(what, room) } else { what }}${ui.ink(BAR_DIM, notes)}"
+    "${ui.ink(ACCENT, spinner(now))} ${if std.text.str_width(what) > room { fit(what, room) } else { what }}${ui.ink(BAR_DIM, notes)}"
 }
 
 fn Live.top_rule(l: Live, now: u64, w: u64) -> str {
@@ -483,49 +459,45 @@ fn cut_row(s: str, width: u64) -> str {
     out
 }
 
-fn Ui.gauge(u: Ui, color: u64, strong: bool, s: str) -> str { if strong { u.strong(color, s) } else { u.ink(color, s) } }
+/// How full the model's window is: `━━━─────── 31% of 128K`, or only the number.
+fn Live.gauge(l: Live, wide: bool) -> str {
+    let ui = l.ui
+    let f = l.facts
+    let percent = std.num.min(f.used * 100 / std.num.max(f.most, 1), 100)
+    let color = if percent >= 95 { BAR_CRITICAL } else if percent > 80 { BAR_BAD } else if percent >= 50 { BAR_WARN } else { BAR_GOOD }
+    let label = ui.ink(color, "${if f.rough { "~" } else { "" }}$percent%")
+    if !wide { return label }
+    let full = (percent + 5) / 10
+    "${ui.ink(color, "━".repeat(full))}${ui.ink(RULE, "━".repeat(10 - full))} $label${ui.ink(BAR_DIM, " of ${short_tokens(f.most)}")}"
+}
 
-/// Under the line: the model, how full its window is, times, the folder, and the keys that do something now.
+/// What the status line says, the most important first.
+fn Live.state(l: Live, now: u64, w: u64) -> Vec<str> {
+    let ui = l.ui
+    let f = l.facts
+    let parts: Vec<str> = [ui.ink(BAR_STRONG, clean(f.model))]
+    if f.yolo { parts.push(ui.strong(BAR_CRITICAL, "YOLO")) }
+    if f.used > 0 && f.most > 0 && w >= 52 { parts.push(l.gauge(w >= 76)) }
+    if f.goal { parts.push(ui.ink(BAR_TEXT, "goal")) }
+    if f.tasks > 0 { parts.push(ui.ink(BAR_TEXT, "${f.tasks} task${if f.tasks == 1 { "" } else { "s" }}")) }
+    if f.programs > 0 { parts.push(ui.ink(BAR_TEXT, "${f.programs} running")) }
+    if f.squeezed > 0 && w >= 76 { parts.push(ui.ink(BAR_DIM, "summarized ${f.squeezed}×")) }
+    parts.push(ui.ink(BAR_DIM, short_time((now - l.born) / 1_000_000_000)))
+    parts
+}
+
+/// Under the line: the model, how full its window is, the time, the folder, and the keys that do something now.
 fn Live.status(l: Live, now: u64, w: u64) -> str {
     let ui = l.ui
     let f = l.facts
-    let parts: Vec<str> = ["${ui.ink(BAR_TEXT, " ${l.glyph} ")}${ui.strong(BAR_STRONG, clean(f.model))}"]
-    let age = ui.ink(BAR_DIM, short_time((now - l.born) / 1_000_000_000))
     let wide = w >= 76
-    if w < 52 { parts.push(age.clone()) } else {
-        let known = f.used > 0 && f.most > 0
-        let percent = std.num.min(f.used * 100 / std.num.max(f.most, 1), 100)
-        let mark = if f.rough { "~" } else { "" }
-        let color = if !known { BAR_DIM } else if percent >= 95 { BAR_CRITICAL } else if percent > 80 { BAR_BAD } else if percent >= 50 { BAR_WARN } else { BAR_GOOD }
-        let label = if known { "$mark$percent%" } else { "--" }
-        if wide {
-            parts.push(ui.ink(BAR_DIM, if known { "$mark${short_tokens(f.used)}/${short_tokens(f.most)}" } else { "ctx --" }))
-            let full = if known { (percent + 5) / 10 } else { 0 }
-            parts.push("${ui.gauge(color, known, "[${"█".repeat(full)}${"░".repeat(10 - full)}]")} ${ui.gauge(color, known, label)}")
-            if l.calls > 0 {
-                let ms = l.wrote_ns / l.calls / 1_000_000
-                parts.push(ui.ink(BAR_DIM, "◷ ${(ms + 50) / 1000}.${(ms + 50) / 100 % 10}s"))
-                if l.wrote > 0 { parts.push(ui.ink(BAR_DIM, "↑ ${l.wrote * 1_000_000_000 / std.num.max(l.wrote_ns, 1)} t/s")) }
-            }
-        } else { parts.push(ui.gauge(color, known, label)) }
-        if f.squeezed > 0 { parts.push(ui.ink(BAR_DIM, "🗜️ ${f.squeezed}")) }
-        if f.tasks > 0 { parts.push(ui.strong(BAR_STRONG, "▶ ${f.tasks}")) }
-        if f.programs > 0 { parts.push(ui.strong(BAR_STRONG, "⚙ ${f.programs}")) }
-    }
-    if f.goal { parts.push(ui.strong(BAR_STRONG, "⊙ goal")) }
-    if w >= 52 { parts.push(age) }
-    if wide {
-        parts.push(ui.ink(BAR_DIM, if l.busy { "⏱ ${full_time((now - l.turn) / 1_000_000_000)}" } else { "⏲ ${full_time(l.took / 1_000_000_000)}" }))
-        if !l.busy && l.took > 0 { parts.push(ui.ink(BAR_DIM, "✓ ${short_time((now - l.ended) / 1_000_000_000)}")) }
-    }
-    if f.yolo { parts.push(ui.paint("$BOLD${color_code(0xFF4444, 38)}", "⚠ YOLO")) }
-    let left = std.text.join(parts, ui.ink(BAR_DIM, " · "))
+    let left = "  ${std.text.join(l.state(now, w), ui.ink(BAR_DIM, " · "))}"
     let hints: Vec<str> = []
     let keys: Vec<(str, str)> = if !wide || !l.asks.is_empty() { [] } else if l.busy {
         let enter = if l.mode == "steer" || l.mode == "queue" { l.mode.clone() } else { "interrupt" }
         if enter == "queue" { [("enter", enter), ("ctrl+c", "stop")] } else { [("enter", enter), ("tab", "queue"), ("ctrl+c", "stop")] }
-    } else { [("/", "commands"), ("@", "files"), ("!", "shell")] }
-    for (k, what) in keys { hints.push("${ui.strong(BAR_STRONG, k)}${ui.ink(BAR_DIM, " $what")}") }
+    } else { [("/", "commands"), ("@", "files")] }
+    for (k, what) in keys { hints.push("${ui.ink(BAR_TEXT, k)}${ui.ink(BAR_DIM, " $what")}") }
     let right = std.text.join(hints, ui.ink(BAR_DIM, " · "))
     let (a, b) = (seen_width(left), seen_width(right))
     let room = if w > a + b + 6 { w - a - b - 6 } else { 0 }
@@ -542,11 +514,11 @@ fn Live.status(l: Live, now: u64, w: u64) -> str {
 
 /// The sign before the typed text, and what stands there while it's empty.
 fn Live.sign(l: Live) -> (str, str) {
-    if !l.asks.is_empty() { return ("${l.asks} ${l.symbol} ", if l.asks == "⚠" { "" } else if l.asks == "✎" { "type your answer here and press Enter" } else { "type 1/2/3, or use ↑/↓ then Enter" }) }
-    if l.busy { return ("${l.glyph} ${l.symbol} ", if l.mode == "queue" { "type to queue a message for after this turn" } else { "type to ${if l.mode == "steer" { "steer" } else { "redirect" }} this turn · Tab queues it for after" }) }
+    if !l.asks.is_empty() { return ("${if l.asks == "⚠" { "" } else { "${l.asks} " }}$CARET ", if l.asks == "⚠" { "" } else if l.asks == "✎" { "type your answer here and press Enter" } else { "type 1/2/3, or use ↑/↓ then Enter" }) }
+    if l.busy { return ("$CARET ", if l.mode == "queue" { "type to queue a message for after this turn" } else { "type to ${if l.mode == "steer" { "steer" } else { "redirect" }} this turn · Tab queues it for after" }) }
     // The key behind it matters more than the end of it.
     let room = std.num.max(l.ui.width, 30) - 10
-    ("${l.symbol} ", if l.guess.is_empty() { l.idea.clone() } else { "${if std.text.str_width(l.guess) > room { fit(l.guess, room) } else { l.guess }}  Tab" })
+    ("$CARET ", if l.guess.is_empty() { l.idea.clone() } else { "${if std.text.str_width(l.guess) > room { fit(l.guess, room) } else { l.guess }}  Tab" })
 }
 
 /// All rows, and the row and column of the cursor.
@@ -581,7 +553,7 @@ fn Live.frame(l: Live, now: u64, high: u64) -> (Vec<str>, u64, u64) {
         let rest = if i > 0 || !l.text.is_empty() { "" } else { ui.paint("$ITALIC${color_code(ui.hue(BANNER_DIM), 38)}", fit(hint, std.num.min(std.text.str_width(hint), w - lead)).trim_end()) }
         if i + 1 == lines.len() && l.at == l.text.len() && l.asks.is_empty() && l.pick == 0 {
             let g = ghost_for(l.text, l.past, l.more)
-            rest.push(ui.paint(color_code(0x666666, 38), fit(g, std.num.min(std.text.str_width(g), w - std.num.min(c, w))).trim_end()))
+            rest.push(ui.paint(color_code(ui.hue(BAR_DIM), 38), fit(g, std.num.min(std.text.str_width(g), w - std.num.min(c, w))).trim_end()))
         }
         out.push("$head${lines[i]}$rest")
     }
@@ -625,7 +597,7 @@ pub fn Live.wipe(mut l: Live) needs { std.sys.Stdio } {
 /// Prints above it. `s` ends its lines.
 pub fn Live.tell(mut l: Live, s: str) needs { std.sys.Stdio } { l.wipe(); l.pay(); say(s) }
 
-/// The blank line owed under the last bar.
+/// The blank line owed under what was printed last.
 pub fn Live.pay(mut l: Live) needs { std.sys.Stdio } { if l.owed { l.owed = false; if !l.full.on { say("\n") } } }
 
 // ---- while a reply is made
@@ -645,20 +617,15 @@ pub fn Live.finish(mut l: Live) needs { std.sys.Clock, std.sys.Stdio } {
     l.wipe()
     let now = std.sys.Clock.now()
     l.busy = false
-    l.took = now - l.turn
-    l.ended = now
     l.idea = IDEAS[now / 1_000_000 % IDEAS.len].clone()
 }
 
-/// The model is asked: a face for the wait.
+/// The model is asked.
 pub fn Live.think(mut l: Live) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if !l.busy { l.turn = now }
-    l.doing = thinking(l.ui, now)
+    l.doing = "Thinking"
 }
-
-/// Counts what a call of the model wrote, and how long that took.
-pub fn Live.count(mut l: Live, tokens: u64, ns: u64) { l.out += tokens; l.wrote += tokens; l.wrote_ns += ns; l.calls += 1 }
 
 fn preview(s: str) -> str { let t = clean(one_line(s, 400)); if std.text.str_width(t) > 80 { "${fit(t, 80).trim_end().trim_matches("…")}..." } else { t } }
 
@@ -679,7 +646,9 @@ fn Live.hear(mut l: Live, s: str, queue: bool) needs { std.sys.Stdio } {
     let text = if s.starts_with("/steer ") { s[7..].trim() } else { s.clone() }
     l.heard.push(text.clone())
     if !steer { l.cut = true }
-    l.tell("  ${l.ui.red(if steer { "⏩ Steered: '${preview(text)}'" } else { "↪ Redirected current turn: '${preview(text)}'" })}\n")
+    // Often said in the middle of an answer, so it stands apart from it.
+    l.owed = true
+    l.tell("  ${l.ui.ink(BANNER_DIM, "${if steer { "Steered" } else { "Redirected" }} this turn: '${preview(text)}'")}\n")
 }
 
 /// Ctrl+C while something is typed takes that back. True when nothing was.
@@ -783,7 +752,7 @@ pub fn Live.approve(mut l: Live, what: str, about: str, choices: Vec<(u32, str)>
         let (w, h) = screen_size()
         l.ui.width = w
         let ui = l.ui
-        let (quiet, picked) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(BAR_STRONG), 38)}")
+        let (quiet, picked) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(ACCENT), 38)}")
         let longest: u64 = 0
         for r in card_rows("$what\n$about\n${std.text.join([c.1.clone() for c in choices], "\n")}", 60, "    ") { longest = std.num.max(longest, std.text.str_width(r)) }
         let inner = panel_width(longest, w)
@@ -800,14 +769,14 @@ pub fn Live.approve(mut l: Live, what: str, about: str, choices: Vec<(u32, str)>
             if h <= used { notes = [] }
             body = [if i + 1 == room { "… all of it is printed above" } else { body[i].clone() } for i in 0..std.num.min(room, body.len())]
         }
-        let rows: Vec<(str, str)> = [("$BOLD${color_code(ui.hue(WARN), 38)}", "⚠️  Dangerous Command"), ("", "")]
-        for b in body { rows.push(("$ITALIC$quiet", b.clone())) }
+        let rows: Vec<(str, str)> = [("$BOLD${color_code(ui.hue(WARN), 38)}", "Approval needed"), ("", "")]
+        for b in body { rows.push((color_code(ui.hue(BANNER_TEXT), 38), b.clone())) }
         rows.push(("", ""))
         for n in 0..choices.len() { for r in card_rows("${if n == at { "❯" } else { " " }} ${n + 1}. ${choices[n].1}", inner - 2, "    ") { rows.push((if n == at { picked.clone() } else { quiet.clone() }, r.clone())) } }
-        if !notes.is_empty() && !about.is_empty() { rows.push(("", "")); for r in notes { rows.push(("$BOLD${color_code(ui.hue(BANNER_TEXT), 38)}", r.clone())) } }
+        if !notes.is_empty() && !about.is_empty() { rows.push(("", "")); for r in notes { rows.push((quiet.clone(), r.clone())) } }
         l.above = panel_rows(ui, "", rows, inner)
         l.above.push("")
-        l.above.push("${ui.paint("$ITALIC$quiet", "  ↑/↓ to select, Enter to confirm")}${ui.ink(PANEL_EDGE, "  (${ASK_SECONDS - gone}s)")}")
+        l.above.push("${ui.paint("$ITALIC$quiet", "  ↑/↓ to select, Enter to confirm")}${ui.ink(BAR_DIM, "  (${ASK_SECONDS - gone}s)")}")
         l.draw()
         std.sys.Clock.sleep(std.time.millis(30))
     }
@@ -869,12 +838,12 @@ pub fn Live.question(mut l: Live, list: Vec<Question>, watch: std.sys.SignalWatc
         let (w, h) = screen_size()
         l.ui.width = w
         let ui = l.ui
-        let (quiet, picked, title) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(BAR_STRONG), 38)}", "${skin_name(ui)} needs your input")
+        let (quiet, picked, title) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(ACCENT), 38)}", "hermes-blood needs your answer")
         let rows: Vec<(str, str)> = [("$BOLD${color_code(ui.hue(BANNER_TEXT), 38)}", "${list.len()} question${if list.len() == 1 { "" } else { "s" }}")]
         for i in 0..list.len() {
             let mark = if answers[i] is .Some(_) { "✓" } else if i == at { "▸" } else { "·" }
             rows.push((if i == at { picked.clone() } else { quiet.clone() }, "$mark ${reveal(list[i].question)}"))
-            if answers[i] is .Some(s) { rows.push((color_code(0x98FB98, 38), "    ${if s.is_empty() { "—" } else { clean(one_line(s, 300)) }}")) }
+            if answers[i] is .Some(s) { rows.push((color_code(ui.hue(GOOD), 38), "    ${if s.is_empty() { "—" } else { clean(one_line(s, 300)) }}")) }
             if i != at { continue }
             for n in 0..other + 1 {
                 if other == 0 { rows.push(("$ITALIC${color_code(ui.hue(BAR_STRONG), 38)}", "  Type your answer in the prompt below, then press Enter.")); break }
@@ -897,5 +866,3 @@ pub fn Live.question(mut l: Live, list: Vec<Question>, watch: std.sys.SignalWatc
     }
     .None
 }
-
-fn skin_name(ui: Ui) -> str { let b = skin_at(ui.skin).brand; std.text.splitn(b, " ", 2)[1].clone() }

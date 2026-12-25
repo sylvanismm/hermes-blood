@@ -1,12 +1,12 @@
 /// The browser tool: drives the PC's own Edge or Chrome over its debugging connection (CDP), with a profile of
-/// hermes's own. Every page the tab goes to, by the model, a click or a redirect, passes the same question as
-/// web_extract, because the browser holds each such request until hermes lets it through.
+/// hermes-blood's own. Every page the tab goes to, by the model, a click or a redirect, passes the same question as
+/// web_extract, because the browser holds each such request until hermes-blood lets it through.
 namespace hermes
 
 @derive(std.Json)
 struct BrowserArgs { action: str, url: str = "", ref: u64 = 0, text: str = "", submit: bool = false, key: str = "", question: str = "", script: str = "", offset: u64 = 0 }
 
-const BROWSER_TOOL: str = r#"{"type":"function","function":{"name":"browser","description":"A real browser, for pages that need JavaScript, clicking or forms, and for trying out local web apps such as http://localhost:3000 or an HTML file (url: its path). For plain reading, web_extract is quicker. open, back and read return the page as text with numbered things to use, like [3] button \"Search\"; click, type and press return the page after them. Numbers count until the next result. The user is asked for each new site, and before you click or type on one. The user logs in themselves, with: hermes browser","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["open","read","click","type","press","back","scroll","look","script","dialog","cdp","close"],"description":"look answers a question about a screenshot; script runs JavaScript in the page and always asks the user; dialog says how to answer the next message box of the page, which is otherwise dismissed; cdp sends a raw DevTools command and always asks the user."},"url":{"type":"string","description":"For open."},"ref":{"type":"integer","description":"For click and type: the number of the thing."},"text":{"type":"string","description":"For type: replaces what is in the field; for a list, the option. For scroll: up or down. For dialog: accept or dismiss. For cdp: the method, such as Page.printToPDF."},"submit":{"type":"boolean","description":"For type: press Enter afterwards."},"key":{"type":"string","description":"For press: Enter, Tab, Escape, Backspace, Space, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft or ArrowRight."},"question":{"type":"string","description":"For look. For dialog: what to type into the box."},"script":{"type":"string","description":"For script: an expression; its value is returned. For cdp: the parameters, as JSON."},"offset":{"type":"integer","description":"For read: where to go on in a long page."}},"required":["action"]}}}"#
+const BROWSER_TOOL: str = r#"{"type":"function","function":{"name":"browser","description":"A real browser, for pages that need JavaScript, clicking or forms, and for trying out local web apps such as http://localhost:3000 or an HTML file (url: its path). For plain reading, web_extract is quicker. open, back and read return the page as text with numbered things to use, like [3] button \"Search\"; click, type and press return the page after them. Numbers count until the next result. The user is asked for each new site, and before you click or type on one. The user logs in themselves, with: hermes-blood browser","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["open","read","click","type","press","back","scroll","look","script","dialog","cdp","close"],"description":"look answers a question about a screenshot; script runs JavaScript in the page and always asks the user; dialog says how to answer the next message box of the page, which is otherwise dismissed; cdp sends a raw DevTools command and always asks the user."},"url":{"type":"string","description":"For open."},"ref":{"type":"integer","description":"For click and type: the number of the thing."},"text":{"type":"string","description":"For type: replaces what is in the field; for a list, the option. For scroll: up or down. For dialog: accept or dismiss. For cdp: the method, such as Page.printToPDF."},"submit":{"type":"boolean","description":"For type: press Enter afterwards."},"key":{"type":"string","description":"For press: Enter, Tab, Escape, Backspace, Space, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft or ArrowRight."},"question":{"type":"string","description":"For look. For dialog: what to type into the box."},"script":{"type":"string","description":"For script: an expression; its value is returned. For cdp: the parameters, as JSON."},"offset":{"type":"integer","description":"For read: where to go on in a long page."}},"required":["action"]}}}"#
 
 /// Runs in a world of its own inside the page, whose scripts can't see or change it. Lists text and things to use.
 const PAGE_SCRIPT: str = r#"
@@ -78,7 +78,7 @@ pub struct Browser {
     next_id: u64 = 1
     target: str = ""
     session: str = ""
-    /// The page's main frame, and hermes's world inside it.
+    /// The page's main frame, and hermes-blood's world inside it.
     frame: str = ""
     world: u64 = 0
     loading: bool = false
@@ -101,11 +101,11 @@ fn profile_dir(home: str) -> str { path_join(home, "browser") }
 
 fn browser_args(home: str) -> Vec<str> { ["--user-data-dir=${profile_dir(home)}", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-features=msEdgeFirstRunExperience"] }
 
-/// `hermes browser`: the same profile in a normal window, so the user can log in to sites.
+/// `hermes-blood browser`: the same profile in a normal window, so the user can log in to sites.
 pub fn open_profile(ui: Ui, home: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let cmd = std.sys.command(find_browser()?)
     cmd.args = browser_args(home)
-    ui.tell("${ui.dim("Log in to the sites hermes should use, then close the window. Its browser keeps the logins; your own browser isn't touched.")}\n")
+    ui.tell("${ui.dim("Log in to the sites hermes-blood should use, then close the window. Its browser keeps the logins; your own browser isn't touched.")}\n")
     try { let _ = run_child(cmd, "", 86400, watch) { _ => }? } catch { e => fail Failed { msg: "couldn't start the browser: ${io_text(e)}" } }
 }
 
@@ -295,7 +295,7 @@ fn Agent.check_page(mut a: Agent, url: str, watch: std.sys.SignalWatcher)
     if (u.scheme == "http" || u.scheme == "https") && u.userinfo.is_empty() && is_local_host(u.host) { a.check_site(u, watch)?; return }
     let w = web_url(url)?
     a.check_site(w, watch)?
-    // shortcut: the browser looks the name up again, so a site could change its address in between; needs a proxy of hermes's own.
+    // shortcut: the browser looks the name up again, so a site could change its address in between; needs a proxy of hermes-blood's own.
     let _ = public_addresses(w)?
 }
 
@@ -330,7 +330,7 @@ fn Agent.await_browser(mut a: Agent, port_file: str, watch: std.sys.SignalWatche
         if where.len() >= 2 { break }
         if !a.pause(watch) { fail Failed { msg: "interrupted by the user" } }
     }
-    if where.len() < 2 { fail Failed { msg: "the browser didn't start. If another hermes, or a window from 'hermes browser', is using it, close that first" } }
+    if where.len() < 2 { fail Failed { msg: "the browser didn't start. If another hermes-blood, or a window from 'hermes-blood browser', is using it, close that first" } }
     a.connect_browser((std.text.parse_u64(where[0].trim()) ?? 0).to_u16(), where[1].trim(), watch)?
 }
 
@@ -339,7 +339,7 @@ pub fn Agent.browser_command(mut a: Agent, rest: str, watch: std.sys.SignalWatch
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let w = std.text.split_whitespace(rest)
     if w.is_empty() || w[0] == "status" {
-        a.ui.tell("${a.ui.dim(if a.browser.is_empty() { "no browser is open. /browser connect uses one of yours" } else if a.browser[0].child.is_empty() { "connected to your browser. /browser disconnect ends it" } else { "hermes's own browser is open" })}\n")
+        a.ui.tell("${a.ui.dim(if a.browser.is_empty() { "no browser is open. /browser connect uses one of yours" } else if a.browser[0].child.is_empty() { "connected to your browser. /browser disconnect ends it" } else { "hermes-blood's own browser is open" })}\n")
         return
     }
     if w[0] == "disconnect" || w[0] == "close" { a.stop_browser(); a.ui.tell("${a.ui.dim("disconnected")}\n"); return }
@@ -357,14 +357,14 @@ pub fn Agent.browser_command(mut a: Agent, rest: str, watch: std.sys.SignalWatch
         let l = (read_if_exists(path_join(path_join(std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "", f), "DevToolsActivePort")) ?? "").lines()
         if path.is_empty() && l.len() >= 2 && l[0].trim() == "$port" { path = l[1].trim() }
     }
-    if path.is_empty() { fail Failed { msg: "no browser answers at port $port. Start one with: chrome.exe --remote-debugging-port=$port --user-data-dir=%TEMP%\\hermes-chrome, or switch on remote debugging at chrome://inspect/#remote-debugging" } }
+    if path.is_empty() { fail Failed { msg: "no browser answers at port $port. Start one with: chrome.exe --remote-debugging-port=$port --user-data-dir=%TEMP%\\hermes-blood-chrome, or switch on remote debugging at chrome://inspect/#remote-debugging" } }
     a.approve("  use your open browser at port $port, with everything you're logged in to there. Each site is still asked about", watch)?
     a.browser.push_linear(Browser { child: Vec.new_linear<std.sys.IoChild>(), link: Vec.new_linear<std.os.Fd>(), rx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), notes: [] })
     try { a.connect_browser(port.to_u16(), path, watch)? } catch { Failed { msg } => { a.stop_browser(); fail Failed { msg } } }
-    a.ui.tell("${a.ui.dim("connected. hermes works in a tab of its own there")}\n")
+    a.ui.tell("${a.ui.dim("connected. hermes-blood works in a tab of its own there")}\n")
 }
 
-/// Joins a browser's debugging connection and opens a tab for hermes.
+/// Joins a browser's debugging connection and opens a tab for hermes-blood.
 fn Agent.connect_browser(mut a: Agent, port: u16, path: str, watch: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let failed = Failed { msg: "couldn't connect to the browser" }
@@ -416,7 +416,7 @@ pub fn close_browser(mut list: Vec<Browser>) needs { std.sys.Net, std.sys.Random
     child.drain_with { move c => c.abort() }
 }
 
-/// Runs a script in the page, in hermes's own world unless `in_page`. Returns its text.
+/// Runs a script in the page, in hermes-blood's own world unless `in_page`. Returns its text.
 fn Agent.in_tab(mut a: Agent, script: str, in_page: bool, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
     let world = if in_page || a.browser[0].world == 0 { "" } else { ",\"contextId\":${a.browser[0].world}" }
@@ -429,7 +429,7 @@ fn Agent.in_tab(mut a: Agent, script: str, in_page: bool, watch: std.sys.SignalW
 /// The page as text for the model.
 fn Agent.show_page(mut a: Agent, offset: u64, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
-    let made = a.cdp("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(a.browser[0].frame)},\"worldName\":\"hermes\"}", watch)?
+    let made = a.cdp("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(a.browser[0].frame)},\"worldName\":\"hermes-blood\"}", watch)?
     a.browser[0].world = (dig(made, ["executionContextId"]).as_i64() ?? 0).to_u64()
     let p = try { std.json.decode<PageView>(a.in_tab(PAGE_SCRIPT, false, watch)?)? } catch { std.json.Bad { .. } => fail Failed { msg: "the page couldn't be read" }, Failed { msg } => fail Failed { msg } }
     let text = clean(p.text)

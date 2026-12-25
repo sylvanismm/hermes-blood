@@ -108,7 +108,6 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
     let line = std.bytes.Bytes.new()
     let status: u64 = 0
     let screen = Screen.new(show)
-    let begun = std.sys.Clock.now()
     live.think()
     let end = try {
         run_watched(cmd, curl_config(cfg.base_url, key, body), 3600, watch) { bytes =>
@@ -140,7 +139,7 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
     }
     passing = is_passing_status(if status >= 400 { status } else { r.code }) && !is_no_credit("${r.failure}${r.other}")
     if status >= 400 {
-        let hint = if status == 401 || status == 403 { " (check your key with: hermes setup)" } else { "" }
+        let hint = if status == 401 || status == 403 { " (check your key with: hermes-blood setup)" } else { "" }
         let body_text = if r.failure.is_empty() { error_text(r.other) } else { r.failure.clone() }
         return .Broken { msg: "HTTP $status: $body_text$hint" }
     }
@@ -150,6 +149,6 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
         let more = if r.other.is_empty() { "" } else { " (HTTP $status: ${error_text(r.other)})" }
         return .Broken { msg: "the reply ended early$more" }
     }
-    live.count(if r.out > 0 { r.out } else { r.content.len() / 4 }, std.sys.Clock.now() - begun)
+    live.out += if r.out > 0 { r.out } else { r.content.len() / 4 }
     .Done
 }

@@ -180,7 +180,7 @@ pub fn Agent.search_posts(mut a: Agent, x: PostArgs, watch: std.sys.SignalWatche
     needs { ConsoleInput, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     a.mark_sent("x_search", x.query)
     if x.query.trim().is_empty() { fail Failed { msg: "the query is empty" } }
-    let .Some(p) = a.providers.find({ p => host_of(p.base_url) == "api.x.ai" }) else { fail Failed { msg: "this needs xAI as a saved provider: hermes setup" } }
+    let .Some(p) = a.providers.find({ p => host_of(p.base_url) == "api.x.ai" }) else { fail Failed { msg: "this needs xAI as a saved provider: hermes-blood setup" } }
     if !x.allowed_x_handles.is_empty() && !x.excluded_x_handles.is_empty() { fail Failed { msg: "give accounts to take or accounts to leave out, not both" } }
     let tool = "{\"type\":\"x_search\""
     for (k, list) in [("allowed_x_handles", x.allowed_x_handles.clone()), ("excluded_x_handles", x.excluded_x_handles.clone())] {

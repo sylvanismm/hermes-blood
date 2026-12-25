@@ -6,5 +6,5 @@
 *.exp
 *.o
 *.obj
-/hermes
+/hermes-blood
 __pycache__/

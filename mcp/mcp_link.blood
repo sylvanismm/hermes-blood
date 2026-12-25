@@ -17,7 +17,7 @@ const INIT: u64 = 2
 pub struct McpSpec {
     pub command: str = ""
     pub args: Vec<str>
-    /// `NAME=value`, on top of a few harmless variables of hermes's own.
+    /// `NAME=value`, on top of a few harmless variables of hermes-blood's own.
     pub env: Vec<str>
     pub cwd: str = ""
     pub url: str = ""
@@ -111,7 +111,7 @@ pub fn stop_servers(mut list: Vec<McpServer>) needs { std.sys.Process, std.sys.C
     }
 }
 
-/// Variables a program needs to run at all. The rest of hermes's environment, keys included, stays here.
+/// Variables a program needs to run at all. The rest of hermes-blood's environment, keys included, stays here.
 const PLAIN_ENV: [str; 27] = ["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "OS", "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
     "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"]
 
@@ -181,7 +181,7 @@ pub fn McpServer.start(mut s: McpServer, home: str) needs { std.sys.Process, std
 /// A request as one line of JSON. `members` is what goes in `params`, without the braces.
 pub fn rpc_text(id: u64, method: str, members: str, version: str) -> str {
     let meta = if version != MCP_NEW { "" } else {
-        "${if members.is_empty() { "" } else { "," }}\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$MCP_NEW\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"hermes\",\"version\":\"0.1.0\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        "${if members.is_empty() { "" } else { "," }}\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$MCP_NEW\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"hermes-blood\",\"version\":\"0.1.0\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
     }
     "{\"jsonrpc\":\"2.0\",${if id == 0 { "" } else { "\"id\":$id," }}\"method\":\"$method\",\"params\":{$members$meta}}"
 }
@@ -311,7 +311,7 @@ fn McpServer.greet_old(mut s: McpServer) needs { std.sys.Process, std.sys.Env, s
     s.asked_old = true
     s.version = ""
     s.waiting_for = INIT
-    s.send(INIT, "initialize", "\"protocolVersion\":\"${MCP_OLD[0]}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hermes\",\"version\":\"0.1.0\"}", "")?
+    s.send(INIT, "initialize", "\"protocolVersion\":\"${MCP_OLD[0]}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hermes-blood\",\"version\":\"0.1.0\"}", "")?
 }
 
 fn McpServer.ask_tools(mut s: McpServer, cursor: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failed } {
@@ -377,7 +377,7 @@ fn McpServer.on_connect(mut s: McpServer, v: std.json.Value, until: u64, watch: 
         }
         if versions.contains(MCP_NEW) { s.version = MCP_NEW; s.ask_tools("")?; return }
         if (code == -32022 || result is .Some(_)) && !versions.any({ x => MCP_OLD.any({ o => o == x }) }) {
-            fail Failed { msg: "it speaks only MCP versions hermes doesn't: ${one_line(std.text.join(versions, ", "), 100)}" }
+            fail Failed { msg: "it speaks only MCP versions hermes-blood doesn't: ${one_line(std.text.join(versions, ", "), 100)}" }
         }
         if !s.asked_old { s.greet_old()? }
         return
@@ -390,7 +390,7 @@ fn McpServer.on_connect(mut s: McpServer, v: std.json.Value, until: u64, watch: 
     }
     if id == INIT {
         s.version = if r.get_view("protocolVersion") is .Some(p) { p.as_str() ?? "" } else { "" }
-        if !MCP_OLD.any({ o => o == s.version }) { fail Failed { msg: "it speaks an MCP version hermes doesn't: ${one_line(s.version, 40)}" } }
+        if !MCP_OLD.any({ o => o == s.version }) { fail Failed { msg: "it speaks an MCP version hermes-blood doesn't: ${one_line(s.version, 40)}" } }
         s.send(0, "notifications/initialized", "", "")?
         if s.is_http() { while s.hear(std.num.min(until, std.sys.Clock.now() + 10_000_000_000), watch) is .Message { .. } {} }
         s.ask_tools("")?
@@ -407,7 +407,7 @@ fn error_code(v: std.json.Value) -> i64 {
     if v.get_view("error") is .Some(e) && e.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
 }
 
-/// Older servers may ask the client things. Only a ping gets a real answer; hermes offers nothing else.
+/// Older servers may ask the client things. Only a ping gets a real answer; hermes-blood offers nothing else.
 fn McpServer.answer(mut s: McpServer, v: std.json.Value) {
     let .Some(id) = v.get_view("id") else { return }
     if s.version == MCP_NEW || s.is_http() || s.child.len_linear() == 0 { return }
@@ -470,7 +470,7 @@ fn McpServer.cancel(mut s: McpServer, id: u64) needs { std.sys.Process, std.sys.
 pub fn tool_answer(v: std.json.Value) -> str fails { Failed } {
     let .Some(r) = v.get_view("result") else { fail Failed { msg: one_line(error_text(v.encode()), 2000) } }
     let kind = if r.get_view("resultType") is .Some(t) { t.as_str() ?? "" } else { "complete" }
-    if kind != "complete" { fail Failed { msg: "the server wants something hermes can't give (${one_line(kind, 40)})" } }
+    if kind != "complete" { fail Failed { msg: "the server wants something hermes-blood can't give (${one_line(kind, 40)})" } }
     let out: str = ""
     if r.get_view("content") is .Some(list) {
         for i in 0..list.len() {

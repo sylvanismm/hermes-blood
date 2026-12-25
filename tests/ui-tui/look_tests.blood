@@ -1,12 +1,5 @@
 namespace hermes
 
-test "Markdown signs go, and what only looks like them stays" {
-    assert plain_line("## A **bold** `x**y` word") == "A bold x**y word"
-    assert plain_line("src/**/*.ts and lib/**/x") == "src/**/*.ts and lib/**/x"
-    assert plain_line("2 ** 3 ** 4") == "2 ** 3 ** 4" && plain_line("a ` b") == "a ` b" && plain_line("---") == "" && plain_line("- item") == "- item"
-    assert plain_line("- **Name:** ~~old~~ new") == "- Name: old new" && plain_line("#tag") == "#tag"
-}
-
 test "rows break at spaces and line up" {
     let r = wrap_row("- one two three four", 11)
     assert r.len() == 3 && r[0] == "- one two" && r[1] == "  three" && r[2] == "  four"
@@ -17,8 +10,8 @@ test "rows break at spaces and line up" {
 
 test "the line that ends a turn" {
     assert tool_row("read_file", "a.txt") == "• read_file a.txt\n"
-    assert turn_footer(["read_file", "read_file", "patch", "x"], (1, 2), 12400, "09:02 PM") == "─ 12.4s · edited 1 file +1 -2 · read 2 files · called 1 tool · 09:02 PM"
-    assert turn_footer([], (0, 0), 900, "09:02 AM") == "─ 09:02 AM" && turn_footer(["memory"], (0, 0), 61000, "x") == "─ 1m01s · updated 1 memory · x"
+    assert turn_footer(["read_file", "read_file", "patch", "x"], (1, 2), 12400, "09:02 PM") == "12.4s · edited 1 file +1 -2 · read 2 files · called 1 tool · 09:02 PM"
+    assert turn_footer([], (0, 0), 900, "09:02 AM") == "09:02 AM" && turn_footer(["memory"], (0, 0), 61000, "x") == "1m01s · updated 1 memory · x"
     assert day_clock("2026-12-24 21:54") == "09:54 PM" && day_clock("2026-12-24 00:05") == "12:05 AM"
     assert short_tokens(999) == "999" && short_tokens(9050) == "9.05K" && short_tokens(128000) == "128K" && short_tokens(1_000_000) == "1M"
 }
@@ -43,9 +36,16 @@ test "color codes take no room, and long lines stay on the margin" {
 
 test "a row tells how a tool ended" {
     let ui = Ui { color: false, width: 60 }
-    assert done_row(ui, "read_file", "a.txt", 240, false, "") == "📖 Read a.txt  0.2s\n"
-    assert done_row(ui, "terminal", "make", 20, true, "exit 1") == "✗ $$ make [exit 1]\n"
+    assert done_row(ui, "read_file", "a.txt", 240, false, "") == "  • Read a.txt  0.2s\n"
+    assert done_row(ui, "terminal", "make", 20, true, "exit 1") == "  ✗ $$ make  exit 1\n"
     assert done_row(ui, "read_file", "x".repeat(200), 0, false, "").contains("…")
+}
+
+test "a chat opens with rows that fit, the name in full where there is room" {
+    let ui = Ui { color: false }
+    let f = Front { facts: [("model", "m".repeat(90)), ("folder", "~\\x")], trouble: ["y".repeat(90)] }
+    for w in [30u64, 57, 58, 120] { for r in front_rows(ui, f, w) { assert seen_width(r) < w } }
+    assert front_rows(ui, f, 57)[0] == "  hermes blood" && front_rows(ui, f, 58).len() == 7 && front_rows(ui, f, 58)[5] == "  folder   ~\\x"
 }
 
 test "an edit is shown with three lines around it" {
@@ -56,11 +56,6 @@ test "an edit is shown with three lines around it" {
     assert diff_lines("", "a\nb\n")[0].1 == "@@ -0,0 +1,2 @@" && diff_lines("a\n", "a\n").is_empty()
     // What moved to the end of a line's neighbors keeps the ones that stayed.
     assert [1u8 for l in diff_lines("a\nb\nc\n", "a\nx\nb\nc\ny\n") if l.0 == ' '].len() == 3
-}
-
-test "a table's columns line up" {
-    let r = table_rows(["| a | long one |", "|---|---|", "| 你 | **b** |"])
-    assert r[0] == "| a   | long one |" && r[1] == "|-----|----------|" && r[2] == "| 你  | b        |"
 }
 
 test "typed text wraps at the window's edge, and the cursor with it" {

@@ -1,5 +1,5 @@
 /// The discord and discord_admin tools: reading and managing a Discord server with a bot's token, which is the one of
-/// `hermes gateway set discord` or DISCORD_BOT_TOKEN.
+/// `hermes-blood gateway set discord` or DISCORD_BOT_TOKEN.
 namespace hermes
 
 @derive(std.Json)
@@ -81,7 +81,7 @@ pub fn Agent.use_discord(mut a: Agent, tool: str, x: DiscordArgs, watch: std.sys
     a.mark_sent(tool, "${x.action} ${x.query}${x.name}")
     let token = (std.sys.Env.var_non_empty("DISCORD_BOT_TOKEN") ?? "").trim()
     if token.is_empty() && (load_gateway(a.home) ?? .None) is .Some(g) && g.kind == "Discord bot" { token = g.secret.clone() }
-    if token.is_empty() { fail Failed { msg: "there's no bot token. The user sets one with: hermes gateway set discord, or in the environment variable DISCORD_BOT_TOKEN" } }
+    if token.is_empty() { fail Failed { msg: "there's no bot token. The user sets one with: hermes-blood gateway set discord, or in the environment variable DISCORD_BOT_TOKEN" } }
     let g = Gateway { kind: "Discord bot", secret: token }
     for d in DISCORD_ACTIONS {
         if d.0 != x.action || d.1 != (tool == "discord") { continue }

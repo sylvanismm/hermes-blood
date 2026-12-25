@@ -1,5 +1,5 @@
-/// `hermes --tui`: the original's other look, which takes the whole window. The chat scrolls above a status line and
-/// the line to type in. What the rest of hermes prints goes into a file meanwhile, and from there into the chat.
+/// `hermes-blood --tui`: the chat takes the whole window. The chat scrolls above a status line and
+/// the line to type in. What the rest of hermes-blood prints goes into a file meanwhile, and from there into the chat.
 namespace hermes
 
 /// A call of a tool, as it stands in the chat.
@@ -19,8 +19,8 @@ pub struct Part {
     wide: u64 = 0
 }
 
-/// What the panel at the top says.
-pub struct Front { pub title: str = "", pub sets: Vec<(str, str)> = [], pub more: u64 = 0, pub tools: u64 = 0, pub skills: u64 = 0, pub kinds: u64 = 0, pub model: str = "", pub cwd: str = "", pub id: str = "", pub prompt: u64 = 0 }
+/// What a chat opens with: facts by their name, and what the user should know at once.
+pub struct Front { pub facts: Vec<(str, str)> = [], pub trouble: Vec<str> = [] }
 
 pub struct Full {
     pub on: bool = false
@@ -51,7 +51,7 @@ pub struct Full {
 const WHEEL_UP: u32 = 0x1000
 const WHEEL_DOWN: u32 = 0x1001
 /// What the file for caught text begins with. By it a prompt knows that nobody sees what is printed.
-const CAUGHT: str = "\u{1}hermes\u{2}"
+const CAUGHT: str = "\u{1}hermes-blood\u{2}"
 /// Stands in the file when the window has to be drawn anew.
 const REDRAW: str = "\u{3}"
 const HOTKEYS: [(str, str); 18] = [
@@ -417,7 +417,7 @@ pub fn Ui.markdown(u: Ui, text: str, w: u64) -> Vec<str> {
         let hashes = std.text.skip_bytes(t, 0) { b => b == '#' }
         let digits = std.text.skip_bytes(t, 0) { b => b >= '0' && b <= '9' }
         let (sign, rest, look) = ("", t.clone(), base.clone())
-        if hashes >= 1 && hashes <= 6 && t[hashes..].starts_with(" ") { rest = t[hashes..].trim(); look = "$BOLD${color_code(u.hue(BANNER_ACCENT), 38)}" }
+        if hashes >= 1 && hashes <= 6 && t[hashes..].starts_with(" ") { rest = t[hashes..].trim(); look = "$BOLD${color_code(u.hue(BANNER_TITLE), 38)}" }
         else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") { sign = "• "; rest = t[2..].trim() }
         else if digits > 0 && digits < 5 && t[digits..].starts_with(". ") { sign = t[0..digits + 2].clone(); rest = t[digits + 2..].trim() }
         else if t.starts_with(">") { sign = "│ "; rest = t[1..].trim() }
@@ -440,7 +440,7 @@ fn Ui.table(u: Ui, rows: Vec<str>, base: str) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..cells.len() {
         let row = std.text.join(["${cells[i][k]}${" ".repeat(wide[k] - seen_width(cells[i][k]))}" for k in 0..cells[i].len()], "  ")
-        out.push(if i == 0 { u.paint("$BOLD${color_code(u.hue(BANNER_ACCENT), 38)}", bare(row)) } else { row })
+        out.push(if i == 0 { u.strong(BANNER_TITLE, bare(row)) } else { row })
         if i == 0 { out.push(u.ink(BANNER_DIM, std.text.join(["─".repeat(n) for n in wide], "  "))) }
     }
     ["  $r" for r in out]
@@ -459,50 +459,35 @@ fn bare(s: str) -> str {
 fn Ui.quiet(u: Ui, s: str) -> str { u.ink(BANNER_DIM, s) }
 
 /// `write_file` as `Write File`.
-fn nice_name(name: str) -> str { std.text.join([capital(w) for w in name.split("_") if !w.is_empty()], " ") }
-
 fn Live.block_rows(l: Live, i: u64, w: u64, now: u64) -> Vec<str> {
     let ui = l.ui
     let b = l.full.blocks[i]
     match b.kind {
-        "front" => l.front_rows(w)
+        "front" => front_rows(ui, l.full.front, w)
         "help" => help_rows(ui, w)
         "user" | "reply" => {
             let out: Vec<str> = []
-            if [1u8 for k in 0..i if l.full.blocks[k].kind == "user" || l.full.blocks[k].kind == "reply"].len() > 0 { out.push(ui.ink(BANNER_BORDER, "───")); out.push("") }
             let from_end = if b.asks { [1u8 for k in i..l.full.blocks.len() if l.full.blocks[k].asks].len() } else { l.full.blocks.len() + 1 }
-            let code = "${color_code(ui.hue(LABEL), 38)}${if l.full.marked == from_end { "\u{1b}[7m" } else { "" }}"
+            let code = "${color_code(ui.hue(BANNER_TITLE), 38)}${if l.full.marked == from_end { "\u{1b}[7m" } else { "" }}"
             let rows: Vec<str> = []
             for line in b.text.split("\n") { for r in wrap_row(line, w - 2) { for f in fold_row(r, w - 2) { rows.push(f.clone()) } } }
-            for k in 0..rows.len() { out.push("${if k == 0 { ui.paint("$BOLD$code", "${l.symbol} ") } else { "  " }}${ui.paint(code, rows[k])}") }
+            for k in 0..rows.len() { out.push("${if k == 0 { ui.strong(ACCENT, "$CARET ") } else { "  " }}${ui.paint(code, rows[k])}") }
             out
         }
         "answer" => {
-            let rows = ui.markdown(b.text, w - 3)
-            [if k == 0 { "${ui.ink(BANNER_BORDER, "┊  ")}${rows[k]}" } else { "   ${rows[k]}" } for k in 0..rows.len()]
+            ["  $r" for r in ui.markdown(b.text, w - 2)]
         }
         "slash" => [if k == 0 { "${ui.ink(BANNER_DIM, "· ")}$r" } else { "  $r" } for (k, r) in numbered(fold_row(ui.ink(BANNER_DIM, clean(one_line(b.text, 400))), w - 2))]
         "trail" => {
             let out: Vec<str> = []
-            let more = !b.steps.is_empty()
             if !b.idea.is_empty() {
-                out.push("${ui.quiet(if more { "├─ " } else { "└─ " })}${ui.ink(BANNER_ACCENT, if l.full.open { "▾ " } else { "▸ " })}${ui.quiet("Thinking")}${ui.ink(BAR_TEXT, "  ~${thousands((b.idea.len() + 3) / 4)} tokens")}")
-                if l.full.open { for line in b.idea.trim().split("\n") { for r in wrap_row(line, w - 5) { for f in fold_row(r, w - 5) { out.push("${ui.quiet(if more { "│    " } else { "     " })}${ui.paint("$ITALIC${color_code(ui.hue(BANNER_DIM), 38)}", f)}") } } } }
+                out.push("  ${ui.ink(BAR_DIM, "${if l.full.open { "▾" } else { "▸" }} thought, about ${thousands((b.idea.len() + 3) / 4)} tokens")}")
+                if l.full.open { for line in b.idea.trim().split("\n") { for r in wrap_row(line, w - 4) { for f in fold_row(r, w - 4) { out.push("    ${ui.ink(BAR_DIM, f)}") } } } }
             }
-            if !more { return out }
-            let size: u64 = 0
-            for s in b.steps { size += s.name.len() + s.detail.len() }
-            out.push("${ui.quiet("└─ ")}${ui.ink(BANNER_ACCENT, "▾ ")}${ui.quiet("Tool calls (${b.steps.len()})")}${if b.steps.any({ s => s.running }) { "" } else { ui.ink(BAR_TEXT, "  ~${size / 4 + 1} tokens") }}")
-            for k in 0..b.steps.len() {
-                let s = b.steps[k]
-                let ms = if s.running { (now - std.num.min(s.since, now)) / 1_000_000 } else { s.ms }
-                let took = if !s.running && s.ms == 0 && s.since == 0 { "" } else { " (${ms / 1000}.${ms / 100 % 10}s)" }
-                let spin: str = ""
-                if s.running { let _ = spin.push_scalar([x for x in SPIN.chars()][now / 100_000_000 % 10]) }
-                let label = "${nice_name(s.name)}${if s.detail.is_empty() { "" } else { "(\"${if std.text.str_width(s.detail) > 80 { fit(s.detail, 80) } else { s.detail }}\")" }}"
-                let row = "${ui.ink(BANNER_TEXT, label)}${if s.running { ui.ink(BANNER_TEXT, took) } else { ui.ink(BAR_TEXT, took) }}${if s.why.is_empty() { "" } else { ui.ink(BAD, " ✗ ${s.why}") }}"
-                let first = true
-                for f in fold_row(row, w - 9) { out.push("  ${ui.quiet(if !first { if k + 1 < b.steps.len() { "│    " } else { "     " } } else if k + 1 < b.steps.len() { "├─ " } else { "└─ " })}${if first { ui.ink(BANNER_ACCENT, "● $spin${if s.running { " " } else { "" }}") } else { "" }}$f"); first = false }
+            for s in b.steps {
+                let row = done_row(ui, s.name, s.detail, if s.running { (now - std.num.min(s.since, now)) / 1_000_000 } else { s.ms }, !s.why.is_empty(), s.why).trim_matches("\n")
+                if s.running { row = row.replace("•", ui.ink(ACCENT, spinner(now))) }
+                out.push(row)
             }
             out
         }
@@ -517,58 +502,15 @@ fn Live.block_rows(l: Live, i: u64, w: u64, now: u64) -> Vec<str> {
 fn numbered(rows: Vec<str>) -> Vec<(u64, str)> { [(i, rows[i].clone()) for i in 0..rows.len()] }
 
 /// A box around rows, `w` columns wide with its edges.
-fn boxed(ui: Ui, code: str, edges: str, rows: Vec<str>, w: u64) -> Vec<str> {
-    let e: Vec<str> = []
-    for c in edges.chars() { let s = ""; let _ = s.push_scalar(c); e.push(s) }
-    let out = [ui.paint(code, "${e[0]}${e[1].repeat(w - 2)}${e[2]}")]
-    for r in rows { let s = cut_row(r, w - 2); out.push("${ui.paint(code, e[3])}$s$RESET${" ".repeat(w - 2 - std.num.min(seen_width(s), w - 2))}${ui.paint(code, e[3])}") }
-    out.push(ui.paint(code, "${e[4]}${e[1].repeat(w - 2)}${e[5]}"))
+fn boxed(ui: Ui, code: str, rows: Vec<str>, w: u64) -> Vec<str> {
+    let (line, side) = ("─".repeat(w - 2), ui.paint(code, "│"))
+    let out = [ui.paint(code, "╭$line╮")]
+    for r in rows { let s = cut_row(r, w - 2); out.push("$side$s$RESET${" ".repeat(w - 2 - std.num.min(seen_width(s), w - 2))}$side") }
+    out.push(ui.paint(code, "╰$line╯"))
     out
 }
 
-const ROUND: str = "╭─╮│╰╯"
-const DOUBLE: str = "╔═╗║╚╝"
-
-fn Live.front_rows(l: Live, w: u64) -> Vec<str> {
-    let ui = l.ui
-    let f = l.full.front
-    let skin = skin_at(ui.skin)
-    let out: Vec<str> = []
-    let logo = ui.art(skin.logo)
-    let brand = std.text.splitn(skin.brand, " ", 2)
-    if logo.all({ r => seen_width(r) <= w }) { for r in logo { out.push(r.clone()) } } else { out.push(ui.strong(BANNER_TITLE, if ui.skin == 0 { "${brand[0]} NOUS HERMES" } else { skin.brand.clone() })) }
-    out.push(ui.ink(BANNER_DIM, "${brand[0]} Nous Research${if ui.skin == 0 { " · Messenger of the Digital Gods" } else { "" }}"))
-    out.push("")
-    let right: Vec<str> = []
-    let hero = ui.art(skin.hero)
-    let left: u64 = if w >= 86 { 36 } else { 0 }
-    let wide = w - 6 - left
-    let head = ui.strong(BANNER_TITLE, fit(f.title, std.num.min(std.text.str_width(f.title), wide)))
-    right.push("${" ".repeat((wide - seen_width(head)) / 2)}$head")
-    right.push("")
-    if left > 0 { right.push("") }
-    right.push("${ui.ink(BANNER_ACCENT, "▾ ")}${ui.strong(BANNER_ACCENT, "Available Tools")}")
-    for (set, names) in f.sets { right.push("${ui.ink(BANNER_DIM, "$set: ")}${ui.ink(BANNER_TEXT, fit(names, std.num.min(std.text.str_width(names), wide - std.num.min(set.len() + 2, wide - 4))))}") }
-    if f.more > 0 { right.push(ui.ink(BANNER_DIM, "(and ${f.more} more toolsets…)")) }
-    right.push("")
-    right.push("${ui.ink(BANNER_ACCENT, "▸ ")}${ui.strong(BANNER_ACCENT, "Available Skills")}${ui.ink(BANNER_DIM, " (${f.skills}) in ${f.kinds} categor${if f.kinds == 1 { "y" } else { "ies" }}")}")
-    if l.full.blocks.any({ b => b.kind == "user" }) { right.push(""); right.push("${ui.ink(BANNER_ACCENT, "▸ ")}${ui.strong(BANNER_ACCENT, "System Prompt")}${ui.ink(BANNER_DIM, " — ${thousands(f.prompt)} chars")}") }
-    right.push(ui.ink(BANNER_DIM, "${f.tools} tools · ${f.skills} skills · /help for commands"))
-    let facts = ["${ui.ink(BANNER_ACCENT, f.model)}${ui.ink(BANNER_DIM, " · Nous Research")}", ui.ink(BANNER_DIM, f.cwd), ui.ink(RULE, "Session: ${f.id}")]
-    let rows: Vec<str> = [""]
-    if left == 0 { for r in facts { rows.push("  ${cut_row(r, wide)}") }; rows.push(""); for r in right { rows.push("  $r") } } else {
-        for r in facts { hero.push(cut_row(r, left - 2)) }
-        for i in 0..std.num.max(hero.len(), right.len()) {
-            let a = if i < hero.len() { hero[i].clone() } else { "" }
-            rows.push("  $a${" ".repeat(left - std.num.min(seen_width(a), left))}${if i < right.len() { right[i].clone() } else { "" }}")
-        }
-    }
-    rows.push("")
-    for r in boxed(ui, color_code(ui.hue(BANNER_BORDER), 38), ROUND, rows, w) { out.push(r.clone()) }
-    out
-}
-
-fn Ui.help_line(u: Ui, name: str, what: str, w: u64) -> str { "  ${u.ink(BANNER_DIM, fit(name, 28))} ${u.ink(BANNER_TEXT, fit(what, std.num.min(std.text.str_width(what), std.num.max(w, 50) - 34)))}" }
+fn Ui.help_line(u: Ui, name: str, what: str, w: u64) -> str { "  ${u.ink(BANNER_TEXT, fit(name, 28))} ${u.ink(BANNER_DIM, fit(what, std.num.min(std.text.str_width(what), std.num.max(w, 50) - 34)))}" }
 
 /// /help: every command and key.
 fn help_rows(ui: Ui, w: u64) -> Vec<str> {
@@ -582,7 +524,7 @@ fn help_rows(ui: Ui, w: u64) -> Vec<str> {
     rows.push("  ${ui.strong(BANNER_ACCENT, "Hotkeys")}")
     for (key, what) in HOTKEYS { rows.push(ui.help_line(key, what, w)) }
     rows.push("")
-    boxed(ui, color_code(ui.hue(BANNER_BORDER), 38), ROUND, rows, w)
+    boxed(ui, color_code(ui.hue(PANEL_EDGE), 38), rows, w)
 }
 
 // ---- the window
@@ -591,46 +533,23 @@ fn help_rows(ui: Ui, w: u64) -> Vec<str> {
 fn Live.full_status(l: Live, now: u64, w: u64) -> str {
     let ui = l.ui
     let f = l.facts
-    let skin = skin_at(ui.skin)
-    let longest: u64 = 0
-    for v in skin.verbs { longest = std.num.max(longest, std.text.str_width(v)) }
-    let state = if l.busy { ui.quiet("${skin.faces[now / 2_500_000_000 % skin.faces.len()]} ${fit("${skin.verbs[now / 2_500_000_000 % skin.verbs.len()]}…", longest + 1)} · ${full_time((now - l.turn) / 1_000_000_000)}") } else { ui.ink(GOOD, "ready") }
-    let known = f.used > 0 && f.most > 0
-    let mark = if f.rough { "~" } else { "" }
-    let left = "${ui.ink(BANNER_BORDER, "─ ")}$state${ui.quiet(" │ ${clean(f.model)}")}"
-    if known { left.push(ui.quiet(if w < 70 { " │ $mark${low_tokens(f.used)} tok" } else { " │ $mark${low_tokens(f.used)}/${low_tokens(f.most)}" })) }
-    let percent = std.num.min(f.used * 100 / std.num.max(f.most, 1), 100)
-    let color = if percent >= 95 { BAR_CRITICAL } else if percent > 80 { BAR_BAD } else if percent >= 50 { BAR_WARN } else { BAR_GOOD }
-    let full = (percent + 5) / 10
-    let parts: Vec<(u64, str)> = []
-    if known { parts.push((70u64, "${ui.quiet(" │ ")}${ui.ink(color, "[${"█".repeat(full)}${"░".repeat(10 - full)}]")} ${ui.ink(color, "$mark$percent%")}")) }
-    parts.push((74u64, ui.quiet(" │ ${full_time((now - l.born) / 1_000_000_000)}")))
-    if !l.busy && l.took > 0 { parts.push((74u64, ui.quiet(" │ ✓ ${full_time((now - l.ended) / 1_000_000_000)}"))) }
-    if f.squeezed > 0 { parts.push((78u64, ui.quiet(" │ cmp ${f.squeezed}"))) }
-    if f.yolo { parts.push((0u64, ui.ink(BAD, " │ ⚠ YOLO"))) }
-    if f.goal { parts.push((0u64, ui.quiet(" │ ⊙ goal"))) }
-    if f.programs + f.tasks > 0 { parts.push((86u64, ui.quiet(" │ ${f.programs + f.tasks} bg"))) }
-    if l.calls > 0 {
-        let ms = l.wrote_ns / l.calls / 1_000_000
-        parts.push((102u64, ui.quiet(" │ ◷ ${(ms + 50) / 1000}.${(ms + 50) / 100 % 10}s")))
-        if l.wrote > 0 { parts.push((108u64, ui.quiet(" │ ↑ ${l.wrote * 1_000_000_000 / std.num.max(l.wrote_ns, 1)} t/s"))) }
-    }
+    let left = " ${if l.busy { "${ui.ink(ACCENT, spinner(now))} ${ui.ink(BAR_TEXT, full_time((now - l.turn) / 1_000_000_000))}" } else { ui.ink(BAR_TEXT, "ready") }}"
     let title = clean(one_line(f.title, 200))
     if std.text.str_width(title) > 48 { title = fit(title, 48) }
     let place = clean(f.place)
     while std.text.str_width(place) > 28 { place = "…${place[after(place, if place.starts_with("…") { "…".len() } else { 0 })..]}" }
-    // The model and its window are never pushed out; the title gives way.
+    let parts = l.state(now, w)
+    left.push("${ui.ink(BAR_DIM, " · ")}${parts[0]}")
+    // The model is never pushed out; the title gives way.
     let room = if w > seen_width(left) + 3 { w - seen_width(left) - 3 } else { 0 }
-    let right = if title.is_empty() { place } else { " $title " }
+    let right = if title.is_empty() { place } else { title }
     if std.text.str_width(right) > room { right = if room < 4 { "" } else { fit(right, room) } }
     let most = w - if right.is_empty() { 0 } else { std.text.str_width(right) + 3 }
-    for (needs_w, p) in parts { if w >= needs_w && seen_width(left) + seen_width(p) <= most { left.push(p) } }
+    for i in 1..parts.len() { if seen_width(left) + seen_width(parts[i]) + 3 <= most { left.push("${ui.ink(BAR_DIM, " · ")}${parts[i]}") } }
     left = cut_row(left, w)
     if right.is_empty() { return left }
-    "$left${" ".repeat(most - std.num.min(seen_width(left), most))}${ui.ink(BANNER_BORDER, " ─ ")}${if title.is_empty() { ui.ink(LABEL, right) } else { ui.strong(BANNER_ACCENT, right) }}"
+    "$left${" ".repeat(w - std.text.str_width(right) - 1 - std.num.min(seen_width(left), w - std.text.str_width(right) - 1))}${ui.ink(if title.is_empty() { BAR_DIM } else { BAR_TEXT }, right)}"
 }
-
-fn low_tokens(n: u64) -> str { std.text.ascii_lower_str(short_tokens(if n >= 10_000 { n / 1000 * 1000 } else if n >= 1000 { (n + 500) / 1000 * 1000 } else { n })) }
 
 /// Above the line: what it completes, `picked` counted from 1.
 fn Live.full_menu(l: Live, w: u64, high: u64) -> Vec<str> {
@@ -646,7 +565,7 @@ fn Live.full_menu(l: Live, w: u64, high: u64) -> Vec<str> {
     let (first, last) = (0u64, 0u64)
     for i in from..from + n {
         let now = i + 1 == l.pick
-        let back = if now { color_code(0x333355, 48) } else { "" }
+        let back = if now { color_code(ui.own_hue(MENU_PICKED_BG), 48) } else { "" }
         let (name, note) = ("$back$BOLD${color_code(if now { ui.own_hue(BANNER_TEXT) } else { ui.hue(LABEL) }, 38)}", "$back${color_code(if now { ui.own_hue(BANNER_TEXT) } else { ui.hue(BANNER_DIM) }, 38)}")
         if now { first = rows.len() }
         let about = card_rows(clean(l.menu[i].2), room, "")
@@ -656,19 +575,19 @@ fn Live.full_menu(l: Live, w: u64, high: u64) -> Vec<str> {
     // In a low window the picked one stays in view.
     let most = if high > 3 { high - 2 } else { 1 }
     let skip = if last > most { std.num.min(last - most, first) } else { 0 }
-    boxed(ui, color_code(ui.hue(BANNER_BORDER), 38), DOUBLE, [rows[i].clone() for i in skip..std.num.min(rows.len(), skip + most)], w)
+    boxed(ui, color_code(ui.hue(PANEL_EDGE), 38), [rows[i].clone() for i in skip..std.num.min(rows.len(), skip + most)], w)
 }
 
 fn Live.quick_help(l: Live, w: u64) -> Vec<str> {
     let ui = l.ui
-    let rows: Vec<str> = [" ${ui.strong(BANNER_TITLE, "? quick help")}${ui.ink(BANNER_DIM, "  ·  type /help for the full panel  ·  backspace to dismiss")}", "", " ${ui.strong(BANNER_ACCENT, "Common commands")}"]
-    for (name, what) in [("/help", "full list of commands + hotkeys"), ("/new", "start a new session"), ("/resume", "resume past sessions"), ("/verbose", "control how much of the work is shown"), ("/copy", "copy last assistant message"), ("/quit", "exit hermes")] { rows.push(" ${ui.ink(LABEL, fit(name, 18))}${ui.ink(BANNER_DIM, what)}") }
+    let rows: Vec<str> = [" ${ui.strong(BANNER_TITLE, "Quick help")}${ui.ink(BANNER_DIM, "  ·  type /help for the full panel  ·  backspace to dismiss")}", "", " ${ui.strong(BANNER_ACCENT, "Common commands")}"]
+    for (name, what) in [("/help", "full list of commands + hotkeys"), ("/new", "start a new session"), ("/resume", "resume past sessions"), ("/verbose", "control how much of the work is shown"), ("/copy", "copy last assistant message"), ("/quit", "leave")] { rows.push(" ${ui.ink(LABEL, fit(name, 18))}${ui.ink(BANNER_DIM, what)}") }
     rows.push("")
     rows.push(" ${ui.strong(BANNER_ACCENT, "Hotkeys")}")
     for i in 0..8 { rows.push(" ${ui.ink(LABEL, fit(HOTKEYS[i].0, 18))}${ui.ink(BANNER_DIM, HOTKEYS[i].1)}") }
     let longest: u64 = 0
     for r in rows { longest = std.num.max(longest, seen_width(r)) }
-    boxed(ui, color_code(ui.hue(BANNER_TITLE), 38), ROUND, rows, std.num.min(longest + 3, w))
+    boxed(ui, color_code(ui.hue(PANEL_EDGE), 38), rows, std.num.min(longest + 3, w))
 }
 
 fn Live.full_pages(mut l: Live, w: u64, h: u64) -> Vec<str> {
@@ -685,7 +604,7 @@ fn Live.full_pages(mut l: Live, w: u64, h: u64) -> Vec<str> {
     let hint = if to < all.len() { "↑↓/jk line · Enter/Space/PgDn page · b/PgUp back · g/G top/bottom · Esc/q close ($to/${all.len()})" } else { "end · ↑↓/jk · b/PgUp back · g top · Esc/q close (${all.len()} lines)" }
     rows.push("  ${ui.ink(BANNER_DIM, hint)}")
     rows.push("")
-    boxed(ui, color_code(ui.hue(BANNER_BORDER), 38), DOUBLE, rows, w)
+    boxed(ui, color_code(ui.hue(PANEL_EDGE), 38), rows, w)
 }
 
 /// Keys that belong to the window. True when the line gets nothing of `k`.
@@ -732,7 +651,7 @@ fn Live.full_foot(l: Live, now: u64, w: u64, h: u64, first: str) -> (Vec<str>, O
     if above.is_empty() || !note.is_empty() { out.push(if note.is_empty() { "" } else { " ${ui.paint(quiet, fit(note, std.num.min(std.text.str_width(note), w)))}" }) }
     if l.facts.shown { out.push(" ${l.full_status(now, w)}") }
     if !writes { return (out, .None, out.len()) }
-    let sign = if l.asks.is_empty() { l.symbol.clone() } else { l.asks.clone() }
+    let sign = if l.asks.is_empty() { CARET } else { l.asks.clone() }
     let lead = std.text.str_width(sign) + 1
     let room = std.num.max(w, lead + 8) - lead
     let (lines, r, c) = lay_out(l.text, l.at, 0, room)
@@ -745,9 +664,9 @@ fn Live.full_foot(l: Live, now: u64, w: u64, h: u64, first: str) -> (Vec<str>, O
         let rest = if i > 0 || hint.is_empty() { "" } else { ui.paint(quiet, fit(hint, std.num.min(std.text.str_width(hint), room))) }
         if i + 1 == lines.len() && l.at == l.text.len() && l.asks.is_empty() && l.pick == 0 {
             let g = ghost_for(l.text, l.past, l.more)
-            rest.push(ui.paint(color_code(0x666666, 38), fit(g, std.num.min(std.text.str_width(g), room - std.num.min(c, room)))))
+            rest.push(ui.paint(color_code(ui.hue(BAR_DIM), 38), fit(g, std.num.min(std.text.str_width(g), room - std.num.min(c, room)))))
         }
-        out.push(" ${if i == 0 { ui.strong(BANNER_TEXT, "$sign ") } else { " ".repeat(lead) }}${lines[i]}$rest")
+        out.push(" ${if i == 0 { ui.ink(PROMPT_INK, "$sign ") } else { " ".repeat(lead) }}${lines[i]}$rest")
     }
     (out, .Some((row, 1 + lead + c)), line)
 }
@@ -791,7 +710,7 @@ fn Live.full_frame(mut l: Live, now: u64, w: u64, h: u64) -> (Vec<str>, Option<(
     let i: u64 = 0
     let thumb = std.num.max(view * view / std.num.max(total, 1), 1)
     let at = if most == 0 { 0 } else { (top * (view - std.num.min(thumb, view)) + most / 2) / most }
-    let (track, grip) = (ui.paint(color_code(mixed(ui.hue(BANNER_DIM), if ui.light { 0xf5f5f5 } else { 0x0a1031 }), 38), "│"), ui.ink(BANNER_TITLE, "┃"))
+    let (track, grip) = (ui.paint(color_code(mixed(ui.hue(BANNER_DIM), if ui.light { 0xf5f5f5 } else { 0x000000 }), 38), "│"), ui.ink(BAR_TEXT, "┃"))
     for n in top..top + view {
         while i < starts.len() && starts[i] + l.full.blocks[i].rows.len() <= n { i += 1 }
         let text = if i < starts.len() && n >= starts[i] { " ${l.full.blocks[i].rows[n - starts[i]]}" } else { "" }
@@ -826,7 +745,7 @@ fn Live.draw_full(mut l: Live) needs { std.sys.Clock, ConsoleInput } {
     for i in 0..rows.len() { if i >= l.full.was.len() || l.full.was[i] != rows[i] { out.push_str("\u{1b}[${i + 1};1H$RESET\u{1b}[2K${rows[i]}$RESET") } }
     let place = if cursor is .Some((r, c)) { "\u{1b}[${r + 1};${c + 1}H\u{1b}[?25h" } else { "\u{1b}[?25l" }
     let parts = [clean(one_line(p, 100)) for p in [l.facts.title.clone(), l.facts.model.clone(), l.facts.place.clone()] if !p.is_empty()]
-    let tab = "${if !l.asks.is_empty() { "⚠" } else if l.busy { "⏳" } else { "✓" }} ${std.text.join(parts, " · ")}"
+    let tab = "${if !l.asks.is_empty() { "⚠ " } else if l.busy { "… " } else { "" }}${std.text.join(parts, " · ")}"
     if tab != l.full.tab { out.push_str("\u{1b}]0;$tab\u{7}"); l.full.tab = tab }
     let text = out.finish()
     if text.is_empty() && place == l.seen { return }
@@ -838,7 +757,7 @@ fn Live.draw_full(mut l: Live) needs { std.sys.Clock, ConsoleInput } {
 /// The box that asks for a yes.
 fn Live.full_ask(l: Live, what: str, about: str, choices: Vec<str>, picked: u64, w: u64, h: u64) -> (Vec<str>, bool) {
     let ui = l.ui
-    let rows: Vec<str> = [" ${ui.strong(WARN, "⚠ approval required")}"]
+    let rows: Vec<str> = [" ${ui.strong(WARN, "Approval needed")}"]
     let body = card_rows(what.trim_matches("\n"), w - 6, "")
     let notes = if about.trim().is_empty() { [] } else { card_rows(about, w - 6, "") }
     // Its edges, title and hint, the blank rows around it and the status line take 10 rows.
@@ -846,9 +765,9 @@ fn Live.full_ask(l: Live, what: str, about: str, choices: Vec<str>, picked: u64,
     // All of it has to be seen before a yes: `approve` puts a longer one into the chat, which can be scrolled.
     for i in 0..std.num.min(body.len(), room) { rows.push("  ${ui.ink(BANNER_TEXT, if i + 1 == room && body.len() > room { "… all of it is in the chat above (PgUp)" } else { body[i].clone() })}") }
     for r in notes { rows.push("  ${ui.ink(BANNER_DIM, r)}") }
-    for i in 0..choices.len() { rows.push(" ${if i == picked { ui.paint("$BOLD${color_code(0x333355, 48)}${color_code(ui.own_hue(BANNER_TEXT), 38)}", "▸ ${i + 1}. ${choices[i]}") } else { ui.ink(BANNER_DIM, "  ${i + 1}. ${choices[i]}") }}") }
+    for i in 0..choices.len() { rows.push(" ${if i == picked { ui.paint("$BOLD${color_code(ui.own_hue(MENU_PICKED_BG), 48)}${color_code(ui.own_hue(BANNER_TEXT), 38)}", "▸ ${i + 1}. ${choices[i]}") } else { ui.ink(BANNER_DIM, "  ${i + 1}. ${choices[i]}") }}") }
     rows.push(" ${ui.ink(BANNER_DIM, "↑/↓ select · Enter confirm · 1-${choices.len()} quick pick · Esc/Ctrl+C deny")}")
-    (boxed(ui, color_code(ui.hue(WARN), 38), DOUBLE, rows, w), body.len() > room)
+    (boxed(ui, color_code(ui.hue(WARN), 38), rows, w), body.len() > room)
 }
 
 /// The model's questions, with the choices of the one at hand.
@@ -865,7 +784,7 @@ fn Live.full_question(l: Live, list: Vec<Question>, answers: Vec<Option<str>>, a
         for n in 0..other + 1 {
             let box = if !list[i].multi_select || n == other { "" } else if marked.contains(n) { "[x] " } else { "[ ] " }
             let words = "${if n == pick { "▸" } else { " " }} $box${n + 1}. ${if n < other { reveal(list[i].choices[n]) } else { "Other (type your answer)" }}"
-            for r in card_rows(words, w - 4, "     ") { out.push("  ${if n == pick { ui.paint("$BOLD${color_code(0x333355, 48)}${color_code(ui.own_hue(BANNER_TEXT), 38)}", r) } else { ui.ink(BANNER_DIM, r) }}") }
+            for r in card_rows(words, w - 4, "     ") { out.push("  ${if n == pick { ui.paint("$BOLD${color_code(ui.own_hue(MENU_PICKED_BG), 48)}${color_code(ui.own_hue(BANNER_TEXT), 38)}", r) } else { ui.ink(BANNER_DIM, r) }}") }
         }
     }
     let told = [1u8 for a in answers if a is .Some(_)].len()
@@ -900,15 +819,4 @@ pub fn Live.full_browse(mut l: Live, total: u64, watch: std.sys.SignalWatcher) -
         std.sys.Clock.sleep(std.time.millis(30))
     }
     .None
-}
-
-fn Agent.front_facts(a: Agent, title: str) -> Front needs { std.sys.Fs } {
-    let tools = tool_names(a.tool_list())
-    let sets = tool_sets(tools)
-    let skills = find_skills(a.home)
-    let kinds: Vec<str> = []
-    for s in skills { if !kinds.contains(s.category) { kinds.push(s.category.clone()) } }
-    let more = sets.len() - std.num.min(sets.len(), 8)
-    sets.truncate(8)
-    Front { title: title.clone(), sets, more, tools: tools.len(), skills: skills.len(), kinds: kinds.len(), model: clean(a.cfg.model), cwd: clean(a.cwd), id: a.id.clone(), prompt: a.system.len() }
 }

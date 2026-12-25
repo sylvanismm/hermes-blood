@@ -13,7 +13,7 @@ pub struct Config {
     /// How many subagents run at the same time, and how long each may take.
     pub subagents: u64 = 3
     pub subagent_seconds: u64 = 900
-    /// Sites web_extract may open without asking, such as "docs.python.org". `hermes -q` can only open these.
+    /// Sites web_extract may open without asking, such as "docs.python.org". `hermes-blood -q` can only open these.
     @std.Json(omit_empty: true)
     pub web_hosts: Vec<str> = []
     /// The current server's name in `api_keys.json`.
@@ -32,7 +32,7 @@ pub struct Config {
     /// What makes pictures, and what writes down speech.
     @std.Json(omit_empty: true) pub image_model: Option<Fallback> = .None
     @std.Json(omit_empty: true) pub voice_model: Option<Fallback> = .None
-    /// Show the browser hermes drives.
+    /// Show the browser hermes-blood drives.
     pub browser_window: bool = false
     /// Tools the model isn't offered.
     @std.Json(omit_empty: true) pub disabled_tools: Vec<str> = []
@@ -58,7 +58,7 @@ pub struct Config {
     pub auto_titles: bool = true
     /// After a reply, the model guesses what you may write next: "off" never, "always" also with a server of your own.
     @std.Json(omit_empty: true) pub suggestions: str = ""
-    /// The mascot above the prompt, whether it's out, and its size in percent. See hermes pets.
+    /// The mascot above the prompt, whether it's out, and its size in percent. See hermes-blood pets.
     @std.Json(omit_empty: true) pub pet: str = ""
     pub pet_on: bool = false
     pub pet_size: u64 = 33
@@ -77,18 +77,18 @@ pub struct Config {
     @std.Json(rename: "mcpServers", raw: true, omit_empty: true) pub mcp_servers: str = ""
 }
 
-/// The data folder: the one of the profile named by `-p`, else of the one picked with `hermes profile use`.
+/// The data folder: the one of the profile named by `-p`, else of the one picked with `hermes-blood profile use`.
 pub fn pick_home(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Failed } {
     let base = data_dir()
     if name.is_empty() && base != root_dir(base) { return base }
     let root = root_dir(base)
     let pick = if name.is_empty() { read_if_exists(path_join(root, "active_profile"))?.trim() } else { name.clone() }
     if pick.is_empty() { return base }
-    if !profile_names(root).contains(pick) { fail Failed { msg: "there's no profile '$pick'. Make it with: hermes profile create $pick" } }
+    if !profile_names(root).contains(pick) { fail Failed { msg: "there's no profile '$pick'. Make it with: hermes-blood profile create $pick" } }
     profile_home(root, pick)
 }
 
-/// Where hermes keeps its data. `HERMES_BLOOD_HOME` moves it: for the tests, and for the hermes that another starts.
+/// Where hermes-blood keeps its data. `HERMES_BLOOD_HOME` moves it: for the tests, and for the hermes-blood that another starts.
 pub fn data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("HERMES_BLOOD_HOME") is .Some(d) { return d }
     if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(d) { return path_join(d, "hermes-blood") }

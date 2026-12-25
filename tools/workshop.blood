@@ -29,7 +29,7 @@ pub fn new_worktree(cwd: str, name: str, watch: std.sys.SignalWatcher) -> str ne
     let exclude = path_join(path_join(path_clean(common), "info"), "exclude")
     let old = read_if_exists(exclude)?
     if !old.lines().any({ l => l.trim() == ".worktrees/" }) { save(exclude, "${old.trim_end()}\n.worktrees/\n".trim_start())? }
-    let _ = git_text(top, ["worktree", "add", "--quiet", "-b", "hermes/$id", dir.clone()], watch)?
+    let _ = git_text(top, ["worktree", "add", "--quiet", "-b", "hermes-blood/$id", dir.clone()], watch)?
     dir
 }
 
@@ -38,24 +38,24 @@ fn worktree_command(ui: Ui, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     let what = if w.is_empty() { "list" } else { w[0].clone() }
     if what == "new" {
         let dir = new_worktree(cwd, if w.len() > 1 { w[1].clone() } else { "" }, watch)?
-        ui.tell("${clean(dir)}\n${ui.dim("work there with: cd \"${clean(dir)}\"; hermes. Or start with: hermes -w")}\n")
+        ui.tell("${clean(dir)}\n${ui.dim("work there with: cd \"${clean(dir)}\"; hermes-blood. Or start with: hermes-blood -w")}\n")
         return
     }
     let top = main_tree(cwd, watch)?
     let ours = path_join(top, ".worktrees")
     if what == "list" { ui.tell("${clean(git_text(cwd, ["worktree", "list"], watch)?)}\n"); return }
-    if what != "prune" { fail Failed { msg: "use hermes worktree list, new NAME or prune [--dry-run]" } }
+    if what != "prune" { fail Failed { msg: "use hermes-blood worktree list, new NAME or prune [--dry-run]" } }
     let merged = [l.trim_matches("*+ ").clone() for l in git_text(top, ["branch", "--merged"], watch)?.lines()]
     let dry = w.contains("--dry-run")
     let done: u64 = 0
     for e in std.sys.Fs.list(ours) ?? [] {
         let dir = path_join(ours, e.name)
         let dirty = !(git_text(dir, ["status", "--porcelain"], watch) ?? "?").is_empty()
-        if dirty || !merged.contains("hermes/${e.name}") { ui.tell("${ui.dim("kept ${clean(e.name)}: it has work that isn't ${if dirty { "committed" } else { "merged" }}")}\n"); continue }
+        if dirty || !merged.contains("hermes-blood/${e.name}") { ui.tell("${ui.dim("kept ${clean(e.name)}: it has work that isn't ${if dirty { "committed" } else { "merged" }}")}\n"); continue }
         if !dry {
             // Without --force and -D: git itself refuses when something would be lost.
             let _ = git_text(top, ["worktree", "remove", dir.clone()], watch)?
-            let _ = git_text(top, ["branch", "-d", "hermes/${e.name}"], watch)?
+            let _ = git_text(top, ["branch", "-d", "hermes-blood/${e.name}"], watch)?
         }
         done += 1
         ui.tell("${if dry { "would remove" } else { "removed" }} ${clean(e.name)}\n")
@@ -97,7 +97,7 @@ fn verify_command(ui: Ui, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     if steps.is_empty() { fail Failed { msg: "couldn't tell how the project in $cwd is built and tested" } }
     if !w.contains("--run") {
         for s in steps { ui.tell("${s.0}  ${ui.dim(clean(s.1))}\n") }
-        ui.tell("${ui.dim("run them with: hermes verify --run")}\n")
+        ui.tell("${ui.dim("run them with: hermes-blood verify --run")}\n")
         return
     }
     for s in steps {
@@ -229,10 +229,10 @@ fn checkpoints_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.s
         ui.tell("${ui.dim("forgot the file edits of ${files.len()} sessions; the files themselves are as they were")}\n")
         return
     }
-    if !w.is_empty() && w[0] != "status" { fail Failed { msg: "use hermes checkpoints status or clear" } }
+    if !w.is_empty() && w[0] != "status" { fail Failed { msg: "use hermes-blood checkpoints status or clear" } }
     for f in files {
         let id = f[0..f.len() - 6].clone()
         ui.tell("$id  ${ui.dim("${kept_edits(home, id).len()} edits, ${clean(title_of(home, id, load_session(home, id) ?? []))}")}\n")
     }
-    ui.tell("${ui.dim(if files.is_empty() { "no session has file edits to undo" } else { "undo them in the session: hermes --resume ID, then /rollback" })}\n")
+    ui.tell("${ui.dim(if files.is_empty() { "no session has file edits to undo" } else { "undo them in the session: hermes-blood --resume ID, then /rollback" })}\n")
 }

@@ -2,7 +2,7 @@ namespace hermes
 
 test "a light terminal gets darker colors, by what it says of itself" {
     let ui = Ui { color: true, light: true }
-    assert ui.hue(BANNER_TEXT) == 0x1A1A1A && ui.own_hue(BANNER_TEXT) == 0xFFF8DC && Ui { color: true }.hue(BANNER_TEXT) == 0xFFF8DC
+    assert ui.hue(BANNER_TEXT) == 0x1F1F1F && ui.own_hue(BANNER_TEXT) == 0xE4E4E4 && Ui { color: true }.hue(BANNER_TEXT) == 0xE4E4E4
     assert brightness("#fff") == .Some(255) && (brightness("000000") ?? 1) == 0 && brightness("white") is .None && brightness("#zzz") is .None
     assert told_color("\u{1b}]11;rgb:fdfd/f6f6/e3e3\u{1b}\\\u{1b}[?61c") == "#fdf6e3" && told_color("rgb:f/f/f") == "#ffffff"
     assert told_color("rgb:ff/ff") == "" && told_color("\u{1b}[?61;6c") == ""

@@ -1,4 +1,4 @@
-/// The kanban board: cards that profiles of hermes work on by themselves, each worker a `hermes --task` of its own.
+/// The kanban board: cards that profiles of hermes-blood work on by themselves, each worker a `hermes-blood --task` of its own.
 /// All profiles share the board, in the data folder's `kanban`.
 namespace hermes
 
@@ -102,7 +102,7 @@ pub fn load_board(home: str, board: str) -> Vec<Card> needs { std.sys.Fs } fails
     try { std.json.decode<Vec<Card>>(text)? } catch { b => fail Failed { msg: "${board_file(home, board)}: $b" } }
 }
 
-/// Changes the board with `f` while no other hermes can.
+/// Changes the board with `f` while no other hermes-blood can.
 fn change_board<R>(home: str, board: str, f: |mut Vec<Card>| -> R from { f } fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { Failed, E } {
     try { std.sys.Fs.make_dir_all(board_dir(home))? } catch { e => fail Failed { msg: io_text(e) } }
     let fd = try { std.sys.Fs.open(path_join(board_dir(home), "board.lock"), std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch { e => fail Failed { msg: io_text(e) } }
@@ -127,7 +127,7 @@ fn is_over(status: str) -> bool { status == "done" || status == "archived" }
 /// Whether everything the card waits for is done.
 fn is_free(cards: Vec<Card>, c: Card) -> bool { c.parents.all({ p => !cards.any({ x => x.id == p && !is_over(x.status) }) }) }
 
-/// Moves the cards whose time has come, and gives up on runs whose hermes is gone.
+/// Moves the cards whose time has come, and gives up on runs whose hermes-blood is gone.
 pub fn promote(mut cards: Vec<Card>, now: i64) {
     for i in 0..cards.len() {
         let c = cards[i].clone()
@@ -379,7 +379,7 @@ fn workspace_of(home: str, c: Card, watch: std.sys.SignalWatcher) -> str needs {
     if std.sys.Fs.exists(dir) ?? false { return dir }
     if c.workspace == "worktree" {
         try { std.sys.Fs.make_dir_all(path_parent(dir))? } catch { e => fail Failed { msg: io_text(e) } }
-        run_git(["-C", c.folder.clone(), "worktree", "add", "--quiet", "-b", "hermes/${c.id}", dir.clone()], watch)?
+        run_git(["-C", c.folder.clone(), "worktree", "add", "--quiet", "-b", "hermes-blood/${c.id}", dir.clone()], watch)?
     } else { try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Failed { msg: io_text(e) } } }
     dir
 }
@@ -437,9 +437,9 @@ kanban complete ID TEXT, block ID WHY, unblock ID, comment ID TEXT, archive ID
 kanban approve ID, changes ID TEXT   your verdict on a card in review
 kanban assign ID PROFILE, reviewer ID PROFILE, schedule ID TIME, link PARENT CHILD, unlink PARENT CHILD
 kanban split ID                      let a model split a card into smaller ones
-kanban dispatch                      work on what is ready now; with hermes cron on this happens by itself
+kanban dispatch                      work on what is ready now; with hermes-blood cron on this happens by itself
 kanban boards [use NAME|delete NAME], stats
-The model gets its board tools with: hermes tools enable kanban
+The model gets its board tools with: hermes-blood tools enable kanban
 """
 
 pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
@@ -476,7 +476,7 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
             return
         }
         "dispatch" => {
-            if !paused_why(home).is_empty() { fail Failed { msg: "everything is paused: ${paused_why(home)}. Go on with: hermes pause off" } }
+            if !paused_why(home).is_empty() { fail Failed { msg: "everything is paused: ${paused_why(home)}. Go on with: hermes-blood pause off" } }
             ui.tell("${ui.dim("working on what is ready. Ctrl+C stops")}\n")
             board_tick(home, load_config(home)?, watch)?
             kanban_command(ui, home, cwd, [], watch)?
@@ -503,7 +503,7 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
             }
             let c = change_board(home, board) { mut cards => let c = new_card(home, cards, x, cwd, now)?; c.note(now, "user", "made"); cards.push(c.clone()); c }?
             ui.tell("${clean(card_row(c))}\n")
-            if !cron_is_on(home, watch) { ui.tell("${ui.dim("start it with: hermes kanban dispatch, or let Windows do that: hermes cron on")}\n") }
+            if !cron_is_on(home, watch) { ui.tell("${ui.dim("start it with: hermes-blood kanban dispatch, or let Windows do that: hermes-blood cron on")}\n") }
             return
         }
         _ => {}

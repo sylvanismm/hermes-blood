@@ -1,5 +1,5 @@
 Package {
-    name: "hermes"
+    name: "hermes-blood"
     version: "0.1.0"
     entry: "hermes.main"
     toolchain: "0.0.21"

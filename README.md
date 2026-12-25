@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Hermes: an AI agent that lives in your Windows terminal" width="100%">
+  <img src="assets/banner.svg" alt="Hermes Blood: an AI agent that lives in your Windows terminal" width="100%">
 </p>
 
 <p align="center">
-  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-4fb0c6?style=for-the-badge">
-  <img alt="Written in Blood 0.0.21" src="https://img.shields.io/badge/Blood-0.0.21-e05d5d?style=for-the-badge">
-  <img alt="185 skills" src="https://img.shields.io/badge/Skills-185-ffbf00?style=for-the-badge">
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-2a2a2e?style=for-the-badge">
+  <img alt="Written in Blood 0.0.21" src="https://img.shields.io/badge/Blood-0.0.21-e5484d?style=for-the-badge">
+  <img alt="185 skills" src="https://img.shields.io/badge/Skills-185-2a2a2e?style=for-the-badge">
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
   <a href="#-if-something-goes-wrong"><b>Help</b></a>
 </p>
 
-**Hermes is an AI helper for your terminal.** You type what you want in normal words. It reads and edits files, runs commands, looks things up on the web, and remembers what you taught it. It asks you before it does anything risky.
+**Hermes Blood is an AI helper for your terminal.** You type what you want in normal words. It reads and edits files, runs commands, looks things up on the web, and remembers what you taught it. It asks you before it does anything risky.
 
 It is [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research, rewritten in [Blood](https://github.com/anomalyco/blood) as one small Windows program.
 
@@ -40,7 +40,7 @@ winget install --id LLVM.LLVM -e
 winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
-Then install Blood, the language hermes is written in. The first line downloads its installer, the second runs it:
+Then install Blood, the language Hermes Blood is written in. The first line downloads its installer, the second runs it:
 
 ```powershell
 Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.21/tools/install/install.ps1 -OutFile "$env:TEMP\install-blood.ps1"
@@ -53,7 +53,7 @@ Now **close PowerShell and open it again**, so it finds the new programs. This s
 blood --version
 ```
 
-### Step 2: Download hermes
+### Step 2: Download Hermes Blood
 
 ```powershell
 git clone https://github.com/sylvanismm/hermes-blood.git
@@ -65,7 +65,7 @@ cd hermes-blood
 This takes a minute or a few:
 
 ```powershell
-blood build hermes.main --release -o hermes.exe
+blood build hermes.main --release -o hermes-blood.exe
 ```
 
 ### Step 4: Set it up
@@ -73,41 +73,41 @@ blood build hermes.main --release -o hermes.exe
 Pick your AI service, paste your key, choose a model:
 
 ```powershell
-.\hermes.exe setup
+.\hermes-blood.exe setup
 ```
 
-Done. Start it with `.\hermes.exe` 🎉
+Done. Start it with `.\hermes-blood.exe` 🎉
 
 <details>
-<summary><b>Optional: start it from any folder by typing just <code>hermes</code></b></summary>
+<summary><b>Optional: start it from any folder by typing just <code>hermes-blood</code></b></summary>
 
 1. Press <kbd>Win</kbd>, type `environment variables`, and open **Edit environment variables for your account**.
 2. Click **Path**, then **Edit**, then **New**.
 3. Paste the path of your `hermes-blood` folder and click **OK** twice.
-4. Open a new terminal and type `hermes`.
+4. Open a new terminal and type `hermes-blood`.
 
-Leave `hermes.exe` in its folder: it looks for `skills` and `optional-skills` next to itself.
+Leave `hermes-blood.exe` in its folder: it looks for `skills` and `optional-skills` next to itself.
 
 </details>
 
 <details>
 <summary><b>Update or remove it</b></summary>
 
-- **Update:** `hermes update` gets the newest code and builds it.
-- **Remove:** `hermes uninstall` stops its scheduled jobs and keeps your data. `hermes uninstall --purge` deletes your data too. Then delete the `hermes-blood` folder.
+- **Update:** `hermes-blood update` gets the newest code and builds it.
+- **Remove:** `hermes-blood uninstall` stops its scheduled jobs and keeps your data. `hermes-blood uninstall --purge` deletes your data too. Then delete the `hermes-blood` folder.
 
 </details>
 
 ## 🚀 First steps
 
-The examples say `hermes`. If you skipped the optional step above, type `.\hermes.exe` in its folder instead.
+The examples say `hermes-blood`. If you skipped the optional step above, type `.\hermes-blood.exe` in its folder instead.
 
 | Type this | What happens |
 |---|---|
-| `hermes` | Starts a chat |
-| `hermes --tui` | Starts a chat that fills the whole window |
-| `hermes -q "question"` | Answers one question and closes |
-| `hermes help` | Shows every command |
+| `hermes-blood` | Starts a chat |
+| `hermes-blood --tui` | Starts a chat that fills the whole window |
+| `hermes-blood -q "question"` | Answers one question and closes |
+| `hermes-blood help` | Shows every command |
 
 Try one of these in a chat:
 
@@ -131,14 +131,14 @@ Every weekday at 9, read notes.md and tell me what is due.
 
 <table>
 <tr>
-<td width="33%" valign="top"><h3>💬 Chat</h3>Two looks, nine color sets, saved chats you can search and continue, and even a small pet above the prompt.</td>
+<td width="33%" valign="top"><h3>💬 Chat</h3>Two looks, ten color sets, saved chats you can search and continue, and even a small pet above the prompt.</td>
 <td width="33%" valign="top"><h3>🛠️ Work</h3>Reads and edits files, runs commands and Python scripts, and undoes its own edits with <code>/rollback</code>.</td>
 <td width="33%" valign="top"><h3>🌐 Browse</h3>Searches the web, reads pages, and clicks and types in Chrome or Edge for you.</td>
 </tr>
 <tr>
 <td valign="top"><h3>🧠 Remember</h3>Keeps notes about you and your projects. <code>/learn</code> turns something you showed it into a skill.</td>
 <td valign="top"><h3>📚 Skills</h3>43 ready to install and 142 for special jobs: PDF, Office, research, design and more.</td>
-<td valign="top"><h3>⏰ Schedule</h3>Does jobs at set times while you are signed in, even with no chat open. <code>hermes cron on</code> starts it.</td>
+<td valign="top"><h3>⏰ Schedule</h3>Does jobs at set times while you are signed in, even with no chat open. <code>hermes-blood cron on</code> starts it.</td>
 </tr>
 <tr>
 <td valign="top"><h3>📱 Chat apps</h3>Answers you in Telegram, Discord, Slack, Signal and others.</td>
@@ -159,7 +159,7 @@ Each of these is explained in the **[full guide](docs/guide.md)**.
 
 - It works in the folder you start it from. It **asks first** before it reads or changes anything outside, opens a new website, or runs a command that does more than look.
 - Your settings, keys and chats are kept on your PC, in `%LOCALAPPDATA%\hermes-blood`. Each key goes only to the service you gave it for.
-- What you write, and what hermes reads for you, is sent to the AI service you chose.
+- What you write, and what Hermes Blood reads for you, is sent to the AI service you chose.
 - `/yolo` turns most questions off for one chat. Use it only when you can afford a mistake.
 
 ## 🆘 If something goes wrong
@@ -169,8 +169,8 @@ Each of these is explained in the **[full guide](docs/guide.md)**.
 | `blood` is not recognized | Close the terminal and open a new one |
 | Something about `clang` or `lld-link` | Install LLVM again (step 1) |
 | Missing Windows or C++ libraries | Run the Build Tools line of step 1 again |
-| `hermes` is not recognized | Type `.\hermes.exe` in its folder, or do the optional step |
-| The key is refused, or the model is unknown | Run `hermes setup` again |
+| `hermes-blood` is not recognized | Type `.\hermes-blood.exe` in its folder, or do the optional step |
+| The key is refused, or the model is unknown | Run `hermes-blood setup` again |
 
 ## 📁 Folders
 
@@ -192,7 +192,7 @@ hermes-blood/
 ├── plugins/          plugins and hooks
 ├── persistence/      settings, saved chats, undo
 ├── utils/            small shared helpers
-├── skills/           43 skills that come with hermes
+├── skills/           43 skills that come with hermes-blood
 ├── optional-skills/  142 skills for special jobs
 ├── tests/            unit tests in the same folders, and e2e/ for the whole program
 ├── docs/             the full guide
@@ -204,11 +204,11 @@ hermes-blood/
 ```powershell
 blood check                        # does it compile?
 blood test                         # unit tests
-python tests/e2e/e2e.py            # runs the real hermes.exe against a fake AI service
+python tests/e2e/e2e.py            # runs the real hermes-blood.exe against a fake AI service
 python tests/e2e/e2e.py cron_windows    # adds a real Windows task for a minute
 ```
 
-The end-to-end tests need Python. Set `HERMES_EXE` to test another build than `hermes.exe`.
+The end-to-end tests need Python. Set `HERMES_EXE` to test another build than `hermes-blood.exe`.
 
 ## 📜 Licences
 

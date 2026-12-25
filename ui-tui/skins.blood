@@ -1,7 +1,6 @@
-/// The original's skins (MIT, Nous Research), made from its hermes_cli/skin_engine.py and banner.py.
+/// The color sets `/skin` offers. "default" is hermes-blood's own; the others are the original's (MIT, Nous Research).
 namespace hermes
 
-// The colors of a skin, by their place in its row of SKIN_COLORS.
 const BANNER_BORDER: u64 = 0
 const BANNER_TITLE: u64 = 1
 const BANNER_ACCENT: u64 = 2
@@ -27,7 +26,8 @@ const MENU_BG: u64 = 21
 const MENU_PICKED_BG: u64 = 22
 const SKIN_HUES: u64 = 23
 
-const SKIN_COLORS: [u64; 207] = [
+const SKIN_COLORS: [u64; 230] = [
+    0x3a3a3a, 0xf2f2f2, 0xe5484d, 0x808080, 0xe4e4e4, 0xe5484d, 0xb8b8b8, 0xb8b8b8, 0xff6b70, 0xe0a458, 0xe5484d, 0x5a2a2d, 0x9c9c9c, 0xe4e4e4, 0x767676, 0x9c9c9c, 0xe0a458, 0xe5484d, 0xff6b70, 0xb8b8b8, 0x383838, 0x181818, 0x3a1519,
     0xcd7f32, 0xffd700, 0xffbf00, 0xb8860b, 0xfff8dc, 0xffbf00, 0xdaa520, 0x4caf50, 0xef5350, 0xffa726, 0xfff8dc, 0xcd7f32, 0xc0c0c0, 0xffd700, 0x8a7a4a, 0x8fbc8f, 0xffd700, 0xff8c00, 0xff6b6b, 0xdaa520, 0x8b8682, 0x1a1a2e, 0x333355,
     0xa93333, 0xc7a96b, 0xdd4a3a, 0x905151, 0xf1e6cf, 0xdd4a3a, 0xc7a96b, 0x4caf50, 0xef5350, 0xffa726, 0xf1e6cf, 0xa93333, 0xf1e6cf, 0xc7a96b, 0x756054, 0x7bc96f, 0xc7a96b, 0xdd4a3a, 0xef5350, 0xc7a96b, 0x6e584b, 0x2a1212, 0x5c221d,
     0x5e5e5e, 0xe6edf3, 0xaaaaaa, 0x606060, 0xc9d1d9, 0xaaaaaa, 0x888888, 0x888888, 0xcccccc, 0x999999, 0xc9d1d9, 0x606060, 0xc9d1d9, 0xe6edf3, 0x777777, 0xb5b5b5, 0xaaaaaa, 0xd0d0d0, 0xf0f0f0, 0x888888, 0x5e5e5e, 0x1f1f1f, 0x464646,
@@ -39,100 +39,22 @@ const SKIN_COLORS: [u64; 207] = [
     0xc75b1d, 0xffd39a, 0xf29c38, 0xc58a45, 0xfff0d4, 0xf29c38, 0xffd39a, 0x4caf50, 0xef5350, 0xffa726, 0xfff0d4, 0xc75b1d, 0xfff0d4, 0xffd39a, 0x826144, 0x6bcb77, 0xf29c38, 0xe2832b, 0xef5350, 0xffd39a, 0x7b593a, 0x0b0503, 0x4a1b07
 ]
 
-const SKIN_NAMES: [(str, str); 9] = [
-    ("default", "Classic Hermes — gold and kawaii"),
-    ("ares", "War-god theme — crimson and bronze"),
-    ("mono", "Monochrome — clean grayscale"),
-    ("slate", "Cool blue — developer-focused"),
-    ("daylight", "Light theme for bright terminals with dark text and cool blue accents"),
-    ("warm-lightmode", "Warm light mode — dark brown/gold text for light terminal backgrounds"),
-    ("poseidon", "Ocean-god theme — deep blue and seafoam"),
-    ("sisyphus", "Sisyphean theme — austere grayscale with persistence"),
-    ("charizard", "Volcanic theme — burnt orange and ember")
+const SKIN_NAMES: [(str, str); 10] = [
+    ("default", "Blood: white and grey with one red"),
+    ("gold", "The original Hermes gold"),
+    ("ares", "Crimson and bronze"),
+    ("mono", "Greys only"),
+    ("slate", "Cool blue"),
+    ("daylight", "For light terminals: dark text and blue"),
+    ("warm-lightmode", "For light terminals: brown and gold"),
+    ("poseidon", "Deep blue and seafoam"),
+    ("sisyphus", "Plain greys, brighter"),
+    ("charizard", "Burnt orange")
 ]
 
-pub struct Skin {
-    faces: Vec<str>
-    verbs: Vec<str>
-    /// The name over an answer, and the sign before a message.
-    brand: str
-    symbol: str
-    help: str
-    goodbye: str
-    /// Rows of a picture: 1 is bold, 2 is faint, then the color and the text.
-    logo: Vec<(u64, u64, str)>
-    hero: Vec<(u64, u64, str)>
-}
-
-fn plain_logo() -> Vec<(u64, u64, str)> { [(1u64, 0xffd700u64, "██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗".clone()), (1u64, 0xffd700u64, "██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝".clone()), (0u64, 0xffbf00u64, "███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║".clone()), (0u64, 0xffbf00u64, "██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║".clone()), (0u64, 0xcd7f32u64, "██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║".clone()), (0u64, 0xcd7f32u64, "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝".clone())] }
-fn plain_hero() -> Vec<(u64, u64, str)> { [(0u64, 0xcd7f32u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⣀⣀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xcd7f32u64, "⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣇⠸⣿⣿⠇⣸⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xffbf00u64, "⠀⢀⣠⣴⣶⠿⠋⣩⡿⣿⡿⠻⣿⡇⢠⡄⢸⣿⠟⢿⣿⢿⣍⠙⠿⣶⣦⣄⡀⠀".clone()), (0u64, 0xffbf00u64, "⠀⠀⠉⠉⠁⠶⠟⠋⠀⠉⠀⢀⣈⣁⡈⢁⣈⣁⡀⠀⠉⠀⠙⠻⠶⠈⠉⠉⠀⠀".clone()), (0u64, 0xffd700u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣿⡿⠛⢁⡈⠛⢿⣿⣦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xffd700u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠿⣿⣦⣤⣈⠁⢠⣴⣿⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xffbf00u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠻⢿⣿⣦⡉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xffbf00u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⢷⣦⣈⠛⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xcd7f32u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣴⠦⠈⠙⠿⣦⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xcd7f32u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣤⡈⠁⢤⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xb8860bu64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠷⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xb8860bu64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⠑⢶⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xb8860bu64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠁⢰⡆⠈⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xb8860bu64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠳⠈⣡⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xb8860bu64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone())] }
-fn plain_faces() -> Vec<str> { ["(｡•́︿•̀｡)", "(◔_◔)", "(¬‿¬)", "( •_•)>⌐■-■", "(⌐■_■)", "(´･_･`)", "◉_◉", "(°ロ°)", "( ˘⌣˘)♡", "ヽ(>∀<☆)☆", "٩(๑❛ᴗ❛๑)۶", "(⊙_⊙)", "(¬_¬)", "( ͡° ͜ʖ ͡°)", "ಠ_ಠ"] }
-fn plain_verbs() -> Vec<str> { ["pondering", "contemplating", "musing", "cogitating", "ruminating", "deliberating", "mulling", "reflecting", "processing", "reasoning", "analyzing", "computing", "synthesizing", "formulating", "brainstorming"] }
-
-pub fn skin_at(i: u64) -> Skin {
-    match i {
-        1 => Skin {
-            faces: ["(⚔)", "(⛨)", "(▲)", "(⌁)", "(<>)"],
-            verbs: ["forging", "marching", "sizing the field", "holding the line", "hammering plans", "tempering steel", "plotting impact", "raising the shield"],
-            brand: "⚔ Ares", symbol: "⚔", help: "(⚔) Available Commands", goodbye: "Farewell, warrior! ⚔",
-            logo: [(1u64, 0xa3261fu64, " █████╗ ██████╗ ███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗".clone()), (1u64, 0xb73122u64, "██╔══██╗██╔══██╗██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝".clone()), (0u64, 0xc93c24u64, "███████║██████╔╝█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║".clone()), (0u64, 0xd84a28u64, "██╔══██║██╔══██╗██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║".clone()), (0u64, 0xe15a2du64, "██║  ██║██║  ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║".clone()), (0u64, 0xeb6c32u64, "╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝".clone())],
-            hero: [(0u64, 0x9f1c1cu64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣤⣤⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x9f1c1cu64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣴⣿⠟⠻⣿⣦⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xc7a96bu64, "⠀⠀⠀⠀⠀⠀⠀⣠⣾⡿⠋⠀⠀⠀⠙⢿⣷⣄⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xc7a96bu64, "⠀⠀⠀⠀⠀⢀⣾⡿⠋⠀⠀⢠⡄⠀⠀⠙⢿⣷⡀⠀⠀⠀⠀⠀".clone()), (0u64, 0xdd4a3au64, "⠀⠀⠀⠀⣰⣿⠟⠀⠀⠀⣰⣿⣿⣆⠀⠀⠀⠻⣿⣆⠀⠀⠀⠀".clone()), (0u64, 0xdd4a3au64, "⠀⠀⠀⢰⣿⠏⠀⠀⢀⣾⡿⠉⢿⣷⡀⠀⠀⠹⣿⡆⠀⠀⠀".clone()), (0u64, 0x9f1c1cu64, "⠀⠀⠀⣿⡟⠀⠀⣠⣿⠟⠀⠀⠀⠻⣿⣄⠀⠀⢻⣿⠀⠀⠀".clone()), (0u64, 0x9f1c1cu64, "⠀⠀⠀⣿⡇⠀⠀⠙⠋⠀⠀⚔⠀⠀⠙⠋⠀⠀⢸⣿⠀⠀⠀".clone()), (0u64, 0x6b1717u64, "⠀⠀⠀⢿⣧⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣼⡿⠀⠀⠀".clone()), (0u64, 0x6b1717u64, "⠀⠀⠀⠘⢿⣷⣄⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⣾⡿⠃⠀⠀⠀".clone()), (0u64, 0xc7a96bu64, "⠀⠀⠀⠀⠈⠻⣿⣷⣦⣤⣀⣀⣤⣤⣶⣿⠿⠋⠀⠀⠀⠀".clone()), (0u64, 0xc7a96bu64, "⠀⠀⠀⠀⠀⠀⠀⠉⠛⠿⠿⠿⠿⠛⠉⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xdd4a3au64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⚔⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (2u64, 0x6b1717u64, "⠀⠀⠀⠀⠀⠀⠀⠀war god online⠀⠀⠀⠀⠀⠀⠀⠀".clone())]
-        }
-        2 => Skin {
-            faces: plain_faces(),
-            verbs: plain_verbs(),
-            brand: "☤ Hermes", symbol: "❯", help: "[?] Available Commands", goodbye: "Goodbye! ☤",
-            logo: plain_logo(),
-            hero: plain_hero()
-        }
-        3 => Skin {
-            faces: plain_faces(),
-            verbs: plain_verbs(),
-            brand: "☤ Hermes", symbol: "❯", help: "(^_^)? Available Commands", goodbye: "Goodbye! ☤",
-            logo: plain_logo(),
-            hero: plain_hero()
-        }
-        4 => Skin {
-            faces: plain_faces(),
-            verbs: plain_verbs(),
-            brand: "☤ Hermes", symbol: "❯", help: "[?] Available Commands", goodbye: "Goodbye! ☤",
-            logo: plain_logo(),
-            hero: plain_hero()
-        }
-        5 => Skin {
-            faces: plain_faces(),
-            verbs: plain_verbs(),
-            brand: "☤ Hermes", symbol: "❯", help: "(^_^)? Available Commands", goodbye: "Goodbye! ☤",
-            logo: plain_logo(),
-            hero: plain_hero()
-        }
-        6 => Skin {
-            faces: ["(Ψ)", "(∿)", "(≈)", "(⌁)", "(◌)"],
-            verbs: ["charting currents", "sounding the depth", "reading foam lines", "steering the trident", "tracking undertow", "plotting sea lanes", "calling the swell", "measuring pressure"],
-            brand: "Ψ Poseidon", symbol: "Ψ", help: "(Ψ) Available Commands", goodbye: "Fair winds! Ψ",
-            logo: [(1u64, 0xb8e8ffu64, "██████╗  ██████╗ ███████╗███████╗██╗██████╗  ██████╗ ███╗   ██╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗".clone()), (1u64, 0x97d6ffu64, "██╔══██╗██╔═══██╗██╔════╝██╔════╝██║██╔══██╗██╔═══██╗████╗  ██║      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝".clone()), (0u64, 0x75c1f6u64, "██████╔╝██║   ██║███████╗█████╗  ██║██║  ██║██║   ██║██╔██╗ ██║█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║".clone()), (0u64, 0x4fa2e0u64, "██╔═══╝ ██║   ██║╚════██║██╔══╝  ██║██║  ██║██║   ██║██║╚██╗██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║".clone()), (0u64, 0x2e7cc7u64, "██║     ╚██████╔╝███████║███████╗██║██████╔╝╚██████╔╝██║ ╚████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║".clone()), (0u64, 0x1b4f95u64, "╚═╝      ╚═════╝ ╚══════╝╚══════╝╚═╝╚═════╝  ╚═════╝ ╚═╝  ╚═══╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝".clone())],
-            hero: [(0u64, 0x2a6fb9u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x5db8f5u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⣾⣿⣷⣄⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x5db8f5u64, "⠀⠀⠀⠀⠀⠀⠀⢠⣿⠏⠀Ψ⠀⠹⣿⡄⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xa9dfffu64, "⠀⠀⠀⠀⠀⠀⠀⣿⡟⠀⠀⠀⠀⠀⢻⣿⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xa9dfffu64, "⠀⠀⠀≈≈≈≈≈⣿⡇⠀⠀⠀⠀⠀⢸⣿≈≈≈≈≈⠀⠀⠀".clone()), (0u64, 0x5db8f5u64, "⠀⠀⠀⠀⠀⠀⠀⣿⡇⠀⠀⠀⠀⠀⢸⣿⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x2a6fb9u64, "⠀⠀⠀⠀⠀⠀⠀⢿⣧⠀⠀⠀⠀⠀⣼⡿⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x2a6fb9u64, "⠀⠀⠀⠀⠀⠀⠀⠘⢿⣷⣄⣀⣠⣾⡿⠃⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x153c73u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠈⠻⣿⣿⡿⠟⠁⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x153c73u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x5db8f5u64, "⠀⠀⠀⠀⠀≈≈≈≈≈≈≈≈≈≈≈≈≈≈≈⠀⠀⠀⠀⠀".clone()), (0u64, 0xa9dfffu64, "⠀⠀⠀⠀⠀⠀≈≈≈≈≈≈≈≈≈≈≈≈≈⠀⠀⠀⠀⠀⠀".clone()), (2u64, 0x153c73u64, "⠀⠀⠀⠀⠀⠀⠀deep waters hold⠀⠀⠀⠀⠀⠀⠀".clone())]
-        }
-        7 => Skin {
-            faces: ["(◉)", "(◬)", "(◌)", "(○)", "(●)"],
-            verbs: ["finding traction", "measuring the grade", "resetting the boulder", "counting the ascent", "testing leverage", "setting the shoulder", "pushing uphill", "enduring the loop"],
-            brand: "◉ Sisyphus", symbol: "◉", help: "(◉) Available Commands", goodbye: "The boulder waits. ◉",
-            logo: [(1u64, 0xf5f5f5u64, "███████╗██╗███████╗██╗   ██╗██████╗ ██╗  ██╗██╗   ██╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗".clone()), (1u64, 0xe7e7e7u64, "██╔════╝██║██╔════╝╚██╗ ██╔╝██╔══██╗██║  ██║██║   ██║██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝".clone()), (0u64, 0xd7d7d7u64, "███████╗██║███████╗ ╚████╔╝ ██████╔╝███████║██║   ██║███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║".clone()), (0u64, 0xbfbfbfu64, "╚════██║██║╚════██║  ╚██╔╝  ██╔═══╝ ██╔══██║██║   ██║╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║".clone()), (0u64, 0x8f8f8fu64, "███████║██║███████║   ██║   ██║     ██║  ██║╚██████╔╝███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║".clone()), (0u64, 0x626262u64, "╚══════╝╚═╝╚══════╝   ╚═╝   ╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝".clone())],
-            hero: [(0u64, 0xb7b7b7u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⣀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xd3d3d3u64, "⠀⠀⠀⠀⠀⠀⠀⣠⣾⣿⣿⣿⣿⣷⣄⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xe7e7e7u64, "⠀⠀⠀⠀⠀⠀⣾⣿⣿⣿⣿⣿⣿⣿⣷⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xf5f5f5u64, "⠀⠀⠀⠀⠀⢸⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xe7e7e7u64, "⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xd3d3d3u64, "⠀⠀⠀⠀⠀⠀⠘⢿⣿⣿⣿⣿⣿⡿⠃⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xb7b7b7u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠙⠿⣿⠿⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x919191u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x656565u64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀⣰⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x656565u64, "⠀⠀⠀⠀⠀⠀⠀⠀⣰⣿⣿⣆⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x4a4a4au64, "⠀⠀⠀⠀⠀⠀⠀⣰⣿⣿⣿⣿⣆⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x4a4a4au64, "⠀⠀⠀⠀⠀⣀⣴⣿⣿⣿⣿⣿⣿⣦⣀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0x656565u64, "⠀⠀⠀━━━━━━━━━━━━━━━━━━━━━━━⠀⠀⠀".clone()), (2u64, 0x4a4a4au64, "⠀⠀⠀⠀⠀⠀⠀⠀⠀the boulder⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone())]
-        }
-        8 => Skin {
-            faces: ["(✦)", "(▲)", "(◇)", "(⌁)", "(🔥)"],
-            verbs: ["banking into the draft", "measuring burn", "reading the updraft", "tracking ember fall", "setting wing angle", "holding the flame core", "plotting a hot landing", "coiling for lift"],
-            brand: "✦ Charizard", symbol: "✦", help: "(✦) Available Commands", goodbye: "Flame out! ✦",
-            logo: [(1u64, 0xfff0d4u64, " ██████╗██╗  ██╗ █████╗ ██████╗ ██╗███████╗ █████╗ ██████╗ ██████╗        █████╗  ██████╗ ███████╗███╗   ██╗████████╗".clone()), (1u64, 0xffd39au64, "██╔════╝██║  ██║██╔══██╗██╔══██╗██║╚══███╔╝██╔══██╗██╔══██╗██╔══██╗      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝".clone()), (0u64, 0xf29c38u64, "██║     ███████║███████║██████╔╝██║  ███╔╝ ███████║██████╔╝██║  ██║█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║".clone()), (0u64, 0xe2832bu64, "██║     ██╔══██║██╔══██║██╔══██╗██║ ███╔╝  ██╔══██║██╔══██╗██║  ██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║".clone()), (0u64, 0xc75b1du64, "╚██████╗██║  ██║██║  ██║██║  ██║██║███████╗██║  ██║██║  ██║██████╔╝      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║".clone()), (0u64, 0x7a3511u64, " ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝       ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝".clone())],
-            hero: [(0u64, 0xffd39au64, "⠀⠀⠀⠀⠀⠀⠀⠀⣀⣤⠶⠶⠶⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xf29c38u64, "⠀⠀⠀⠀⠀⠀⣴⠟⠁⠀⠀⠀⠀⠈⠻⣦⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xf29c38u64, "⠀⠀⠀⠀⠀⣼⠏⠀⠀⠀✦⠀⠀⠀⠀⠹⣧⠀⠀⠀⠀⠀".clone()), (0u64, 0xe2832bu64, "⠀⠀⠀⠀⢰⡟⠀⠀⣀⣤⣤⣤⣀⠀⠀⠀⢻⡆⠀⠀⠀⠀".clone()), (0u64, 0xe2832bu64, "⠀⠀⣠⡾⠛⠁⣠⣾⠟⠉⠀⠉⠻⣷⣄⠀⠈⠛⢷⣄⠀⠀".clone()), (0u64, 0xc75b1du64, "⠀⣼⠟⠀⢀⣾⠟⠁⠀⠀⠀⠀⠀⠈⠻⣷⡀⠀⠻⣧⠀".clone()), (0u64, 0xc75b1du64, "⢸⡟⠀⠀⣿⡟⠀⠀⠀🔥⠀⠀⠀⠀⢻⣿⠀⠀⢻⡇".clone()), (0u64, 0x7a3511u64, "⠀⠻⣦⡀⠘⢿⣧⡀⠀⠀⠀⠀⠀⢀⣼⡿⠃⢀⣴⠟⠀".clone()), (0u64, 0x7a3511u64, "⠀⠀⠈⠻⣦⣀⠙⢿⣷⣤⣤⣤⣾⡿⠋⣀⣴⠟⠁⠀⠀".clone()), (0u64, 0xc75b1du64, "⠀⠀⠀⠀⠈⠙⠛⠶⠤⠭⠭⠤⠶⠛⠋⠁⠀⠀⠀⠀".clone()), (0u64, 0xf29c38u64, "⠀⠀⠀⠀⠀⠀⠀⠀⣰⡿⢿⣆⠀⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (0u64, 0xf29c38u64, "⠀⠀⠀⠀⠀⠀⠀⣼⡟⠀⠀⢻⣧⠀⠀⠀⠀⠀⠀⠀⠀".clone()), (2u64, 0x7a3511u64, "⠀⠀⠀⠀⠀⠀⠀tail flame lit⠀⠀⠀⠀⠀⠀⠀⠀".clone())]
-        }
-        _ => Skin {
-            faces: plain_faces(),
-            verbs: plain_verbs(),
-            brand: "☤ Hermes", symbol: "❯", help: "(^_^)? Available Commands", goodbye: "Goodbye! ☤",
-            logo: plain_logo(),
-            hero: plain_hero()
-        }
-    }
-}
+/// The name in small blocks: "HERMES" and "BLOOD", 54 columns with the gap between them.
+const WORDMARK: [(str, str); 3] = [
+    ("█  █ █▀▀ █▀▀▄ █▄ ▄█ █▀▀ ▄▀▀▀", "█▀▀▄ █   ▄▀▀▄ ▄▀▀▄ █▀▀▄"),
+    ("█▀▀█ █▀  █▀█  █ ▀ █ █▀   ▀▀▄", "█▀▀▄ █   █  █ █  █ █  █"),
+    ("▀  ▀ ▀▀▀ ▀  ▀ ▀   ▀ ▀▀▀ ▀▀▀ ", "▀▀▀  ▀▀▀  ▀▀   ▀▀  ▀▀▀")
+]

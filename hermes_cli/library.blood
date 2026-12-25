@@ -1,4 +1,4 @@
-/// What hermes has learned and how it's kept in order: bundles of skills, the curator, the journey, writes that wait
+/// What hermes-blood has learned and how it's kept in order: bundles of skills, the curator, the journey, writes that wait
 /// for a yes, and ready-made scheduled jobs.
 namespace hermes
 
@@ -27,10 +27,10 @@ pub fn Bundle.text(b: Bundle, home: str) -> str needs { std.sys.Fs } fails { Fai
 pub fn bundles_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     if w.is_empty() || w[0] == "list" {
         for n in bundle_names(home) { if find_bundle(home, n) is .Some(b) { ui.tell("/$n  ${ui.dim(clean("${std.text.join(b.skills, ", ")}${if b.description.is_empty() { "" } else { ": ${b.description}" }}"))}\n") } }
-        ui.tell("${ui.dim("a bundle loads several skills with one /name. Make one with: hermes bundles create NAME SKILL SKILL...")}\n")
+        ui.tell("${ui.dim("a bundle loads several skills with one /name. Make one with: hermes-blood bundles create NAME SKILL SKILL...")}\n")
         return
     }
-    if w.len() < 2 || !valid_skill_name(w[1]) { fail Failed { msg: "use hermes bundles list, show NAME, create NAME SKILL..., or delete NAME" } }
+    if w.len() < 2 || !valid_skill_name(w[1]) { fail Failed { msg: "use hermes-blood bundles list, show NAME, create NAME SKILL..., or delete NAME" } }
     match w[0] {
         "create" => {
             if w.len() < 3 { fail Failed { msg: "name the skills too" } }
@@ -46,7 +46,7 @@ pub fn bundles_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.s
             try { std.sys.Fs.remove(bundle_path(home, w[1]))? } catch { e => fail Failed { msg: io_text(e) } }
             ui.tell("${ui.dim("deleted /${w[1]}. Its skills stay")}\n")
         }
-        _ => fail Failed { msg: "use hermes bundles list, show NAME, create NAME SKILL..., or delete NAME" }
+        _ => fail Failed { msg: "use hermes-blood bundles list, show NAME, create NAME SKILL..., or delete NAME" }
     }
 }
 
@@ -74,7 +74,7 @@ fn change_uses(home: str, f: |mut Uses| from { f }) needs { std.sys.Fs } {
     } ?? ()
 }
 
-/// Counts a use. `made` marks one hermes wrote itself: only those does the curator ever put away.
+/// Counts a use. `made` marks one hermes-blood wrote itself: only those does the curator ever put away.
 pub fn note_skill(home: str, name: str, made: bool) needs { std.sys.Fs, std.sys.Clock } {
     let now = unix_now()
     change_uses(home) { mut u =>
@@ -99,7 +99,7 @@ fn archive_skill(home: str, name: str) needs { std.sys.Fs } fails { Failed } {
     } catch { e => fail Failed { msg: io_text(e) } }
 }
 
-/// Puts away what hermes wrote itself and nobody used for 90 days. Returns the names.
+/// Puts away what hermes-blood wrote itself and nobody used for 90 days. Returns the names.
 fn curate(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
     let now = unix_now()
     let u = load_uses(home)
@@ -126,11 +126,11 @@ pub fn curator_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.s
     match what {
         "status" => {
             let now = unix_now()
-            ui.tell("${if u.paused { "paused" } else { "on: looks once a week, and puts away skills hermes wrote itself that nobody used for $ARCHIVE_DAYS days" }}\n")
+            ui.tell("${if u.paused { "paused" } else { "on: looks once a week, and puts away skills hermes-blood wrote itself that nobody used for $ARCHIVE_DAYS days" }}\n")
             for s in find_skills(home) {
                 let k = u.skills.get(s.name) ?? SkillUse {}
                 let state = if k.pinned { "pinned" } else if !k.made { "" } else if k.last > 0 && now - k.last > STALE_DAYS * 86400 { "stale" } else { "in use" }
-                ui.tell("${clean(s.name)}  ${ui.dim("${if k.made { "made by hermes, " } else { "" }}used ${k.uses} times${if k.last > 0 { ", last ${show_time(k.last)}" } else { "" }}${if state.is_empty() { "" } else { ", $state" }}")}\n")
+                ui.tell("${clean(s.name)}  ${ui.dim("${if k.made { "made by hermes-blood, " } else { "" }}used ${k.uses} times${if k.last > 0 { ", last ${show_time(k.last)}" } else { "" }}${if state.is_empty() { "" } else { ", $state" }}")}\n")
             }
         }
         "run" => { let gone = curate(home); ui.tell("${ui.dim(if gone.is_empty() { "nothing to put away" } else { "put away: ${std.text.join(gone, ", ")}" })}\n") }
@@ -287,8 +287,8 @@ fn add_blueprint(ui: Ui, home: str, cwd: str, b: Blueprint, given: Vec<str>) nee
     let (when, task) = b.fill(given)?
     let j = new_job(when, task, cwd, "")?
     change_cron(home) { mut list => list.push(j.clone()) }?
-    ui.tell("${ui.dim("added ${j.id}: ${b.title}, first at ${show_time(j.next)}. Jobs start only while this is on: hermes cron on")}\n")
-    for s in b.skills { if skill_dir(home, s).is_empty() { ui.tell("${ui.dim("it works better with a skill: hermes skills install $s")}\n") } }
+    ui.tell("${ui.dim("added ${j.id}: ${b.title}, first at ${show_time(j.next)}. Jobs start only while this is on: hermes-blood cron on")}\n")
+    for s in b.skills { if skill_dir(home, s).is_empty() { ui.tell("${ui.dim("it works better with a skill: hermes-blood skills install $s")}\n") } }
 }
 
 pub fn blueprint_command(ui: Ui, home: str, cwd: str, w: Vec<str>) needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed } {

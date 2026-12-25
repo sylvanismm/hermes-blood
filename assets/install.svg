@@ -1,33 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" role="img" aria-labelledby="t d"><title id="t">Install in four steps</title><desc id="d">Four 3D blocks like a staircase: get the tools, download, build, set up</desc>
-<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2030"/><stop offset="1" stop-color="#0b0e14"/></linearGradient>
-<radialGradient id="glow"><stop offset="0" stop-color="#ffbf00" stop-opacity=".34"/><stop offset="1" stop-color="#ffbf00" stop-opacity="0"/></radialGradient>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a1a1d"/><stop offset="1" stop-color="#0a0a0b"/></linearGradient>
+<radialGradient id="glow"><stop offset="0" stop-color="#e5484d" stop-opacity=".22"/><stop offset="1" stop-color="#e5484d" stop-opacity="0"/></radialGradient>
 <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff"/></linearGradient><mask id="m"><rect width="1200" height="400" fill="url(#fade)"/></mask></defs>
 <style>text{font-family:"Segoe UI",system-ui,-apple-system,Helvetica,Arial,sans-serif}.c{font-family:Consolas,"Cascadia Mono",Menlo,monospace}</style>
 <rect width="1200" height="400" rx="22" fill="url(#bg)"/>
 <ellipse cx="165" cy="249.0" rx="125" ry="52" fill="#000" opacity=".45"/>
-<path d="M79.266,235 165,284.5 165,251.5 79.266,202Z" fill="#397c8d"/>
-<path d="M250.73,235 165,284.5 165,251.5 250.73,202Z" fill="#28525f"/>
-<path d="M165,152.5 250.73,202 165,251.5 79.266,202Z" fill="#6bbdcf" stroke="#b0dbe5" stroke-width="1.2"/>
-<text transform="matrix(.866 .5 -.866 .5 165 202)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0b0e14">1</text>
-<text x="165" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#4fb0c6">Get the tools</text><text class="c" x="165" y="358" text-anchor="middle" font-size="17" fill="#d9dce6">Git, LLVM, C++, Blood</text>
-<path d="M287,238 h38 m-11,-9 l11,9 l-11,9" stroke="#e0a45c" stroke-width="3" fill="none"/>
+<path d="M79.266,235 165,284.5 165,251.5 79.266,202Z" fill="#54545b"/>
+<path d="M250.73,235 165,284.5 165,251.5 250.73,202Z" fill="#38383c"/>
+<path d="M165,152.5 250.73,202 165,251.5 79.266,202Z" fill="#8d8d94" stroke="#c2c2c6" stroke-width="1.2"/>
+<text transform="matrix(.866 .5 -.866 .5 165 202)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0a0a0b">1</text>
+<text x="165" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#777780">Get the tools</text><text class="c" x="165" y="358" text-anchor="middle" font-size="17" fill="#a6a6ae">Git, LLVM, C++, Blood</text>
+<path d="M287,238 h38 m-11,-9 l11,9 l-11,9" stroke="#8b8b93" stroke-width="3" fill="none"/>
 <ellipse cx="455" cy="249.0" rx="125" ry="52" fill="#000" opacity=".45"/>
-<path d="M369.27,235 455,284.5 455,226.75 369.27,177.25Z" fill="#595eb4"/>
-<path d="M540.73,235 455,284.5 455,226.75 540.73,177.25Z" fill="#3b3f77"/>
-<path d="M455,127.75 540.73,177.25 455,226.75 369.27,177.25Z" fill="#9297ff" stroke="#c4c7ff" stroke-width="1.2"/>
-<text transform="matrix(.866 .5 -.866 .5 455 177.25)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0b0e14">2</text>
-<text x="455" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#7d83ff">Download</text><text class="c" x="455" y="358" text-anchor="middle" font-size="17" fill="#d9dce6">git clone</text>
-<path d="M577,238 h38 m-11,-9 l11,9 l-11,9" stroke="#e0a45c" stroke-width="3" fill="none"/>
+<path d="M369.27,235 455,284.5 455,226.75 369.27,177.25Z" fill="#727278"/>
+<path d="M540.73,235 455,284.5 455,226.75 540.73,177.25Z" fill="#4a4a4e"/>
+<path d="M455,127.75 540.73,177.25 455,226.75 369.27,177.25Z" fill="#b2b2b8" stroke="#d6d6d9" stroke-width="1.2"/>
+<text transform="matrix(.866 .5 -.866 .5 455 177.25)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0a0a0b">2</text>
+<text x="455" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#a3a3ab">Download</text><text class="c" x="455" y="358" text-anchor="middle" font-size="17" fill="#a6a6ae">git clone</text>
+<path d="M577,238 h38 m-11,-9 l11,9 l-11,9" stroke="#8b8b93" stroke-width="3" fill="none"/>
 <ellipse cx="745" cy="249.0" rx="125" ry="52" fill="#000" opacity=".45"/>
-<path d="M659.27,235 745,284.5 745,202 659.27,152.5Z" fill="#b17134"/>
-<path d="M830.73,235 745,284.5 745,202 830.73,152.5Z" fill="#714b28"/>
-<path d="M745,103 830.73,152.5 745,202 659.27,152.5Z" fill="#ffae61" stroke="#ffd4aa" stroke-width="1.2"/>
-<text transform="matrix(.866 .5 -.866 .5 745 152.5)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0b0e14">3</text>
-<text x="745" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#ff9f43">Build</text><text class="c" x="745" y="358" text-anchor="middle" font-size="17" fill="#d9dce6">blood build</text>
-<path d="M867,238 h38 m-11,-9 l11,9 l-11,9" stroke="#e0a45c" stroke-width="3" fill="none"/>
+<path d="M659.27,235 745,284.5 745,202 659.27,152.5Z" fill="#a6a6a7"/>
+<path d="M830.73,235 745,284.5 745,202 830.73,152.5Z" fill="#6b6b6b"/>
+<path d="M745,103 830.73,152.5 745,202 659.27,152.5Z" fill="#f2f2f2" stroke="#f8f8f8" stroke-width="1.2"/>
+<text transform="matrix(.866 .5 -.866 .5 745 152.5)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0a0a0b">3</text>
+<text x="745" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#f0f0f0">Build</text><text class="c" x="745" y="358" text-anchor="middle" font-size="17" fill="#a6a6ae">blood build</text>
+<path d="M867,238 h38 m-11,-9 l11,9 l-11,9" stroke="#8b8b93" stroke-width="3" fill="none"/>
 <ellipse cx="1035" cy="249.0" rx="125" ry="52" fill="#000" opacity=".45"/>
-<path d="M949.27,235 1035,284.5 1035,177.25 949.27,127.75Z" fill="#b19706"/>
-<path d="M1120.7,235 1035,284.5 1035,177.25 1120.7,127.75Z" fill="#71620c"/>
-<path d="M1035,78.25 1120.7,127.75 1035,177.25 949.27,127.75Z" fill="#ffdd29" stroke="#ffed8c" stroke-width="1.2"/>
-<text transform="matrix(.866 .5 -.866 .5 1035 127.75)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0b0e14">4</text>
-<text x="1035" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#ffd700">Set up</text><text class="c" x="1035" y="358" text-anchor="middle" font-size="17" fill="#d9dce6">hermes setup</text></svg>
+<path d="M949.27,235 1035,284.5 1035,177.25 949.27,127.75Z" fill="#9f3438"/>
+<path d="M1120.7,235 1035,284.5 1035,177.25 1120.7,127.75Z" fill="#662427"/>
+<path d="M1035,78.25 1120.7,127.75 1035,177.25 949.27,127.75Z" fill="#e96569" stroke="#f3adaf" stroke-width="1.2"/>
+<text transform="matrix(.866 .5 -.866 .5 1035 127.75)" text-anchor="middle" y="24" font-size="68" font-weight="800" fill="#0a0a0b">4</text>
+<text x="1035" y="328" text-anchor="middle" font-size="25" font-weight="700" fill="#e5484d">Set up</text><text class="c" x="1035" y="358" text-anchor="middle" font-size="17" fill="#a6a6ae">hermes-blood setup</text></svg>

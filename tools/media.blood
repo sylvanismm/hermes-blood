@@ -22,7 +22,7 @@ pub fn Agent.media_model(mut a: Agent, command: str, rest: str) needs { std.sys.
         let set: Option<Fallback> = .None
         if words[0] != "off" {
             let name = if words.len() == 2 { words[1].clone() } else { a.cfg.provider.clone() }
-            let .Some(p) = find_provider(a.providers, name) else { fail Failed { msg: "there's no saved provider '$name'. Add it with: hermes setup" } }
+            let .Some(p) = find_provider(a.providers, name) else { fail Failed { msg: "there's no saved provider '$name'. Add it with: hermes-blood setup" } }
             if is_claude_api(p.base_url) { fail Failed { msg: "$name has no such models. Name another saved provider after the model" } }
             set = .Some(Fallback { provider: name, model: words[0].clone() })
         }

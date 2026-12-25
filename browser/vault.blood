@@ -1,4 +1,4 @@
-/// Saved logins: `hermes vault` keeps them, and browser_vault fills them into a page without the model seeing them.
+/// Saved logins: `hermes-blood vault` keeps them, and browser_vault fills them into a page without the model seeing them.
 /// Passwords are locked with Windows' own data protection, so only this Windows account on this PC can open them.
 namespace hermes
 
@@ -11,7 +11,7 @@ struct VaultArgs { action: str, handle: str = "" }
 @derive(std.Json)
 struct LoginSpot { user: bool, password: bool }
 
-const VAULT_TOOL: str = r#"{"type":"function","function":{"name":"browser_vault","description":"Fill a saved login into the page that is open in the browser tool. You never see passwords or codes, and never ask for one, type one or repeat one. list: the logins that fit this page. fill: writes the name and password of a handle; press the login button yourself afterwards. enter_code: fills in the one-time code, from a saved key or by asking the user. If nothing is saved for the site, tell the user to run: hermes vault add","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","fill","enter_code"]},"handle":{"type":"string","description":"From list."}},"required":["action"]}}}"#
+const VAULT_TOOL: str = r#"{"type":"function","function":{"name":"browser_vault","description":"Fill a saved login into the page that is open in the browser tool. You never see passwords or codes, and never ask for one, type one or repeat one. list: the logins that fit this page. fill: writes the name and password of a handle; press the login button yourself afterwards. enter_code: fills in the one-time code, from a saved key or by asking the user. If nothing is saved for the site, tell the user to run: hermes-blood vault add","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","fill","enter_code"]},"handle":{"type":"string","description":"From list."}},"required":["action"]}}}"#
 
 /// The name starts with "api_key", which the file tools treat as secret.
 fn vault_path(home: str) -> str { path_join(home, "api_keys_vault.json") }
@@ -41,13 +41,13 @@ pub fn one_time_code(key: str, seconds: i64, watch: std.sys.SignalWatcher) -> st
         """, ["HERMES_TIME=$seconds"], key, 30, watch)?
 }
 
-/// `hermes vault [list|add HOST|remove N]`.
+/// `hermes-blood vault [list|add HOST|remove N]`.
 pub fn vault_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
     let v = load_vault(home)?
     if w.is_empty() || w[0] == "list" {
         for i in 0..v.logins.len() { let l = v.logins[i]; ui.tell("${i + 1}. ${clean(l.host)}  ${clean(l.user)}${if l.totp.is_empty() { "" } else { ui.dim("  with codes") }}\n") }
-        ui.tell("${ui.dim("${if v.logins.is_empty() { "no login is saved. " } else { "" }}hermes vault add HOST, hermes vault remove N. They're used after: hermes tools on vault")}\n")
+        ui.tell("${ui.dim("${if v.logins.is_empty() { "no login is saved. " } else { "" }}hermes-blood vault add HOST, hermes-blood vault remove N. They're used after: hermes-blood tools on vault")}\n")
         return
     }
     if w.len() == 2 && w[0] == "remove" {
@@ -58,7 +58,7 @@ pub fn vault_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatche
         ui.tell("${ui.dim("removed")}\n")
         return
     }
-    if w.len() != 2 || w[0] != "add" { fail Failed { msg: "use hermes vault list, hermes vault add HOST or hermes vault remove N" } }
+    if w.len() != 2 || w[0] != "add" { fail Failed { msg: "use hermes-blood vault list, hermes-blood vault add HOST or hermes-blood vault remove N" } }
     let host = std.text.ascii_lower_str(if w[1].contains("://") { host_of(w[1]) } else { w[1].clone() })
     if !whole_match("[a-z0-9.-]+(:[0-9]+)?", host) { fail Failed { msg: "'$host' is no site's name, such as github.com" } }
     let input = Input { buf: std.bytes.Bytes.new() }
@@ -75,7 +75,7 @@ pub fn vault_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatche
     ui.tell("${ui.dim("saved. Only this Windows account can open it")}\n")
 }
 
-/// Marks the page's login fields in hermes's own world, where the page can't see or change the choice.
+/// Marks the page's login fields in hermes-blood's own world, where the page can't see or change the choice.
 const LOGIN_SCRIPT: str = r#"
 (() => {
   const seen = e => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 && !e.disabled && !e.readOnly && getComputedStyle(e).visibility !== 'hidden' };
@@ -106,10 +106,10 @@ pub fn Agent.use_vault(mut a: Agent, x: VaultArgs, watch: std.sys.SignalWatcher)
     let fit: Vec<(str, Login)> = []
     for i in 0..v.logins.len() { if v.logins[i].host == site { fit.push(("login-${i + 1}", v.logins[i].clone())) } }
     if x.action == "list" {
-        return if fit.is_empty() { "No login is saved for $site. The user can add one with: hermes vault add $site" } else { std.text.join(["${f.0}: ${f.1.user} at $site${if f.1.totp.is_empty() { "" } else { ", with one-time codes" }}" for f in fit], "\n") }
+        return if fit.is_empty() { "No login is saved for $site. The user can add one with: hermes-blood vault add $site" } else { std.text.join(["${f.0}: ${f.1.user} at $site${if f.1.totp.is_empty() { "" } else { ", with one-time codes" }}" for f in fit], "\n") }
     }
     if u.scheme != "https" && !is_local_host(u.host) && !(u.host.ends_with(".test") && test_port() > 0) { fail Failed { msg: "this page isn't encrypted, so no login is filled in here" } }
-    let made = a.cdp("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(a.browser[0].frame)},\"worldName\":\"hermes\"}", watch)?
+    let made = a.cdp("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(a.browser[0].frame)},\"worldName\":\"hermes-blood\"}", watch)?
     a.browser[0].world = (dig(made, ["executionContextId"]).as_i64() ?? 0).to_u64()
     let spot = try { std.json.decode<LoginSpot>(a.in_tab(LOGIN_SCRIPT, false, watch)?)? } catch { std.json.Bad { .. } => fail Failed { msg: "the page couldn't be read" }, Failed { msg } => fail Failed { msg } }
     let mine: Option<Login> = .None

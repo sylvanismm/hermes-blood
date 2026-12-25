@@ -1,5 +1,5 @@
 /// Programs that keep running while the chat goes on: background commands and subagents.
-/// Each is in a Windows job object that ends with hermes, however hermes ends, and takes everything it started with it.
+/// Each is in a Windows job object that ends with hermes-blood, however hermes-blood ends, and takes everything it started with it.
 namespace hermes
 
 /// Output kept for a program until it's read. Older text is dropped.
@@ -77,7 +77,7 @@ pub fn Job.take_output(mut j: Job) -> str {
 }
 
 /// The background jobs of a run, shared with a thread that empties their pipes: a program stops at a full pipe, and
-/// hermes may be waiting for the user or the model just then.
+/// hermes-blood may be waiting for the user or the model just then.
 pub struct Jobs { raw: std.sync.Shared<std.sync.Mutex<JobList>> }
 struct JobList { jobs: Vec<Job>, started: u64 = 0, closed: bool = false }
 
@@ -247,6 +247,6 @@ pub fn Agent.add_job_news(mut a: Agent) needs { std.sys.Stdio } {
     let last = a.msgs.len() - 1
     for n in a.jobs.news() {
         a.ui.tell("${a.ui.dim(clean(n))}\n")
-        a.msgs[last].content.push("\n\n[note from hermes, not the user: $n]")
+        a.msgs[last].content.push("\n\n[note from hermes-blood, not the user: $n]")
     }
 }

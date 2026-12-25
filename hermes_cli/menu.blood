@@ -16,8 +16,8 @@ const COMMANDS: [(str, str, str, str); 84] = [
     ("Session", "handoff", "Go on with this session in your chat app", ""),
     ("Session", "branch", "Branch the current session", "[name]"),
     ("Session", "worktree", "List, create, or prune isolated git worktrees", "[new [name]|list|prune]"),
-    ("Session", "rollback", "Undo hermes's newest N file edits, or list them", "[N]"),
-    ("Session", "backup", "Save all of hermes's data in one file", ""),
+    ("Session", "rollback", "Undo hermes-blood's newest N file edits, or list them", "[N]"),
+    ("Session", "backup", "Save all of hermes-blood's data in one file", ""),
     ("Session", "sessions", "List, rename, export, delete or prune sessions", "[subcommand]"),
     ("Session", "stop", "Stop this session's background tasks and processes", ""),
     ("Session", "pause", "Pause scheduled work; '/pause off' resumes", "[reason | off]"),
@@ -33,11 +33,11 @@ const COMMANDS: [(str, str, str, str); 84] = [
     ("Background & Automation", "journey", "Open the learning journey timeline", "[delete <id>|edit <id>]"),
     ("Background & Automation", "queue", "Queue a prompt for the next turn, or list/rm/clear queued prompts", "[<prompt>|list|rm N|clear]"),
     ("Background & Automation", "steer", "Inject a message after the next tool call without interrupting", "<prompt>"),
-    ("Background & Automation", "goal", "Set a standing goal Hermes works on across turns until achieved", "[text | show | pause | resume | clear]"),
+    ("Background & Automation", "goal", "Set a standing goal to work on across turns until achieved", "[text | show | pause | resume | clear]"),
     ("Background & Automation", "refine", "Review this conversation now and save lessons to memory/skills", "[focus instructions]"),
     ("Background & Automation", "loop", "Re-run a prompt on a recurring interval in this session", "[interval] <prompt>"),
     ("Background & Automation", "moa", "Ask your other models first, then answer", "<prompt> | list | add <provider> <model> | clear"),
-    ("Info", "whoami", "Show who you are to hermes", ""),
+    ("Info", "whoami", "Show who you are to hermes-blood", ""),
     ("Info", "profile", "Show active profile name and home directory", ""),
     ("Info", "diff", "Show git changes in the working directory", "[staged]"),
     ("Info", "help", "Show available commands (/help <text> filters)", "[<filter>]"),
@@ -48,8 +48,8 @@ const COMMANDS: [(str, str, str, str); 84] = [
     ("Info", "copy", "Copy the last assistant response to clipboard", "[number]"),
     ("Info", "paste", "Ask about the image in your clipboard", "[question]"),
     ("Info", "image", "Ask about a local image file", "<path> [question]"),
-    ("Info", "update", "Update Hermes Agent to the latest version", ""),
-    ("Info", "version", "Show Hermes Agent version", ""),
+    ("Info", "update", "Update hermes-blood to the latest version", ""),
+    ("Info", "version", "Show the version", ""),
     ("Info", "debug", "Debug report (versions, settings; no log text)", ""),
     ("Info", "logs", "Show the last errors", ""),
     ("Info", "security", "Check installed packages for known holes", ""),
@@ -70,7 +70,7 @@ const COMMANDS: [(str, str, str, str); 84] = [
     ("Tools & Skills", "pet", "Toggle or adopt a petdex mascot (/pet, /pet list, /pet <slug>)", "[toggle|list|scale <n>|hatch <description>|<slug>]"),
     ("Configuration", "voice", "Speak instead of typing; /speak reads replies aloud", "[file]"),
     ("Configuration", "wake", "Wait for 'Hey Hermes'", ""),
-    ("Configuration", "busy", "Control how messages behave while Hermes is working", "[queue|steer|interrupt|status]"),
+    ("Configuration", "busy", "Control how messages behave during a reply", "[queue|steer|interrupt|status]"),
     ("Configuration", "autoprune", "Delete chats nobody wrote in for this many days", "[days | off]"),
     ("Tools & Skills", "tools", "Manage tools: /tools [on|off] [name...]", "[on|off] [name...]"),
     ("Tools & Skills", "mcp", "Manage MCP servers and tools", ""),
@@ -106,7 +106,7 @@ pub fn menu_for(text: str, more: Vec<(str, str)>) -> Vec<(str, str, str)> {
             if "/${c.1}".starts_with(text) { out.push(("/${c.1}", "/${c.1}", about(c))) }
             for x in aliases_of(c.1) { if "/$x".starts_with(text) { out.push(("/$x", "/$x", "${c.2} (alias for /${c.1})")) } }
         }
-        for m in more { if "/${m.0}".starts_with(text) { out.push(("/${m.0}", "/${m.0}", "⚡ ${one_line(m.1, 200)}")) } }
+        for m in more { if "/${m.0}".starts_with(text) { out.push(("/${m.0}", "/${m.0}", one_line(m.1, 200))) } }
         return out
     }
     if text.starts_with("/") {

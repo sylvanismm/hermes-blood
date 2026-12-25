@@ -27,7 +27,7 @@ const CORE_TOOLS: str = r#"
 {"type":"function","function":{"name":"write_file","description":"Create a file or replace all of it. Read an existing file first, or this refuses. Use patch for small edits.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
 {"type":"function","function":{"name":"patch","description":"Replace old_string with new_string in a file. old_string must match exactly and be unique unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
 {"type":"function","function":{"name":"search_files","description":"Search inside files with a regular expression, or find files by name with target 'files' and a glob such as *.py.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"target":{"type":"string","enum":["content","files"]},"path":{"type":"string"},"file_glob":{"type":"string","description":"Content search only: which file names to look in."},"limit":{"type":"integer"}},"required":["pattern"]}}},
-{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. The folder and environment variables carry over to the next call; aliases, functions and other variables don't, and the file tools stay in the working folder. The user is asked first unless it only looks or they allowed it before. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Return at once and leave it running, for servers and long jobs. Then use process_manage. It ends when hermes does."},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string","description":"A folder for this command only."}},"required":["command"]}}},
+{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. The folder and environment variables carry over to the next call; aliases, functions and other variables don't, and the file tools stay in the working folder. The user is asked first unless it only looks or they allowed it before. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Return at once and leave it running, for servers and long jobs. Then use process_manage. It ends when hermes-blood does."},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string","description":"A folder for this command only."}},"required":["command"]}}},
 {"type":"function","function":{"name":"todo_list","description":"Keep a task list for work with 3 or more steps. Call without todos to read it. One item in_progress at a time; mark an item completed only once it's verified.","parameters":{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]}},"required":["id","content","status"]}},"merge":{"type":"boolean","description":"true updates items by id and adds new ones; false replaces the list."}}}}},
 {"type":"function","function":{"name":"clarify","description":"Ask the user questions when a decision is really theirs. Put the recommended choice first. Leave choices out for an open question.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question"]}}},"required":["questions"]}}},
 {"type":"function","function":{"name":"memory","description":"Save facts that matter in every session. target 'user' is who the user is; 'memory' is your notes on the environment and conventions. All operations apply together and the size limit counts only for the result. Don't store secrets, task progress or things that are easy to find again; procedures belong in a skill.","parameters":{"type":"object","properties":{"target":{"type":"string","enum":["memory","user"]},"operations":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string","enum":["add","patch","remove"]},"content":{"type":"string","description":"The new entry, or what replaces old_text."},"old_text":{"type":"string","description":"For patch and remove: text from exactly one entry."}},"required":["action"]}}},"required":["target","operations"]}}},
@@ -95,7 +95,7 @@ pub struct Agent {
     pub tasks: Vec<(str, str)>
     /// The Telegram chat this session is held in.
     pub phone: Option<Phone> = .None
-    /// The editor that started this with `hermes acp`.
+    /// The editor that started this with `hermes-blood acp`.
     pub editor: Option<Editor> = .None
     /// When that chat was last looked at.
     pub heard_at: u64 = 0
@@ -236,7 +236,7 @@ fn Agent.show_doing(mut a: Agent, name: str, detail: str) needs { ConsoleInput, 
     a.live.doing = tool_doing(name, detail)
 }
 
-fn tool_doing(name: str, detail: str) -> str { "${tool_word(name).0} ${clean(one_line(detail, 200))}" }
+fn tool_doing(name: str, detail: str) -> str { "${tool_word(name)} ${clean(one_line(detail, 200))}" }
 
 /// A line under a tool's row. The look of a color terminal has none.
 fn Agent.note(a: Agent, s: str) needs { std.sys.Stdio } { if !a.ui.color { say("  $s\n") } }
@@ -272,7 +272,7 @@ fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.
 /// A yes, and for how long. `.Saved` is only offered with `forever`, which says what saving it would mean.
 fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "this needs the user's approval, and nobody can be asked in this mode. Not done." } }
-    // Only what an answer could cover for longer: secrets, .git and hermes's own folder offer none.
+    // Only what an answer could cover for longer: secrets, .git and hermes-blood's own folder offer none.
     if (a.yolo || a.cfg.approvals == "off") && (!always.is_empty() || !forever.is_empty()) && !is_ruinous(what) { return .Once }
     if a.editor is .Some(_) { return a.ask_editor(what, always, forever, watch)? }
     if a.phone is .Some(_) {
@@ -308,7 +308,7 @@ fn Agent.ask_in_box(mut a: Agent, what: str, always: str, forever: str, watch: s
     }
     let said = match choices[n].0 { 'y' => "allowed once", 'a' => "allowed for session", 's' => "added to allowlist", _ => "denied" }
     a.live.owed = false
-    a.live.tell("\n${a.ui.paint("\u{1b}[2;3m", "⚠ Approval: ${one_line(text, 200)} → $said")}\n")
+    a.live.tell("\n${a.ui.ink(BAR_DIM, "  ${one_line(text, 200)} → $said")}\n")
     a.live.owed = true
     match choices[n].0 { 'y' => .Once, 'a' => .Session, 's' => .Saved, _ => fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." } }
 }
@@ -490,7 +490,7 @@ fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> 
         for i in 0..answers.len() {
             let said = if answers[i].is_empty() { "(skipped)" } else { answers[i].clone() }
             out.push("Q: ${x.questions[i].question}\nA: $said\n")
-            told.push("${a.ui.paint("\u{1b}[2;3m", "? Clarify: ${reveal(one_line(x.questions[i].question, 200))} → ${clean(one_line(said, 200))}")}\n")
+            told.push("${a.ui.ink(BAR_DIM, "  ${reveal(one_line(x.questions[i].question, 200))} → ${clean(one_line(said, 200))}")}\n")
         }
         if a.live.full.on { for i in 0..answers.len() { a.live.add_block(Part { kind: "reply", text: "${reveal(x.questions[i].question)} → ${if answers[i].is_empty() { "(skipped)" } else { clean(answers[i]) }}" }) } } else { a.live.after = told }
         a.show_doing("clarify", one_line(x.questions[0].question, 100))

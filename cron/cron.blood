@@ -1,5 +1,5 @@
-/// Scheduled jobs: tasks hermes does on its own at set times. Windows' Task Scheduler starts `hermes cron tick`
-/// every minute; that runs what is due, each job as a `hermes --task` that is refused whatever needs approval.
+/// Scheduled jobs: tasks hermes-blood does on its own at set times. Windows' Task Scheduler starts `hermes-blood cron tick`
+/// every minute; that runs what is due, each job as a `hermes-blood --task` that is refused whatever needs approval.
 namespace hermes
 
 @derive(std.Json)
@@ -57,18 +57,18 @@ struct CronArgs {
     repeat: Option<i64> = .None, folder: Option<str> = .None, local: Option<bool> = .None, paused: Option<bool> = .None
 }
 
-const CRON_TOOL: str = r#"{"type":"function","function":{"name":"cronjob_manage","description":"Scheduled jobs: tasks hermes does by itself at set times, also when no chat is open. create (schedule and task), update (id and what changes), list, show (the latest result), run (now), pause, resume, remove. The user is asked before anything changes. A job runs in this folder in a fresh chat, knows nothing of this one, can't ask anything, and is refused whatever needs approval, so write the task complete in itself.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["create","update","list","show","run","pause","resume","remove"]},"schedule":{"type":"string","description":"For create and update. Repeating: '30m', 'every 2h', 'every monday 9am', 'weekdays at 18:30', '0 9 * * 1-5'. Once: 'in 45m', '2027-02-03 14:00'. Times are the user's local time."},"task":{"type":"string","description":"What to do and what to report. A run with nothing worth telling answers only [SILENT], and the user hears nothing."},"id":{"type":"string","description":"The job, for all but create and list."},"name":{"type":"string"},"skills":{"type":"array","items":{"type":"string"},"description":"Skills the run reads and follows first."},"script":{"type":"string","description":"PowerShell that runs before the task, whose output the run is given. For collecting data."},"only_script":{"type":"boolean","description":"No model: what the script prints is the result, and nothing printed means nothing to tell."},"monitor":{"type":"boolean","description":"Run the task only when the script prints something else than last time."},"after":{"type":"array","items":{"type":"string"},"description":"Ids of jobs whose latest results the run is given."},"continuity":{"type":"boolean","description":"Give each run its own last result."},"repeat":{"type":"integer","description":"How many runs in all. 0 for no end."},"model":{"type":"string","description":"Only when the user asks for one: MODEL or PROVIDER MODEL."},"folder":{"type":"string","description":"Where it runs, if not in this folder."},"local":{"type":"boolean","description":"Don't send results to the chat app."}},"required":["action"]}}}"#
+const CRON_TOOL: str = r#"{"type":"function","function":{"name":"cronjob_manage","description":"Scheduled jobs: tasks hermes-blood does by itself at set times, also when no chat is open. create (schedule and task), update (id and what changes), list, show (the latest result), run (now), pause, resume, remove. The user is asked before anything changes. A job runs in this folder in a fresh chat, knows nothing of this one, can't ask anything, and is refused whatever needs approval, so write the task complete in itself.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["create","update","list","show","run","pause","resume","remove"]},"schedule":{"type":"string","description":"For create and update. Repeating: '30m', 'every 2h', 'every monday 9am', 'weekdays at 18:30', '0 9 * * 1-5'. Once: 'in 45m', '2027-02-03 14:00'. Times are the user's local time."},"task":{"type":"string","description":"What to do and what to report. A run with nothing worth telling answers only [SILENT], and the user hears nothing."},"id":{"type":"string","description":"The job, for all but create and list."},"name":{"type":"string"},"skills":{"type":"array","items":{"type":"string"},"description":"Skills the run reads and follows first."},"script":{"type":"string","description":"PowerShell that runs before the task, whose output the run is given. For collecting data."},"only_script":{"type":"boolean","description":"No model: what the script prints is the result, and nothing printed means nothing to tell."},"monitor":{"type":"boolean","description":"Run the task only when the script prints something else than last time."},"after":{"type":"array","items":{"type":"string"},"description":"Ids of jobs whose latest results the run is given."},"continuity":{"type":"boolean","description":"Give each run its own last result."},"repeat":{"type":"integer","description":"How many runs in all. 0 for no end."},"model":{"type":"string","description":"Only when the user asks for one: MODEL or PROVIDER MODEL."},"folder":{"type":"string","description":"Where it runs, if not in this folder."},"local":{"type":"boolean","description":"Don't send results to the chat app."}},"required":["action"]}}}"#
 
 const CRON_USAGE: str = """
-hermes cron                          list the scheduled jobs
-hermes cron add "SCHEDULE" "TASK"    add one, to run in the current folder
-hermes cron edit ID [OPTIONS]        change one
-hermes cron show ID                  the latest result
-hermes cron runs ID                  when it ran and what it said each time
-hermes cron run ID                   run it now
-hermes cron allow ID                 allow what its last run was refused
-hermes cron pause|resume|remove ID
-hermes cron on|off                   let Windows start jobs, or stop that
+hermes-blood cron                          list the scheduled jobs
+hermes-blood cron add "SCHEDULE" "TASK"    add one, to run in the current folder
+hermes-blood cron edit ID [OPTIONS]        change one
+hermes-blood cron show ID                  the latest result
+hermes-blood cron runs ID                  when it ran and what it said each time
+hermes-blood cron run ID                   run it now
+hermes-blood cron allow ID                 allow what its last run was refused
+hermes-blood cron pause|resume|remove ID
+hermes-blood cron on|off                   let Windows start jobs, or stop that
 Options for add and edit: --name N, --skill NAME, --after ID (gets that job's latest result), --script "POWERSHELL" (its
 output goes into the task), --only-script (no model), --monitor (only when the output changed), --continuity (gets its own
 last result), --repeat N, --model "[PROVIDER] MODEL", --folder DIR, --local (send nothing), --paused. For edit also
@@ -93,7 +93,7 @@ pub fn load_cron(home: str) -> Vec<CronJob> needs { std.sys.Fs } fails { Failed 
     try { std.json.decode<Vec<CronJob>>(text)? } catch { b => fail Failed { msg: "$path: $b" } }
 }
 
-/// Changes the list with `f` while no other hermes can.
+/// Changes the list with `f` while no other hermes-blood can.
 fn change_cron<R>(home: str, f: |mut Vec<CronJob>| -> R from { f } fails E) -> R needs { std.sys.Fs } fails { Failed, E } {
     let dir = cron_dir(home)
     let fd = try {
@@ -190,7 +190,7 @@ fn is_silent(text: str) -> bool {
     ["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"].any({ w => let first = std.text.ascii_upper_str(lines[0]); let last = std.text.ascii_upper_str(lines[lines.len() - 1]); first == w || last == w })
 }
 
-/// Whether a run is under way. One whose hermes was killed counts until its time is up.
+/// Whether a run is under way. One whose hermes-blood was killed counts until its time is up.
 fn CronJob.is_busy(j: CronJob, cfg: Config, now: i64) -> bool { j.running > 0 && now - j.running < cfg.subagent_seconds.to_i64() + 60 }
 
 /// Takes the next job that is due, or the one called `id`. It's marked first, so no run ever happens twice.
@@ -219,7 +219,7 @@ fn run_job(home: str, cfg: Config, j: CronJob, watch: std.sys.SignalWatcher) -> 
     let text = try { job_answer(home, cfg, j, watch, mut wants)? } catch { Failed { msg } => { trouble = one_line(msg, 300); "failed: $msg" } }
     if !trouble.is_empty() { log_error(home, "scheduled job ${j.id}: $trouble") }
     let quiet = trouble.is_empty() && wants.is_empty() && is_silent(text)
-    if !wants.is_empty() { text = "$text\n\nRefused, since nobody could be asked:\n${show_wants(wants)}\nTo allow this from now on: hermes cron allow ${j.id}" }
+    if !wants.is_empty() { text = "$text\n\nRefused, since nobody could be asked:\n${show_wants(wants)}\nTo allow this from now on: hermes-blood cron allow ${j.id}" }
     let now = unix_now()
     let dir = path_join(cron_dir(home), j.id)
     change_cron(home) { mut list =>
@@ -237,7 +237,7 @@ fn run_job(home: str, cfg: Config, j: CronJob, watch: std.sys.SignalWatcher) -> 
     if quiet { return "nothing to tell" }
     if j.local { return text }
     // After saving, so a chat app that is down loses nothing.
-    try { if load_gateway(home)? is .Some(g) { g.send("hermes: ${one_line(if j.name.is_empty() { j.task } else { j.name }, 100)}\n\n$text", watch)? } } catch { Failed { msg } => {
+    try { if load_gateway(home)? is .Some(g) { g.send("hermes-blood: ${one_line(if j.name.is_empty() { j.task } else { j.name }, 100)}\n\n$text", watch)? } } catch { Failed { msg } => {
         let why = one_line(msg, 300)
         change_cron(home) { mut list => for i in 0..list.len() { if list[i].id == j.id { list[i].unsent = why.clone() } } }?
     } }
@@ -290,7 +290,7 @@ fn job_answer(home: str, cfg: Config, j: CronJob, watch: std.sys.SignalWatcher, 
     out[at + mark.len() + 2..].trim()
 }
 
-/// This program's environment for another hermes: with this data folder, and none of a board's variables but `more`.
+/// This program's environment for another hermes-blood: with this data folder, and none of a board's variables but `more`.
 pub fn child_env(home: str, more: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if std.text.ascii_upper_str(k) != "HERMES_BLOOD_HOME" && !std.text.ascii_upper_str(k).starts_with("HERMES_KANBAN_")]
     env.push("HERMES_BLOOD_HOME=$home")
@@ -311,7 +311,7 @@ pub fn cron_tick(home: str, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let cfg = load_config(home)?
     if !paused_why(home).is_empty() { return }
-    // One at a time here; when one takes long, the next minute's hermes takes the others.
+    // One at a time here; when one takes long, the next minute's hermes-blood takes the others.
     while claim_job(home, cfg, "")? is .Some(j) { let _ = run_job(home, cfg, j, watch) ?? "" }
     board_tick(home, cfg, watch)?
 }
@@ -319,7 +319,7 @@ pub fn cron_tick(home: str, watch: std.sys.SignalWatcher)
 /// Each data folder has its own task in Windows.
 fn task_name(home: str) -> str {
     let hash = std.enc.hex_32(std.crypto.sha256(std.text.ascii_lower_str(home)))
-    "hermes cron ${hash[0..8]}"
+    "hermes-blood cron ${hash[0..8]}"
 }
 
 /// Runs schtasks.exe. "" when it worked, else what it said.
@@ -341,7 +341,7 @@ fn xml_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replac
 /// conhost's --headless keeps a window from flashing up each time.
 pub fn task_xml(exe: str, home: str) -> str needs { std.sys.Env } {
     let args = "--headless \"$exe\" cron tick \"$home\""
-    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Runs the scheduled jobs of hermes. Turn off with: hermes cron off</Description></RegistrationInfo><Triggers><TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers><Principals><Principal id=\"u\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions Context=\"u\"><Exec><Command>${xml_text(system32("conhost.exe"))}</Command><Arguments>${xml_text(args)}</Arguments></Exec></Actions></Task>"
+    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Runs the scheduled jobs of hermes-blood. Turn off with: hermes-blood cron off</Description></RegistrationInfo><Triggers><TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers><Principals><Principal id=\"u\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions Context=\"u\"><Exec><Command>${xml_text(system32("conhost.exe"))}</Command><Arguments>${xml_text(args)}</Arguments></Exec></Actions></Task>"
 }
 
 fn cron_on(home: str, watch: std.sys.SignalWatcher)
@@ -369,7 +369,7 @@ fn show_job(j: CronJob, cfg: Config, now: i64) -> str needs { std.sys.Clock } {
     "${j.id}  ${j.schedule}  ${if j.name.is_empty() { "" } else { "${j.name}: " }}${one_line(j.task, 80)}\n        $state$last, in ${j.cwd}"
 }
 
-const CRON_OFF_HINT: str = "Jobs don't start yet: turn that on with /cron on, or in a terminal with: hermes cron on"
+const CRON_OFF_HINT: str = "Jobs don't start yet: turn that on with /cron on, or in a terminal with: hermes-blood cron on"
 
 fn list_cron(home: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let list = load_cron(home)?
@@ -422,12 +422,12 @@ fn change_job(home: str, action: str, id: str) needs { std.sys.Fs, std.sys.Clock
     if action == "remove" { std.sys.Fs.remove_tree(path_join(cron_dir(home), id)) ?? () }
 }
 
-/// `hermes cron ...` and `/cron ...`.
+/// `hermes-blood cron ...` and `/cron ...`.
 pub fn cron_command(ui: Ui, home: str, cwd: str, chat: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let what = if w.is_empty() { "list" } else { w[0].clone() }
     if w.len() <= 1 && (what == "list" || what == "status") { ui.tell("${clean(list_cron(home, watch)?)}\n"); return }
-    if w.len() == 1 && what == "on" { cron_on(home, watch)?; ui.tell("${ui.dim("on: Windows starts due jobs while you're signed in, also with no hermes open. /cron off stops that")}\n"); return }
+    if w.len() == 1 && what == "on" { cron_on(home, watch)?; ui.tell("${ui.dim("on: Windows starts due jobs while you're signed in, also with no hermes-blood open. /cron off stops that")}\n"); return }
     if w.len() == 1 && what == "off" {
         if cron_is_on(home, watch) { let why = schtasks(["/delete", "/tn", task_name(home), "/f"], watch)?; if !why.is_empty() { fail Failed { msg: why } } }
         ui.tell("${ui.dim("off: no job starts by itself")}\n")

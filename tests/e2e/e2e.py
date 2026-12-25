@@ -1,4 +1,4 @@
-"""End-to-end checks: the real hermes.exe against fake_model.py. Usage: python tests/e2e/e2e.py [NAME...]
+"""End-to-end checks: the real hermes-blood.exe against fake_model.py. Usage: python tests/e2e/e2e.py [NAME...]
 
 Every scenario has its own data and working folders, so they run side by side.
 """
@@ -6,8 +6,8 @@ import base64, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile,
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parents[1]
-# HERMES_EXE: another build, for when hermes.exe is open and can't be replaced.
-EXE = os.environ.get("HERMES_EXE") or str(ROOT / "hermes.exe")
+# HERMES_EXE: another build, for when hermes-blood.exe is open and can't be replaced.
+EXE = os.environ.get("HERMES_EXE") or str(ROOT / "hermes-blood.exe")
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); PORT = s.getsockname()[1]
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="hermes-e2e-"))
 LOG = TMP / "requests.jsonl"
@@ -42,7 +42,7 @@ class Box:
 
 
 def tool(name, /, **args): return f"tool {name} {json.dumps(args)}"
-def asked(out): return out.count("⚠ Approval: ")
+def asked(out): return len(re.findall("→ (?:allowed|denied|added)", out))
 def has(text, *parts):
     for p in parts: assert p in text, f"missing {p!r} in:\n{text}"
 def hasnt(text, *parts):
@@ -131,7 +131,7 @@ def failures():
     code, out = b.ask("cut"); assert code == 1; has(out, "partial", "error: the reply ended early")
     code, out = Box("down", "http://127.0.0.1:9/v1").ask("hi"); assert code == 1; has(out, "error: couldn't reach")
     code, out = Box("plainhttp", "http://example.com/v1").ask("hi"); assert code == 1; has(out, "refusing to send your API key")
-    code, out = Box("unset", None).ask("hi"); assert code == 1; has(out, "hermes setup")
+    code, out = Box("unset", None).ask("hi"); assert code == 1; has(out, "hermes-blood setup")
 
 def retries():
     b = Box("retries")
@@ -161,13 +161,13 @@ def memory_next_session():
 def approvals():
     b = Box("approvals")
     out = b.drive("type:" + tool("terminal", command="New-Item yes.txt"), "wait:0.8", "type:y", "wait:2.5", "type:" + tool("terminal", command="New-Item no.txt"), "wait:0.8", "type:n", "wait:1", "type:/quit")
-    has(out, "Allow once", "❯ 1.", "New-Item yes.txt → allowed once", "New-Item no.txt → denied", "exit code 0", "hermes --resume", "[exit 0]"); has(b.raw, "38;2;255;191;0m")
+    has(out, "Allow once", "❯ 1.", "New-Item yes.txt → allowed once", "New-Item no.txt → denied", "exit code 0", "hermes-blood --resume", "[exit 0]"); has(b.raw, "38;2;229;72;77m")
     assert (b.cwd / "yes.txt").exists() and not (b.cwd / "no.txt").exists()
 
 def ctrl_c():
     b = Box("ctrlc")
     out = b.drive("type:slow", "wait:0.8", "ctrlc", "wait:0.5", "type:still here", "wait:0.6", "key:half", "wait:0.3", "ctrlc", "wait:0.4", "ctrlc", "wait:0.4")
-    has(out, "⚡ Interrupted during API call.", "Operation interrupted: waiting for model response", "You said: still here", "❯ half", "[exit 0]"); hasnt(out, "word9")
+    has(out, "Interrupted.", "Operation interrupted: waiting for model response", "You said: still here", "❯ half", "[exit 0]"); hasnt(out, "word9")
 
 def ctrl_c_command():
     b = Box("ctrlccmd"); cmd = "Start-Process -NoNewWindow ping '-n 20 127.0.0.1'; Start-Sleep 20; New-Item late.txt"
@@ -298,7 +298,7 @@ def subagent_limits():
 def subagent_ctrl_c():
     b = Box("subctrlc", allow_commands=["ping *"]); cmd = tool("terminal", command="ping -n 60 127.0.0.91")
     out = b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}, {"goal": "slow"}]), "wait:3", "ctrlc", "wait:0.6", "type:still here", "wait:0.6", "type:/quit")
-    has(out, "├─ 💻 terminal", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
+    has(out, "• $", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
     b = Box("subcrash", allow_commands=["ping *"]); b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}]), "wait:3"); assert not processes("127.0.0.91")
 
 class WebBox(Box):
@@ -493,7 +493,7 @@ def branch_save():
     out = b.drive("type:one", "wait:0.6", "type:/branch other way", "type:two", "wait:0.6", "type:/save", "type:/save taken.md", "type:/save chat.txt", "type:/resume", "type:/quit")
     has(out, "this is now a copy", "exists already", "other way"); old, new = session(b, 0), session(b, 1)
     texts = sorted(["one"] + ["one", "two"]); assert sorted(m["content"] for p in (old, new) for m in lines(p) if m["role"] == "user") == texts
-    has(next(b.cwd.glob("hermes-*.md")).read_text("utf-8"), "# other way", "## User\n\ntwo"); has((b.cwd / "chat.txt").read_text("utf-8"), "\nUser\n\ntwo")
+    has(next(b.cwd.glob("hermes-blood-*.md")).read_text("utf-8"), "# other way", "## User\n\ntwo"); has((b.cwd / "chat.txt").read_text("utf-8"), "\nUser\n\ntwo")
     assert (b.cwd / "taken.md").read_text() == "mine"
 
 def rollback():
@@ -642,7 +642,7 @@ def cron_runs():
     has(b.run("cron", "run", job), "1|alpha"); assert len(list((b.home / "cron" / job).iterdir())) >= 1
     b.run("cron", "pause", job); make_due(b); n = len(b.requests()); tick(); assert len(b.requests()) == n; has(b.run("cron"), "paused")
     b.run("cron", "resume", job); assert cron_jobs(b)[0]["next"] > time.time(); b.run("cron", "remove", job); has(b.run("cron"), "No scheduled jobs"); assert not (b.home / "cron" / job).exists()
-    has(b.run("cron", "add", "soonish", "x"), "isn't a schedule"); has(b.run("cron", "add", "2020-01-01 10:00", "x"), "has passed"); has(b.run("cron", "help"), "hermes cron add"); has(b.run("cron", "show", "../x"), "no job")
+    has(b.run("cron", "add", "soonish", "x"), "isn't a schedule"); has(b.run("cron", "add", "2020-01-01 10:00", "x"), "has passed"); has(b.run("cron", "help"), "hermes-blood cron add"); has(b.run("cron", "show", "../x"), "no job")
 
 def cron_limits():
     """A job can do no more than -q, can't make others, and ends in time."""
@@ -681,7 +681,7 @@ def gateway():
     long = "x" * 25; tick = lambda b: (make_due(b), b.run("cron", "tick", str(b.home)))
     for kind, secret, path, field in [("Discord", f"https://discord.com/api/webhooks/1/{long}", f"/discord.com/api/webhooks/1/{long}", "content"), ("Slack", f"https://hooks.slack.com/services/T/B/{long}", f"/hooks.slack.com/services/T/B/{long}", "text")]:
         b = WebBox("gate" + kind.lower()); assert secret not in b.drive(f"type:{secret}", "wait:1", args=("gateway",)); has(b.run("gateway"), f"go to {kind}"); has(posts(path)[0]["post"][field], "connected")
-        b.run("cron", "add", "every 1h", "tell <me>"); tick(b); has(posts(path)[1]["post"][field], "hermes: tell", "You said: tell"); hasnt(b.run("cron"), "not sent")
+        b.run("cron", "add", "every 1h", "tell <me>"); tick(b); has(posts(path)[1]["post"][field], "hermes-blood: tell", "You said: tell"); hasnt(b.run("cron"), "not sent")
     b.run("gateway", "off"); tick(b); assert len(posts(path)) == 2; has(b.run("gateway"), "only saved here")
     b = WebBox("gatetele"); token = "123456:" + "A" * 35
     out = b.drive(f"type:{token}", "wait:0.4", "type:", "wait:1", "type:n", "wait:0.4", args=("gateway",)); has(out, "Send results to Kim @kim1?", "nothing saved"); hasnt(out, token); assert not (b.home / "gateway.json").exists()
@@ -692,28 +692,28 @@ def gateway():
     has(b.drive("type:https://evil.org/hook", "wait:0.4", args=("gateway",)), "Nothing saved")
 
 def look():
-    """The original's screen: banner, blocks between bars, rows for tools, the line to type in and its status; plain text without colors."""
+    """The chat's screen: its name, rows for tools, the line to type in and its status; plain text without colors."""
     b = Box("look"); (b.cwd / "a.txt").write_text("alpha\n")
     out = b.drive("type:" + tool("read_file", path="a.txt"), "wait:1.2", "type:" + tool("patch", path="a.txt", old_string="alpha", new_string="beta"), "wait:1.2", "type:" + tool("read_file", path="gone.txt"), "wait:1", "key:/mod", "wait:0.4", "key:\x15", "type:slow", "wait:4", "type:/quit")
-    has(out, "██╗  ██╗███████╗", "128K context", "Available Tools", "✦ Tip:", "📖 Read a.txt", "🔧 Patch a.txt", "│ @@ -1 +1 @@", "-alpha", "+beta", "✗ Read gone.txt", "☤ Hermes\nTool said: 1|alpha", "· read 1 file", "· edited 1 file +1 -1", "Switch model (usage", "type to queue a message", "ctrl+c stop", "word0 word1", "Resume this session with:\n  hermes --resume")
-    for w, art in [("50", "HERMES - AI Agent Framework"), ("90", "Available Skills")]:
-        c = Box("look" + w); out = c.drive("type:one two three four five six seven", "wait:0.8", "type:/quit", env={"DRIVE_COLUMNS": w}); hasnt(out, "██╗"); has(out, art, "/help for", "You said: one two three four five six seven", "[exit 0]")
-    c = Box("lookplain"); out = c.drive("type:hi", "wait:0.8", "type:/quit", env={"NO_COLOR": "1"}); hasnt(out, "─", "╭", "Working", "Available Tools"); has(out, "You said: hi")
+    has(out, "█▀▀▄ █▄ ▄█", "128K context", "of 128K", "/help lists the commands.", "• Read a.txt", "• Patch a.txt", "│ @@ -1 +1 @@", "-alpha", "+beta", "✗ Read gone.txt", "  Tool said: 1|alpha", "read 1 file", "edited 1 file +1 -1", "Switch model (usage", "type to queue a message", "ctrl+c stop", "word0 word1", "Go on with this chat:  hermes-blood --resume")
+    for w, art in [("50", "look50  ·  128K context"), ("90", "█▀▀▄ █▄ ▄█")]:
+        c = Box("look" + w); out = c.drive("type:one two three four five six seven", "wait:0.8", "type:/quit", env={"DRIVE_COLUMNS": w}); has(out, art, "/help lists", "You said: one two three four five six seven", "[exit 0]")
+    c = Box("lookplain"); out = c.drive("type:hi", "wait:0.8", "type:/quit", env={"NO_COLOR": "1"}); hasnt(out, "─", "╭", "Working", "█▀▀▄ █"); has(out, "You said: hi")
 
 def typed_into_reply():
     """Enter during a reply puts the line in its place at once, Tab keeps it for later, and Ctrl+C first takes back what is typed."""
     b = Box("redirect", busy=""); out = b.drive("type:slow", "wait:1", "type:go on", "wait:1.5", "type:slow", "wait:0.6", "key:next one\t", "wait:4.5", "key:some text", "wait:0.3", "ctrlc", "wait:0.3", "type:/busy steer", "type:" + tool("terminal", command="Start-Sleep 2"), "wait:0.8", "type:y", "wait:0.6", "type:be brief", "wait:3.5", "ctrlc", "wait:0.4")
-    has(out, "↪ Redirected current turn: 'go on'", "You said: go on", "Queued for the next turn: next one", "You said: next one", "⏩ Steered: 'be brief'", "[exit 0]"); hasnt(out, "some text → ")
+    has(out, "Redirected this turn: 'go on'", "You said: go on", "Queued for the next turn: next one", "You said: next one", "Steered this turn: 'be brief'", "[exit 0]"); hasnt(out, "some text → ")
     sent = [r["body"]["messages"] for r in b.requests()]; assert [m["role"] for m in sent[1]][-3:] == ["user", "assistant", "user"], sent[1]
     assert "some text" not in json.dumps(sent); has(sent[-1][-1]["content"], "said while you worked", "be brief"); has(sent[-1][-2]["content"], "exit code 0")
 
 def light_terminal():
     """The terminal is asked for its background, and what is typed meanwhile isn't lost."""
-    gold, dark = "38;2;255;248;220m", "38;2;26;26;26m"
+    pale, dark = "38;2;228;228;228m", "38;2;31;31;31m"
     # The console of Windows answers only that it is one, so no color comes back: the other answers are in palette_tests.blood.
     for name, env, light in [("lightset", {"HERMES_LIGHT": "1"}, True), ("lightmute", {"HERMES_LIGHT": "", "COLORFGBG": ""}, False)]:
         b = Box(name); out = b.drive("key:early ", "wait:1.2", "type:bird", "wait:0.8", "type:/quit", env=env)
-        has(out, "You said: early bird"); assert (dark in b.raw, gold in b.raw) == (light, not light), (name, b.raw[:3000]); hasnt(out, "rgb:")
+        has(out, "You said: early bird"); assert (dark in b.raw, pale in b.raw) == (light, not light), (name, b.raw[:3000]); hasnt(out, "rgb:")
 
 def palette_and_rewind():
     b = Box("palette"); esc = "key:\x1b"
@@ -728,25 +728,25 @@ def full_screen():
     b = Box("tui"); s = b.home / "skills" / "mine"; s.mkdir(parents=True); (s / "SKILL.md").write_text("---\nname: mine\ndescription: a skill\n---\nDo it.\n"); esc = "key:\x1b"
     out = b.drive("wait:0.5", "type:hello there", "wait:1", "type:" + tool("terminal", command="mkdir made-it"), "wait:1.2", "type:", "wait:1.5", "key:?", "wait:0.3", "key:\x15", "type:/usage", "wait:0.6", esc, "wait:0.3",
         "type:/skills remove mine", "wait:0.6", "type:y", "wait:0.6", "key:" + "\x1b[<64;10;10M" * 3, "wait:0.3", "key:\x1b[6~", "wait:0.3", esc, "wait:0.3", esc, "wait:0.4", "key:h", "wait:0.2", "key:\r", "wait:0.3", "type: again", "wait:1", "type:/quit", args=("--tui",), env={"DRIVE_ROWS": "40", "DRIVE_COLUMNS": "110"})
-    has(out, "▾ Available Tools", "─ ready", "┊  You said: hello there", "⚠ approval required", "▸ 1. Allow once", 'Terminal("mkdir made-it")', "? quick help", "Esc/q close", "[y/N]", "esc again to edit previous message", "Browsing transcript", "↺ Editing prompt 1", "You said: hello there again", "hermes --tui --resume", "[exit 0]")
+    has(out, "  model  ", " ready ", "You said: hello there", "Approval needed", "▸ 1. Allow once", '$ mkdir made-it', "Quick help", "Esc/q close", "[y/N]", "esc again to edit previous message", "Browsing transcript", "↺ Editing prompt 1", "You said: hello there again", "hermes-blood --tui --resume", "[exit 0]")
     assert (b.cwd / "made-it").is_dir() and not s.exists() and not list(b.home.glob("screen-*")), list(b.home.iterdir())
     # The alternate screen is left before the question and before the goodbye.
     raw = subprocess.run([sys.executable, str(HERE / "console_drive.py"), EXE, "-c", "--tui", "--", "wait:1", "ctrlc", "wait:0.3"], cwd=b.cwd, env=b.env, capture_output=True, timeout=60).stdout.decode()
-    has(raw, "You said: hello there again", "Resume this session with", "[exit 0]"); assert [r["body"]["messages"][-1]["content"].split("\n")[0] for r in b.requests()][-1] == "hello there again"
+    has(raw, "You said: hello there again", "Go on with this chat", "[exit 0]"); assert [r["body"]["messages"][-1]["content"].split("\n")[0] for r in b.requests()][-1] == "hello there again"
     # Without a terminal there's no window to take.
-    code, out = b.ask("hi"); assert code == 0 and "You said: hi" in out; has(b.drive("type:/quit", args=("--cli",), env={"HERMES_TUI": "1"}), "Welcome to Hermes Agent!")
+    code, out = b.ask("hi"); assert code == 0 and "You said: hi" in out; has(b.drive("type:/quit", args=("--cli",), env={"HERMES_TUI": "1"}), "/help lists")
 
 def titles_and_guesses():
     """The model names a chat and guesses the next message, beside the chat. A title of the user's own stays."""
     b = Box("beside", auto_titles=True, suggestions="always"); out = b.drive("type:hi", "wait:1", "type:look around", "wait:1.5", "key:\t", "wait:0.3", "type:", "wait:1.5", "type:/quit")
-    has(out, "Named by the model ─", "run the tests  Tab", "You said: run the tests"); asked = b.requests(); names = [r for r in asked if r["body"]["messages"][0]["content"].startswith("You name")]
+    has(out, "Named by the model", "run the tests  Tab", "You said: run the tests"); asked = b.requests(); names = [r for r in asked if r["body"]["messages"][0]["content"].startswith("You name")]
     assert [r["body"]["messages"][1]["content"] for r in names] == ["hi", "look around"], names; guess = next(r["body"] for r in asked if r["body"]["messages"][-1]["content"].startswith("Predict")); assert guess["tools"] and len(guess["messages"]) == 6
     has(b.run("sessions"), "Named by the model")
     c = Box("besideown", auto_titles=True); out = c.drive("type:/title Mine", "type:look", "wait:1.2", "type:more", "wait:1", "type:/quit"); hasnt(out, "Named by", "  Tab"); assert len(c.requests()) == 2
 
 def pets():
     """A pet comes from the gallery or is drawn by the image model, and shows what goes on above the prompt."""
-    b = WebBox("pets", "petdex.test"); out = b.run("pets", "list"); has(out, "petdex gallery — 2 pet(s):", "blob", "Far Away  (creature)", "hermes pets install <slug>"); hasnt(b.run("pets", "list", "far"), "blob")
+    b = WebBox("pets", "petdex.test"); out = b.run("pets", "list"); has(out, "petdex gallery — 2 pet(s):", "blob", "Far Away  (creature)", "hermes-blood pets install <slug>"); hasnt(b.run("pets", "list", "far"), "blob")
     has(b.run("pets"), "2 pet(s)"); has(b.run("pets", "doctor"), "no pets installed"); has(b.run("pets", "install", "far"), "refusing non-petdex host evil.test"); has(b.run("pets", "install", "nope"), "not in the petdex manifest"); assert not visits("evil.test")
     out = b.drive("type:/pet", "wait:0.4", "type:/pet blob", "wait:7", "type:slow", "wait:1.5", "wait:4.5", "type:/pet scale 1", "wait:5", "type:/pet scale big", "type:/pet off", "wait:0.6", "type:/quit")
     has(out, "no pets installed — /pet list", "(o_o) Fetching 'blob' from petdex…", "(^_^)b Blob is out", "(^_^) Pet scale → 1.", "(x_x) not a number: 'big'", "(-_-)zzZ Pet put away."); red, blue, green = ["48;2;" + c for c in ("254;0;0m", "0;0;254m", "0;254;0m")] if "48;2;254;0;0m" in b.raw else ["48;2;" + c for c in ("255;0;0m", "0;0;255m", "0;255;0m")]
@@ -799,15 +799,15 @@ def aside():
 
 def settings():
     b = Box("settings"); out = b.drive("type:/personality", "type:/personality pirate", "type:/personality nobody", "type:/skills search arxiv", "type:/goal status", "type:/reasoning high", "type:/reasoning loud", "type:/tools off terminal", "type:/tools off nothing", "type:hi", "wait:0.6", "type:/status", "type:/version", "type:/insights", "type:/history", "type:/quit")
-    has(out, "shakespeare", "personality: pirate", "no personality 'nobody'", "reasoning: high", "use /reasoning default", "off  terminal", "no tool or group 'nothing'", "tools off  terminal", "hermes 0.2.0", "1 sessions, 1 questions", "You said: hi")
+    has(out, "shakespeare", "personality: pirate", "no personality 'nobody'", "reasoning: high", "use /reasoning default", "off  terminal", "no tool or group 'nothing'", "tools off  terminal", "hermes-blood 0.2.0", "1 sessions, 1 questions", "You said: hi")
     r = b.requests()[-1]["body"]; assert r["reasoning_effort"] == "high" and "Arrr" in r["messages"][0]["content"] and "terminal" not in [t["function"]["name"] for t in r["tools"]] and len(r["tools"]) == 19, [t["function"]["name"] for t in r["tools"]]
     has(b.ask(tool("terminal", command="pwd"))[1], "the user turned terminal off"); cfg = json.loads((b.home / "config.json").read_text()); assert cfg["personality"] == "pirate" and cfg["model"] == "settings"
-    has(b.run("doctor"), "✓  settings: settings at", "scheduled jobs: off", "✓  curl", "chat app: none"); has(b.run("--version"), "hermes 0.2.0")
+    has(b.run("doctor"), "✓  settings: settings at", "scheduled jobs: off", "✓  curl", "chat app: none"); has(b.run("--version"), "hermes-blood 0.2.0")
 
 def yolo():
     b = Box("yolo"); (b.cwd / ".env").write_text("X=1"); out = b.drive("type:/yolo", "type:" + tool("terminal", command="New-Item made.txt"), "wait:2.5", "type:" + tool("terminal", command="shutdown /?"), "wait:0.6", "type:n", "wait:0.6", "type:" + tool("read_file", path=".env"), "wait:0.6", "type:n", "wait:0.6",
         "type:/new", "wait:0.3", "type:" + tool("terminal", command="New-Item two.txt"), "wait:0.8", "type:n", "wait:0.6", "type:/quit")
-    assert (b.cwd / "made.txt").exists() and not (b.cwd / "two.txt").exists(); has(out, "⚠ YOLO"); assert asked(out) == 3, out
+    assert (b.cwd / "made.txt").exists() and not (b.cwd / "two.txt").exists(); has(out, "YOLO"); assert asked(out) == 3, out
 
 def pictures():
     b = Box("pictures"); png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="); pic = b.cwd.parent / "my pic.png"; pic.write_bytes(png)
@@ -895,7 +895,7 @@ def advisors():
     has(Box("moanone").drive("type:/moa x", "wait:0.4", "type:/quit"), "name the models to ask")
 
 def telegram():
-    """hermes gateway run: only the user's private chat counts, and only an answer given after the question."""
+    """hermes-blood gateway run: only the user's private chat counts, and only an answer given after the question."""
     import urllib.request
     b = WebBox("telegram"); token = "77:" + "k" * 35; me = 42
     def say(*texts, chat=me, sender=me):
@@ -909,7 +909,7 @@ def telegram():
     has(b.run("gateway", "run"), "no chat app is set up"); (b.home / "gateway.json").write_text(json.dumps({"kind": "Telegram", "secret": token, "chat": "-5"})); has(b.run("gateway", "run"), "only in a private")
     (b.home / "gateway.json").write_text(json.dumps({"kind": "Telegram", "secret": token, "chat": str(me)})); say("old news"); LOG.touch()
     with ThreadPoolExecutor(1) as pool:
-        run = pool.submit(b.drive, "wait:24", "ctrlc", "wait:0.5", args=("gateway", "run")); until("hermes is listening"); say("from a stranger", chat=66, sender=66); say("in a group", chat=me, sender=66); say("hello there"); until("You said: hello there")
+        run = pool.submit(b.drive, "wait:24", "ctrlc", "wait:0.5", args=("gateway", "run")); until("hermes-blood is listening"); say("from a stranger", chat=66, sender=66); say("in a group", chat=me, sender=66); say("hello there"); until("You said: hello there")
         say(tool("terminal", command="New-Item no.txt"), "yes"); until("New-Item no.txt"); assert not (b.cwd / "no.txt").exists(); say("nope"); until("didn't say yes but: nope"); until("You said: yes")
         say(tool("terminal", command="New-Item made.txt")); until("New-Item made.txt"); say("Yes"); until("Tool said", 2); assert (b.cwd / "made.txt").exists()
         say(tool("clarify", questions=[{"question": "Which?", "choices": ["red", "blue"]}])); until("Which?\n1. red\n2. blue"); say("2"); until("A: blue"); say("/new"); until("A new session"); say("/quit"); until("only work on the PC"); out = run.result()
@@ -922,7 +922,7 @@ def browser_files():
     told = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"]; has(told[0], "said no"); has(told[1], "a script of the page failed", "nothere", "# Local"); has(told[2], "didn't open file:", "# Peek"); has(out, "can use the internet")
 
 def manage_sessions():
-    """hermes config, sessions, approvals, fallback, model, tools, status and the like, without a chat."""
+    """hermes-blood config, sessions, approvals, fallback, model, tools, status and the like, without a chat."""
     b = Box("manage"); has(b.run("config", "get", "model"), "manage"); has(b.run("config", "set", "context_tokens", "5000"), "saved context_tokens"); assert json.loads((b.home / "config.json").read_text())["context_tokens"] == 5000
     has(b.run("config", "set", "nonsense", "1"), "there's no setting 'nonsense'"); has(b.run("config", "set", "context_tokens", "many"), "Nothing saved"); has(b.run("config", "check"), "is fine"); hasnt(b.run("config", "show"), KEY)
     b.ask("remember the zebra"); id = next((b.home / "sessions").glob("*.jsonl")).stem
@@ -930,7 +930,7 @@ def manage_sessions():
     has(b.run("sessions", "export", id, "out.html"), "saved to"); has((b.cwd / "out.html").read_text("utf-8"), "remember the zebra"); has(b.run("sessions", "pin", id), "never pruned"); has(b.run("sessions", "stats"), "1 sessions"); has(b.run("sessions", "delete", "../x"), "isn't a session id"); b.run("sessions", "delete", id, "--yes"); has(b.run("sessions"), "0 sessions")
     has(b.run("approvals", "add", "npm test"), "runs without asking now"); has(b.run("approvals", "test", "npm test"), "it's on your list"); has(b.run("approvals", "add", "format c:"), "wreck the PC"); has(b.run("approvals", "remove", "1"), "asks again")
     has(b.run("tools", "disable", "terminal"), "terminal"); b.ask("hi"); assert "terminal" not in [t["function"]["name"] for t in b.requests()[-1]["body"]["tools"]]; has(b.run("tools", "disable", "nothing"), "no tool or group 'nothing'")
-    for w, part in [("status", "manage"), ("toolsets", "terminal"), ("insights", "session"), ("prompt-size", "tokens"), ("dump", "Windows"), ("security", "no lock file"), ("skin", "default"), ("completion", "Register-ArgumentCompleter"), ("help", "hermes kanban"), ("journey", "nothing learned"), ("checkpoints", "no session has file edits")]: has(b.run(w), part)
+    for w, part in [("status", "manage"), ("toolsets", "terminal"), ("insights", "session"), ("prompt-size", "tokens"), ("dump", "Windows"), ("security", "no lock file"), ("skin", "default"), ("completion", "Register-ArgumentCompleter"), ("help", "hermes-blood kanban"), ("journey", "nothing learned"), ("checkpoints", "no session has file edits")]: has(b.run(w), part)
     assert KEY not in b.run("dump")
     b.ask("fail"); has(b.run("logs"), "HTTP 500"); bad = lambda n: b.ask(tool("write_file", path=n, content="import os\nos.system(c)\n"))[1]; hasnt(bad("x.py"), "Security notes"); b.run("config", "set", "security_guidance", "true"); has(bad("y.py"), "Security notes", "line 2")
 
@@ -982,7 +982,7 @@ def kanban():
     b.run("kanban", "dispatch"); until("Second", "blocked", "ready", "review", "done"); has(b.run("kanban", "stats"), "done")
 
 def serving():
-    """hermes serve: the API needs its key, and a webhook needs its signature."""
+    """hermes-blood serve: the API needs its key, and a webhook needs its signature."""
     import hashlib, hmac, urllib.error, urllib.request
     b = Box("serving"); b.run("webhook", "add", "push", "echo: hook ran for {who}"); secret = json.loads(next(b.home.glob("*webhook*")).read_text())[0]["secret"]
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
@@ -996,16 +996,16 @@ def serving():
         for _ in range(60):
             try: assert call("/health")[0] == 200; break
             except OSError: time.sleep(0.1)
-        ask = {"model": "hermes", "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello api"}]}; key = {"Authorization": "Bearer " + (b.home / "serve_key.txt").read_text().strip()}
+        ask = {"model": "hermes-blood", "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello api"}]}; key = {"Authorization": "Bearer " + (b.home / "serve_key.txt").read_text().strip()}
         assert call("/v1/chat/completions", ask)[0] == 401; code, out = call("/v1/chat/completions", ask, **key); assert code == 200, out; has(json.loads(out)["choices"][0]["message"]["content"], "You said: hello api"); has(call("/v1/models", **key)[1], "hermes")
-        has(call("/v1/chat/completions", ask | {"stream": True}, **key)[1], "data: [DONE]", "hello api"); has(call("/v1/responses", {"model": "hermes", "input": "hey"}, **key)[1], "You said: hey"); assert call("/v1/chat/completions", b"{", **key)[0] == 400
+        has(call("/v1/chat/completions", ask | {"stream": True}, **key)[1], "data: [DONE]", "hello api"); has(call("/v1/responses", {"model": "hermes-blood", "input": "hey"}, **key)[1], "You said: hey"); assert call("/v1/chat/completions", b"{", **key)[0] == 400
         body = b'{"who": "octocat"}'; assert call("/webhooks/push", body)[0] == 401; sign = {"X-Hub-Signature-256": "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(), "X-GitHub-Delivery": "1"}
         assert call("/webhooks/push", body, **sign)[0] == 202; time.sleep(1); has(call("/webhooks/push", body, **sign)[1], "duplicate"); has(str(b.requests()[-1]["body"]["messages"][-1]["content"]), "hook ran for octocat")
     finally: out = p.communicate(timeout=30)[0].decode()
     has(out, "[exit 0]")
 
 def editor():
-    """hermes acp: only protocol lines on standard output, approvals asked in the editor, and a session that loads again."""
+    """hermes-blood acp: only protocol lines on standard output, approvals asked in the editor, and a session that loads again."""
     b = Box("editor"); p = subprocess.Popen([EXE, "acp"], cwd=b.cwd, env=b.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE); seen = []
     def send(**m): p.stdin.write((json.dumps({"jsonrpc": "2.0", **m}) + "\n").encode()); p.stdin.flush()
     def until(id):
@@ -1059,7 +1059,7 @@ def chat_app():
             time.sleep(0.1)
         raise AssertionError(f"never sent {text!r}: {sent}")
     with ThreadPoolExecutor(1) as pool:
-        run = pool.submit(b.drive, "wait:20", "ctrlc", "wait:1", args=("gateway", "run")); until("hermes is listening"); say("not me", "eve1"); say("hello mm"); until("You said: hello mm")
+        run = pool.submit(b.drive, "wait:20", "ctrlc", "wait:1", args=("gateway", "run")); until("hermes-blood is listening"); say("not me", "eve1"); say("hello mm"); until("You said: hello mm")
         say(tool("terminal", command="New-Item made.txt")); until("New-Item made.txt"); say("yes"); until("Tool said"); assert (b.cwd / "made.txt").exists(); say("/status"); until("chatapp"); out = run.result()
     has(out, "[exit 0]"); hasnt(str([r["body"]["messages"] for r in b.requests()]), "not me", "old news")
 
@@ -1081,7 +1081,7 @@ try:
         for name, job in jobs:
             e = job.exception(); bad += e is not None
             print("ok  " if e is None else "FAIL", name, "" if e is None else f"{type(e).__name__}: {str(e)[:120]} ... {str(e)[-3000:]}", flush=True)
-    left = processes("hermes.exe*--task") if not sys.argv[1:] else ""
+    left = processes(pathlib.Path(EXE).name + "*--task") if not sys.argv[1:] else ""
     if left: bad += 1; print("FAIL processes left running:", left)
 finally:
     server.terminate(); server.wait()

@@ -108,7 +108,7 @@ pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatch
     if out.is_empty() { "[$last, no output]" } else { "$out\n[$last]" }
 }
 
-/// A line no program, file or web page can guess, to tell hermes's own lines from theirs.
+/// A line no program, file or web page can guess, to tell hermes-blood's own lines from theirs.
 pub fn new_mark() -> str needs { std.sys.Random } fails { Failed } {
     let out = std.bytes.Bytes.new()
     for b in try { std.sys.Random.bytes(16)? } catch { _ => fail Failed { msg: "Windows gave no random numbers" } } { out.push_hex(b.to_u64(), 2, .Lower) }

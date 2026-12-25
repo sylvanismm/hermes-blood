@@ -68,7 +68,7 @@ pub fn export_chat(title: str, msgs: Vec<Msg>, markdown: bool) -> str {
     let mark = if markdown { "## " } else { "" }
     let out: str = "${if markdown { "# " } else { "" }}$title\n"
     for m in msgs {
-        let who = match m.role { "user" => "User", "assistant" => "Hermes", _ => "Tool result" }
+        let who = match m.role { "user" => "User", "assistant" => "Hermes Blood", _ => "Tool result" }
         if !m.content.is_empty() {
             let body = if m.role == "tool" { "    ${squeeze(m.content, 2000).replace("\n", "\n    ")}" } else { m.content.clone() }
             out.push("\n$mark$who\n\n${body.trim_end()}\n")
@@ -82,7 +82,7 @@ pub fn Agent.export(a: Agent, rest: str) needs { std.sys.Fs, std.sys.Env, std.sy
     if a.msgs.is_empty() { fail Failed { msg: "there's nothing to save yet" } }
     // The original's way: /save html
     let kind = ["md", "txt", "html", "json"].any({ k => k == rest })
-    let path = full_path(if rest.is_empty() { "hermes-${a.id}.md" } else if kind { "hermes-${a.id}.$rest" } else { rest }, a.cwd)
+    let path = full_path(if rest.is_empty() { "hermes-blood-${a.id}.md" } else if kind { "hermes-blood-${a.id}.$rest" } else { rest }, a.cwd)
     if std.sys.Fs.exists(path) ?? true { fail Failed { msg: "$path exists already. Give another name." } }
     save(path, exported(path, title_of(a.home, a.id, a.msgs), a.msgs))?
     a.ui.tell("${a.ui.dim(clean("saved to $path"))}\n")

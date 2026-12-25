@@ -1,5 +1,5 @@
-/// `hermes acp`: an editor such as Zed starts hermes and talks to it over standard input and output, with the Agent
-/// Client Protocol: one JSON-RPC message to a line. What hermes prints for people goes to standard error meanwhile.
+/// `hermes-blood acp`: an editor such as Zed starts hermes-blood and talks to it over standard input and output, with the Agent
+/// Client Protocol: one JSON-RPC message to a line. What hermes-blood prints for people goes to standard error meanwhile.
 namespace hermes
 
 pub struct Editor {
@@ -47,7 +47,7 @@ fn Agent.tool_starts(mut a: Agent, name: str, raw: str) -> str needs { ConsoleIn
     let .Some(e) = a.editor.clone() else { return "" }
     e.calls += 1
     let id = "call-${e.calls}"
-    e.update("\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":${std.json.encode("${tool_word(name).0} ${tool_word(name).1} ${one_line(raw, 120)}")},\"kind\":\"${tool_kind(name)}\",\"status\":\"in_progress\",\"rawInput\":${if is_json_object(raw) { raw.clone() } else { "{}" }}")
+    e.update("\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":${std.json.encode("${tool_word(name)} ${one_line(raw, 120)}")},\"kind\":\"${tool_kind(name)}\",\"status\":\"in_progress\",\"rawInput\":${if is_json_object(raw) { raw.clone() } else { "{}" }}")
     a.editor = .Some(e)
     id
 }
@@ -61,7 +61,7 @@ fn Agent.tool_ends(a: Agent, id: str, out: str) needs { ConsoleInput } {
 fn Agent.ask_editor(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let .Some(e) = a.editor.clone() else { fail Failed { msg: "no editor" } }
     e.next_id += 1
-    let id = "hermes-${e.next_id}"
+    let id = "hermes-blood-${e.next_id}"
     let options: Vec<str> = ["{\"optionId\":\"once\",\"name\":\"Allow\",\"kind\":\"allow_once\"}"]
     if !always.is_empty() { options.push("{\"optionId\":\"always\",\"name\":${std.json.encode("Always this session: ${reveal(one_line(always, 100))}")},\"kind\":\"allow_always\"}") }
     if !forever.is_empty() { options.push("{\"optionId\":\"save\",\"name\":${std.json.encode("Always: ${reveal(one_line(forever, 100))}")},\"kind\":\"allow_always\"}") }
@@ -127,7 +127,7 @@ fn Agent.open_folder(mut a: Agent, dir: str) needs { std.sys.Fs, std.sys.Process
 fn Agent.answer_editor(mut a: Agent, method: str, p: std.json.Value, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     match method {
-        "initialize" => "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":true}},\"agentInfo\":{\"name\":\"hermes\",\"title\":\"Hermes\",\"version\":\"$VERSION\"},\"authMethods\":[]}"
+        "initialize" => "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":true}},\"agentInfo\":{\"name\":\"hermes-blood\",\"title\":\"Hermes Blood\",\"version\":\"$VERSION\"},\"authMethods\":[]}"
         "session/new" => {
             a.open_folder(field(p, "cwd"))?
             let _ = a.command("/new", watch)?
@@ -162,7 +162,7 @@ fn Agent.answer_editor(mut a: Agent, method: str, p: std.json.Value, watch: std.
                 if !skill_dir(a.home, skill).is_empty() { text = "Use the skill '$skill' below. Request: $text\n\n${view_skill(a.home, skill, "")?}" }
             }
             let ok = a.turn(text, watch)
-            if !ok && !a.stop { if a.editor is .Some(now) { now.update(say_chunk("agent_message_chunk", "(this failed; hermes's own log in the editor says why)")) } }
+            if !ok && !a.stop { if a.editor is .Some(now) { now.update(say_chunk("agent_message_chunk", "(this failed; hermes-blood's own log in the editor says why)")) } }
             "{\"stopReason\":\"${if a.stop { "cancelled" } else { "end_turn" }}\"}"
         }
         _ => fail Failed { msg: "unknown method" }
@@ -172,7 +172,7 @@ fn Agent.answer_editor(mut a: Agent, method: str, p: std.json.Value, watch: std.
 /// Serves an editor until it closes standard input.
 pub fn Agent.serve_editor(mut a: Agent, watch: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if std.sys.Stdio.is_tty(0) { fail Failed { msg: "an editor starts this. In Zed's settings: \"agent_servers\": {\"Hermes\": {\"command\": \"hermes\", \"args\": [\"acp\"]}}" } }
+    if std.sys.Stdio.is_tty(0) { fail Failed { msg: "an editor starts this. In Zed's settings: \"agent_servers\": {\"Hermes Blood\": {\"command\": \"hermes-blood\", \"args\": [\"acp\"]}}" } }
     let out = ConsoleInput.get_std_handle(-11)
     if ConsoleInput.set_std_handle(-11, ConsoleInput.get_std_handle(-12)) == 0 { fail Failed { msg: "couldn't set apart what is printed" } }
     a.editor = .Some(Editor { out, folders: Map.new() })

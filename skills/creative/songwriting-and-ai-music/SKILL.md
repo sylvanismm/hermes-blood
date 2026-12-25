@@ -298,7 +298,7 @@ covers this (heavy dependencies, so not installed by default):
 
 - **heartmula** — full songs with vocals from lyrics + tags
   (open-source Suno alternative, 8-16GB VRAM):
-  `hermes skills install NousResearch/hermes-agent/optional-skills/creative/heartmula`
+  `hermes-blood skills install NousResearch/hermes-agent/optional-skills/creative/heartmula`
 
 The lyric-writing and prompting craft in this skill applies to
 heartmula too — its input format is lyrics with bracketed structure

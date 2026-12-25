@@ -82,7 +82,7 @@ pub fn public_addresses(u: std.url.Url) -> Vec<str> needs { std.sys.Dns, std.sys
     found
 }
 
-const CURL_LIMITS: str = "globoff\nproto = \"=http,https\"\nconnect-timeout = 10\nmax-time = 30\nmax-filesize = 5000000\nuser-agent = \"Mozilla/5.0 (compatible; hermes)\"\nwrite-out = \"\\n:end %{http_code}\\n%{content_type}\\n%header{location}\\n%{errormsg}\"\n"
+const CURL_LIMITS: str = "globoff\nproto = \"=http,https\"\nconnect-timeout = 10\nmax-time = 30\nmax-filesize = 5000000\nuser-agent = \"Mozilla/5.0 (compatible; hermes-blood)\"\nwrite-out = \"\\n:end %{http_code}\\n%{content_type}\\n%header{location}\\n%{errormsg}\"\n"
 
 pub fn page_config(u: std.url.Url, ips: Vec<str>) -> str {
     let port = if u.port is .Some(p) { p.to_u64() } else if u.scheme == "https" { 443 } else { 80 }
@@ -249,7 +249,7 @@ pub fn Agent.web_search(mut a: Agent, x: WebSearchArgs, watch: std.sys.SignalWat
     }
     let word = std.json.encode(q)
     if chosen.is_empty() || chosen[0] == "keenable" { try {
-        return show_hits(a.ask_search("api.keenable.ai", "/v1/search/public", "${post}header = \"X-Keenable-Title: hermes\"\ndata-raw = \"${curl_quote("{\"query\":$word,\"max_results\":$max}")}\"\n", q, ["results"], max, watch)?)
+        return show_hits(a.ask_search("api.keenable.ai", "/v1/search/public", "${post}header = \"X-Keenable-Title: hermes-blood\"\ndata-raw = \"${curl_quote("{\"query\":$word,\"max_results\":$max}")}\"\n", q, ["results"], max, watch)?)
     } catch { Failed { msg } => {
         if a.stop { fail Failed { msg } }
         a.live.tell("  ${a.ui.dim("${clean(msg)}; trying another service")}\n")
@@ -264,12 +264,12 @@ fn Agent.chosen_search(mut a: Agent, chosen: Vec<str>, q: str, max: u64, post: s
     let name = chosen[0].clone()
     if name == "xai" || name == "openai" {
         let host = if name == "xai" { "api.x.ai" } else { "api.openai.com" }
-        let .Some(p) = a.providers.find({ p => host_of(p.base_url) == host }) else { fail Failed { msg: "web_search is set to $name, which isn't a saved provider: hermes setup" } }
+        let .Some(p) = a.providers.find({ p => host_of(p.base_url) == host }) else { fail Failed { msg: "web_search is set to $name, which isn't a saved provider: hermes-blood setup" } }
         a.mark_sent("web_search", "$q (at $host)")
         return untrusted("Search results, as a model at $host summed them up", a.ask_searcher(Fallback { provider: p.name.clone(), model: if chosen.len() > 1 { chosen[1].clone() } else { p.model.clone() } }, q, "{\"type\":\"web_search\"}", watch)?)
     }
     if name == "searxng" {
-        if chosen.len() < 2 { fail Failed { msg: "searxng needs its address: hermes config set search \"searxng http://localhost:8888\"" } }
+        if chosen.len() < 2 { fail Failed { msg: "searxng needs its address: hermes-blood config set search \"searxng http://localhost:8888\"" } }
         let query: str = ""
         std.url.encode_component(mut query, q)
         return show_hits(a.ask_search(chosen[1].trim_matches("/"), "/search?format=json&q=$query", "", q, ["results"], max, watch)?)

@@ -82,8 +82,8 @@ test "options of a job change it, and silence is known" {
 
 test "the task for Windows is valid XML around any path" {
     provide { std.sys.Host } {
-        let x = task_xml("C:\\a&b\\hermes.exe", "C:\\it's <x>")
-        assert x.contains("&quot;C:\\a&amp;b\\hermes.exe&quot; cron tick &quot;C:\\it's &lt;x&gt;&quot;")
+        let x = task_xml("C:\\a&b\\hermes-blood.exe", "C:\\it's <x>")
+        assert x.contains("&quot;C:\\a&amp;b\\hermes-blood.exe&quot; cron tick &quot;C:\\it's &lt;x&gt;&quot;")
         let doc = std.json.Doc.parse(CRON_TOOL)?
         assert !doc.is_empty()
     }

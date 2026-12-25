@@ -69,7 +69,7 @@ fn Live.palette_rows(l: Live, w: u64, high: u64) -> Vec<str> {
     let longest = std.num.max(std.text.str_width(hint), 46)
     for s in labels { longest = std.num.max(longest, std.text.str_width(s)) }
     let inner = std.num.min(std.num.min(longest + 4, 88), std.num.max(24, std.num.max(w, 6) - 5))
-    let (quiet, picked) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(BAR_STRONG), 38)}")
+    let (quiet, picked) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(ACCENT), 38)}")
     let room = if high > 9 { high - 6 } else { 3 }
     // The picked one is the last that shows, once the list has to scroll.
     let rows: Vec<(str, str)> = []
@@ -83,7 +83,7 @@ fn Live.palette_rows(l: Live, w: u64, high: u64) -> Vec<str> {
     let out: Vec<(str, str)> = [("", ""), ("$ITALIC$quiet", hint), ("", "")]
     for i in from..std.num.min(rows.len(), from + room) { out.push(rows[i].clone()) }
     out.push(("", ""))
-    panel_rows(ui, "⚙ Command Palette", out, inner)
+    panel_rows(ui, "Commands", out, inner)
 }
 
 // ---- the transcript

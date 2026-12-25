@@ -1,10 +1,10 @@
-/// `hermes skills`: adds skills from those that come with hermes, from a folder, or from GitHub.
+/// `hermes-blood skills`: adds skills from those that come with hermes-blood, from a folder, or from GitHub.
 namespace hermes
 
 const MAX_SKILL_FILES: u64 = 500
 const MAX_SKILL_BYTES: u64 = 20_000_000
 
-/// The ones next to hermes.exe, in `skills` or `optional-skills`. They count only once installed, so the model isn't
+/// The ones next to hermes-blood.exe, in `skills` or `optional-skills`. They count only once installed, so the model isn't
 /// told of dozens nobody uses. Those made for other systems are left out.
 fn shipped_skills(folder: str) -> Vec<Skill> needs { ConsoleInput, std.sys.Fs } {
     let out: Vec<Skill> = []
@@ -22,18 +22,18 @@ pub fn skills_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
     if w.is_empty() || w.len() == 1 && w[0] == "list" {
         for s in have { ui.tell("${clean(s.name)}  ${ui.dim(clean(s.description))}\n") }
         let more = [s.clone() for s in shipped_skills("skills") if skill_dir(home, s.name).is_empty()]
-        if !more.is_empty() { ui.tell("${ui.red("not installed")} ${ui.dim("add with: hermes skills install NAME, or all")}\n") }
+        if !more.is_empty() { ui.tell("${ui.red("not installed")} ${ui.dim("add with: hermes-blood skills install NAME, or all")}\n") }
         for s in more { ui.tell("${s.name}  ${ui.dim(s.description)}\n") }
-        ui.tell("${ui.dim("${shipped_skills("optional-skills").len()} more for special purposes: hermes skills browse [WORD]")}\n")
+        ui.tell("${ui.dim("${shipped_skills("optional-skills").len()} more for special purposes: hermes-blood skills browse [WORD]")}\n")
         return
     }
     if w[0] == "browse" || w[0] == "search" {
         let word = if w.len() > 1 { std.text.ascii_lower_str(w[1]) } else { "" }
         for s in shipped_skills("optional-skills") { if std.text.ascii_lower_str("${s.category} ${s.name} ${s.description}").contains(word) { ui.tell("${s.name}  ${ui.dim("${s.category}: ${s.description}")}\n") } }
-        ui.tell("${ui.dim("add with: hermes skills install NAME")}\n")
+        ui.tell("${ui.dim("add with: hermes-blood skills install NAME")}\n")
         return
     }
-    if w.len() != 2 || (w[0] != "install" && w[0] != "remove") { fail Failed { msg: "use hermes skills, hermes skills browse [WORD], hermes skills install NAME, all, FOLDER or OWNER/REPO/FOLDER, or hermes skills remove NAME" } }
+    if w.len() != 2 || (w[0] != "install" && w[0] != "remove") { fail Failed { msg: "use hermes-blood skills, hermes-blood skills browse [WORD], hermes-blood skills install NAME, all, FOLDER or OWNER/REPO/FOLDER, or hermes-blood skills remove NAME" } }
     if w[0] == "remove" {
         let dir = skill_dir(home, w[1])
         if dir.is_empty() { fail Failed { msg: "there's no skill '${w[1]}'" } }
@@ -76,7 +76,7 @@ pub fn github_place(text: str) -> (str, str, str) fails { Failed } {
         let plain = std.text.skip_bytes(p, 0) { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' }
         if p.is_empty() || p.starts_with("-") || p.starts_with(".") || plain != p.len() { bad = true }
     }
-    if bad { fail Failed { msg: "'$text' is no skill that comes with hermes, no folder with a SKILL.md and no place on GitHub such as OWNER/REPO/FOLDER" } }
+    if bad { fail Failed { msg: "'$text' is no skill that comes with hermes-blood, no folder with a SKILL.md and no place on GitHub such as OWNER/REPO/FOLDER" } }
     let tree = parts.len() > 3 && (parts[2] == "tree" || parts[2] == "blob")
     let from: u64 = if tree { 4 } else { 2 }
     let folder = [parts[i].clone() for i in from..parts.len() if parts[i] != "SKILL.md"]
@@ -121,13 +121,13 @@ fn add_skill(ui: Ui, home: str, dir: str, origin: str, watch: std.sys.SignalWatc
     let name = path_relative(path_parent(dir), dir)
     if !valid_skill_name(name) || dir.contains("\\skill-") && name.starts_with("skill-") { name = front_field(text, "name") }
     if !valid_skill_name(name) { fail Failed { msg: "'$name' isn't a skill name (lowercase letters, digits, - and _)" } }
-    if !skill_dir(home, name).is_empty() { fail Failed { msg: "a skill '$name' is installed already. Remove it first: hermes skills remove $name" } }
+    if !skill_dir(home, name).is_empty() { fail Failed { msg: "a skill '$name' is installed already. Remove it first: hermes-blood skills remove $name" } }
     let files = skill_files(dir)?
     ui.tell("${ui.white(name)}  ${reveal(one_line(front_field(text, "description"), 300))}\n${ui.dim("from ${reveal(if origin.is_empty() { dir } else { origin })}")}\n")
     for f in files { ui.tell("  ${reveal(f)}\n") }
     for f in files {
         let t = read_if_exists(path_join(dir, f)) ?? ""
-        if is_threat(t) || looks_like_injection(t) { ui.tell("${ui.red("careful:")} ${reveal(f)} has hidden characters or text that tries to override hermes's instructions\n") }
+        if is_threat(t) || looks_like_injection(t) { ui.tell("${ui.red("careful:")} ${reveal(f)} has hidden characters or text that tries to override hermes-blood's instructions\n") }
     }
     yes_or_fail(ui, "A skill tells the model what to do, and may bring programs. Install it?", watch)?
     copy_skill(dir, path_join(skills_dir(home), name))?

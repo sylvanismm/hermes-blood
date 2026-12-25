@@ -1,4 +1,4 @@
-/// The servers hermes can talk to: the built-in names, the saved keys, and what to do when one fails.
+/// The servers hermes-blood can talk to: the built-in names, the saved keys, and what to do when one fails.
 namespace hermes
 
 /// Base URLs from the original Hermes, for the services that take an API key. The first ones are on
@@ -89,7 +89,7 @@ pub fn Provider.active_key(p: Provider) -> str needs { std.sys.Env } {
 pub fn load_providers(home: str, mut cfg: Config) -> Vec<Provider> needs { std.sys.Fs } fails { Failed } {
     let text = read_if_exists(keys_path(home))?
     // The error must not quote the file: it holds keys.
-    let list = if text.is_empty() { [] } else { try { std.json.decode<Vec<Provider>>(text)? } catch { std.json.Bad { .. } => fail Failed { msg: "${keys_path(home)} is damaged. Fix or delete it, then run: hermes setup" } } }
+    let list = if text.is_empty() { [] } else { try { std.json.decode<Vec<Provider>>(text)? } catch { std.json.Bad { .. } => fail Failed { msg: "${keys_path(home)} is damaged. Fix or delete it, then run: hermes-blood setup" } } }
     if cfg.provider.is_empty() {
         if cfg.base_url.is_empty() { return list }
         cfg.provider = name_for(cfg.base_url)
@@ -138,10 +138,10 @@ pub fn pick_model(home: str, words: Vec<str>) -> Provider needs { std.sys.Fs } f
     let next = find_provider(list, words[0])
     if next is .Some(p) && words.len() == 1 { model = p.model.clone() }
     if next is .None {
-        if words.len() > 1 { fail Failed { msg: "there's no saved provider '${words[0]}'. Add it with: hermes setup" } }
+        if words.len() > 1 { fail Failed { msg: "there's no saved provider '${words[0]}'. Add it with: hermes-blood setup" } }
         next = find_provider(list, cfg.provider)
     }
-    let .Some(p) = next else { fail Failed { msg: "the current provider isn't saved. Run: hermes setup" } }
+    let .Some(p) = next else { fail Failed { msg: "the current provider isn't saved. Run: hermes-blood setup" } }
     if words.len() > 2 || model.is_empty() { fail Failed { msg: "use /model MODEL, /model PROVIDER or /model PROVIDER MODEL" } }
     // shortcut: a new model keeps this provider's context size. Ask /models here if that causes trouble.
     p.model = model
@@ -172,7 +172,7 @@ pub fn Agent.fall_back(mut a: Agent, why: str) -> bool needs { std.sys.Stdio, st
         let next = a.cfg.fallbacks[a.fell].clone()
         a.fell += 1
         let .Some(p) = find_provider(a.providers, next.provider) else {
-            say_error(a.ui, "the fallback '${next.provider}' isn't a saved provider. Add it with: hermes setup")
+            say_error(a.ui, "the fallback '${next.provider}' isn't a saved provider. Add it with: hermes-blood setup")
             continue
         }
         if a.main is .None { a.main = .Some((a.cfg.clone(), a.key.clone())) }
@@ -222,7 +222,7 @@ pub fn ask_body(cfg: Config, system: str, msgs: Vec<Msg>, tools: str) -> str {
     let sent = messages_for(cfg, msgs)
     let claude = is_claude_api(cfg.base_url)
     let voice = personalities(cfg).get(cfg.personality) ?? ""
-    // One-off questions are hermes's own, and need no voice.
+    // One-off questions are hermes-blood's own, and need no voice.
     let full = if voice.is_empty() || tools.is_empty() { system.clone() } else { "$system\n\nThe tone the user picked for your replies, which changes nothing else: $voice" }
     let body = if claude { claude_body(cfg, full, sent, tools) } else if speaks_responses(cfg.base_url) { responses_body(cfg, full, sent, tools) } else { request_body(cfg.model, full, sent, tools) }
     // Anthropic's fast mode is by invitation, so only OpenAI's way of asking is used.

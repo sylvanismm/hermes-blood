@@ -1,16 +1,16 @@
 /// Sends the results of scheduled jobs to a chat app: a Discord or Slack webhook, or a Telegram bot.
-/// This part only sends. phone.blood listens, and only when `hermes gateway run` is on.
+/// This part only sends. phone.blood listens, and only when `hermes-blood gateway run` is on.
 namespace hermes
 
 @derive(std.Json)
 pub struct Gateway {
     /// "Discord", "Slack", "Teams" and "Google Chat" are webhooks; the others are in platforms.blood.
     pub kind: str
-    /// The webhook's address or the bot's token. Whoever has it can post as hermes.
+    /// The webhook's address or the bot's token. Whoever has it can post as hermes-blood.
     pub secret: str
     /// The chat to write to.
     pub chat: str = ""
-    /// The app's server, or what else it calls the place, and who may command hermes there.
+    /// The app's server, or what else it calls the place, and who may command hermes-blood there.
     pub url: str = ""
     pub user: str = ""
 }
@@ -37,7 +37,7 @@ pub fn load_gateway(home: str) -> Option<Gateway> needs { std.sys.Fs } fails { F
     let text = read_if_exists(gateway_path(home))?
     if text.is_empty() { return .None }
     // The error must not quote the file: it holds the secret.
-    try { .Some(std.json.decode<Gateway>(text)?) } catch { std.json.Bad { .. } => fail Failed { msg: "${gateway_path(home)} is damaged. Run: hermes gateway" } }
+    try { .Some(std.json.decode<Gateway>(text)?) } catch { std.json.Bad { .. } => fail Failed { msg: "${gateway_path(home)} is damaged. Run: hermes-blood gateway" } }
 }
 
 /// Which app a webhook address or token belongs to, or "" when it's neither.
@@ -74,7 +74,7 @@ pub fn message_parts(text: str, max: u64) -> Vec<str> {
     let out: Vec<str> = []
     let rest = text.trim()
     while !rest.is_empty() {
-        if out.len() == MAX_MESSAGES { out.push("[the rest is too long to send. hermes cron show has all of it]"); break }
+        if out.len() == MAX_MESSAGES { out.push("[the rest is too long to send. hermes-blood cron show has all of it]"); break }
         let end = rest.floor_char_boundary(std.num.min(max, rest.len()))
         if end < rest.len() {
             let line = rest[0..end].rfind("\n") ?? 0
@@ -110,14 +110,14 @@ pub fn Gateway.send(g: Gateway, text: str, watch: std.sys.SignalWatcher)
     // Telegram takes 4096 UTF-16 units and Discord 2000 characters. Bytes are never fewer than either.
     for part in message_parts(clean(text), g.room()) {
         n += 1
-        let (url, more) = app_post(g, part, "hermes-${std.sys.Clock.now()}-$n")
+        let (url, more) = app_post(g, part, "hermes-blood-${std.sys.Clock.now()}-$n")
         let said = g.call(url, "retry = 2\nretry-max-time = 8\n$more", watch)?
         // Slack says no with a yes.
         if g.kind == "Slack bot" && !said.contains("\"ok\":true") { fail Failed { msg: "Slack said: ${one_line(g.hide(said), 200)}" } }
     }
 }
 
-/// `hermes gateway` and `hermes gateway off`.
+/// `hermes-blood gateway` and `hermes-blood gateway off`.
 pub fn gateway_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
     if w.len() == 1 && w[0] == "off" {
@@ -126,11 +126,11 @@ pub fn gateway_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatc
         return
     }
     if w.len() >= 2 && w[0] == "set" { setup_app(ui, home, std.text.join([w[i].clone() for i in 1..w.len()], " "), watch)?; return }
-    if !w.is_empty() { fail Failed { msg: "use hermes gateway, hermes gateway set APP, hermes gateway run or hermes gateway off" } }
+    if !w.is_empty() { fail Failed { msg: "use hermes-blood gateway, hermes-blood gateway set APP, hermes-blood gateway run or hermes-blood gateway off" } }
     let old = load_gateway(home) ?? .None
     ui.tell(if old is .Some(g) { "Results of scheduled jobs go to ${clean(g.kind)}.\n" } else { "Results of scheduled jobs are only saved here.\n" })
     if !std.sys.Stdio.is_tty(0) || !is_seen() { return }
-    ui.tell("${ui.dim("To send them to a chat app, paste a webhook address of Discord, Slack, Teams or Google Chat, or the token of a Telegram bot from @BotFather.\nFor another app: hermes gateway set APP, with ${std.text.join([a.0.clone() for a in APPS], ", ")}.\nEmpty changes nothing. It isn't shown while you paste.")}\n")
+    ui.tell("${ui.dim("To send them to a chat app, paste a webhook address of Discord, Slack, Teams or Google Chat, or the token of a Telegram bot from @BotFather.\nFor another app: hermes-blood gateway set APP, with ${std.text.join([a.0.clone() for a in APPS], ", ")}.\nEmpty changes nothing. It isn't shown while you paste.")}\n")
     let secret = ask_hidden("address or token: ")?.trim()
     say("\n")
     if secret.is_empty() { return }
@@ -150,7 +150,7 @@ pub fn gateway_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatc
         if !(input.line(watch) is .Text { s } && std.text.ascii_lower_str(s) == "y") { ui.tell("nothing saved\n"); return }
         g.chat = "${c.id}"
     }
-    g.send("hermes is connected. Results of scheduled jobs will come here.", watch)?
+    g.send("hermes-blood is connected. Results of scheduled jobs will come here.", watch)?
     save(gateway_path(home), std.json.encode(g))?
-    ui.tell("${ui.dim("sent a test message to ${g.kind}. Saved in ${gateway_path(home)} as plain text; hermes gateway off removes it")}\n")
+    ui.tell("${ui.dim("sent a test message to ${g.kind}. Saved in ${gateway_path(home)} as plain text; hermes-blood gateway off removes it")}\n")
 }

@@ -1,4 +1,4 @@
-/// delegate_task: subagents, each a hermes.exe of its own with a fresh chat, that send back only their final answer.
+/// delegate_task: subagents, each a hermes-blood.exe of its own with a fresh chat, that send back only their final answer.
 namespace hermes
 
 @derive(std.Json)
@@ -37,7 +37,7 @@ fn Worker.read(mut w: Worker, mark: str, of: u64, mut live: Live) needs { std.sy
         else if !l.starts_with(mark) {
             if l.starts_with("• ") {
                 let step = std.text.splitn(clean(one_line(l, 200)), " ", 3)
-                if live.ui.color { live.tell("   ${if of > 1 { "[${w.n}/$of] " } else { "" }}├─ ${tool_word(step[1]).0} ${step[1]}${if step.len() > 2 && !step[2].is_empty() { "  \"${clip(step[2], 60)}\"" } else { "" }}\n") } else { say("  ${one_line("${w.n} ${clean(l)}", 110)}\n") }
+                if live.ui.color { live.tell("   ${if of > 1 { "[${w.n}/$of] " } else { "" }}• ${tool_word(step[1])}${if step.len() > 2 && !step[2].is_empty() { " ${clip(step[2], 60)}" } else { "" }}\n") } else { say("  ${one_line("${w.n} ${clean(l)}", 110)}\n") }
             }
             if !l.trim().is_empty() { w.last = l }
         }
@@ -105,13 +105,13 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
     out.trim()
 }
 
-/// The path of the running hermes.exe. Its name alone could find another program.
+/// The path of the running hermes-blood.exe. Its name alone could find another program.
 fn own_exe() -> str needs { ConsoleInput } fails { Failed } {
     let buf: Vec<u16> = [0u16 for _ in 0..32768]
     let n = ConsoleInput.module_file(0, mut buf)
     let units = [buf[i] for i in 0..n.to_u64()]
     let path = std.sys.utf16_to_utf8(units) ?? ""
-    if path.is_empty() { fail Failed { msg: "couldn't find hermes.exe" } }
+    if path.is_empty() { fail Failed { msg: "couldn't find hermes-blood.exe" } }
     path
 }
 

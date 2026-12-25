@@ -1,4 +1,4 @@
-/// execute_code: a Python script that can call hermes's tools, so many steps cost the model one reply.
+/// execute_code: a Python script that can call hermes-blood's tools, so many steps cost the model one reply.
 namespace hermes
 
 @derive(std.Json)
@@ -26,7 +26,7 @@ def _tools(mark):
             sys.stdout.flush()
             os.write(1, ('\\n' + mark + json.dumps({'tool': tool, 'args': json.dumps(args)}) + '\\n').encode())
             line = answers.readline()
-        if not line: raise RuntimeError('hermes is gone')
+        if not line: raise RuntimeError('hermes-blood is gone')
         text = json.loads(line)
         if text.startswith('error: '): raise RuntimeError(text[7:])
         return text

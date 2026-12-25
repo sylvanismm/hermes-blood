@@ -43,7 +43,7 @@ fn Agent.ask_once(mut a: Agent, system: str, text: str, watch: std.sys.SignalWat
 pub fn Agent.btw(mut a: Agent, question: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Failed } {
     if question.is_empty() { fail Failed { msg: "use /btw QUESTION" } }
     let text = "The chat so far:\n${squeeze(transcript(a.msgs), a.cfg.context_tokens * 2)}\n\nA side question from the user. Answer it from the chat and what you know, in plain text:\n$question"
-    a.ui.tell("${clean(a.ask_once("You answer side questions about a chat between a user and Hermes, an assistant in the terminal.", text, watch)?)}\n")
+    a.ui.tell("${clean(a.ask_once("You answer side questions about a chat between a user and Hermes Blood, an assistant in the terminal.", text, watch)?)}\n")
 }
 
 /// /moa: other models answer first, and the chat's own model answers with their advice at hand.
@@ -221,7 +221,7 @@ pub fn Agent.show_tools(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Std
 /// /yolo: yes to everything that an "always" answer could cover, for this chat only.
 pub fn Agent.toggle_yolo(mut a: Agent) needs { std.sys.Stdio } {
     a.yolo = !a.yolo
-    a.ui.tell("${if a.yolo { a.ui.red("yolo: commands, sites and files are used without asking in this chat. Secrets, .git, hermes's own folder, scheduled jobs and commands that could wreck the PC still ask. /yolo again turns it off") } else { a.ui.dim("asking again") }}\n")
+    a.ui.tell("${if a.yolo { a.ui.red("yolo: commands, sites and files are used without asking in this chat. Secrets, .git, hermes-blood's own folder, scheduled jobs and commands that could wreck the PC still ask. /yolo again turns it off") } else { a.ui.dim("asking again") }}\n")
 }
 
 /// Commands that ask even with /yolo: they take the PC or a whole drive down, or hide what they do.
@@ -262,7 +262,7 @@ fn output_of(cmd: std.sys.Command, input: str, limit: u64, watch: std.sys.Signal
     }
 }
 
-/// A PowerShell script of hermes's own. Anything from outside goes in through `input` or `env`, never the script.
+/// A PowerShell script of hermes-blood's own. Anything from outside goes in through `input` or `env`, never the script.
 pub fn powershell(script: str, env: Vec<str>, input: str, limit: u64, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     output_of(own_script(script, env), input, limit, watch)?
@@ -328,15 +328,15 @@ pub fn Agent.edit_prompt(a: Agent, start: str, watch: std.sys.SignalWatcher) -> 
     text
 }
 
-/// `hermes doctor`: whether everything hermes leans on is there.
+/// `hermes-blood doctor`: whether everything hermes-blood leans on is there.
 pub fn doctor(ui: Ui, home: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     let good = true
     let tell = "  "
-    ui.tell("hermes ${VERSION}, data in $home\n")
+    ui.tell("hermes-blood ${VERSION}, data in $home\n")
     let checks: Vec<(str, Result<str, Failed>)> = [
         ("settings", try check_settings(home)), ("model server", try check_server(home, watch)), ("curl", try first_line(system32("curl.exe"), ["--version"], watch)),
-        ("git", try first_line("git", ["--version"], watch)), ("scheduled jobs", .Ok(if cron_is_on(home, watch) { "on" } else { "off. Turn on with: hermes cron on" })),
+        ("git", try first_line("git", ["--version"], watch)), ("scheduled jobs", .Ok(if cron_is_on(home, watch) { "on" } else { "off. Turn on with: hermes-blood cron on" })),
         ("chat app", try check_gateway(home))
     ]
     for (what, r) in checks {
@@ -350,7 +350,7 @@ pub fn doctor(ui: Ui, home: str, watch: std.sys.SignalWatcher) -> bool
 
 fn check_settings(home: str) -> str needs { std.sys.Fs } fails { Failed } {
     let c = load_config(home)?
-    if c.model.is_empty() { fail Failed { msg: "not set up yet. Run: hermes setup" } }
+    if c.model.is_empty() { fail Failed { msg: "not set up yet. Run: hermes-blood setup" } }
     let _ = load_providers(home, mut c)?
     "${c.model} at ${c.provider}"
 }
@@ -364,7 +364,7 @@ fn check_server(home: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.
 }
 
 fn check_gateway(home: str) -> str needs { std.sys.Fs } fails { Failed } {
-    if load_gateway(home)? is .Some(g) { "results go to ${g.kind}" } else { "none. Add one with: hermes gateway" }
+    if load_gateway(home)? is .Some(g) { "results go to ${g.kind}" } else { "none. Add one with: hermes-blood gateway" }
 }
 
 fn first_line(program: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
