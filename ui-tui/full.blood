@@ -54,9 +54,9 @@ const WHEEL_DOWN: u32 = 0x1001
 const CAUGHT: str = "\u{1}hermes-blood\u{2}"
 /// Stands in the file when the window has to be drawn anew.
 const REDRAW: str = "\u{3}"
-const HOTKEYS: [(str, str); 18] = [
+const HOTKEYS: [(str, str); 22] = [
     ("Ctrl+C", "clear draft / interrupt / exit"), ("Ctrl+D", "exit"), ("Ctrl+G", "open the draft in an editor"), ("Ctrl+L", "redraw / repaint"), ("Alt+V / /paste", "ask about the clipboard image"),
-    ("Esc Esc", "discard draft (recall with ↑)"), ("Esc Esc", "empty composer, idle: Esc then Esc browses earlier prompts to edit (/rewind)"), ("Tab", "apply completion / queue while busy"), ("↑/↓", "completions / history"), ("Ctrl+P", "command palette"),
+    ("Esc Esc", "discard draft (recall with ↑)"), ("Esc Esc", "empty composer, idle: Esc then Esc browses earlier prompts to edit (/rewind)"), ("Tab", "apply completion / queue while busy"), ("↑/↓", "completions / history"), ("Ctrl+R", "search what was typed before"), ("Ctrl+Z", "undo typing"), ("Ctrl+T", "fold the plan"), ("↓ while agents run", "look at one: Enter its log, x x stops it"), ("Ctrl+P", "command palette"),
     ("PgUp/PgDn, wheel", "scroll the chat (Ctrl+Home/End: all the way)"), ("Ctrl+A/E", "home / end of line"), ("Ctrl+W", "delete word"), ("Ctrl+U/K", "kill to line start / end"), ("Ctrl+←/→", "jump word"), ("Home/End", "start / end of line"), ("Shift+Enter / Alt+Enter", "insert newline"), ("!<cmd>", "run a shell command (e.g. !ls, !git status)")
 ]
 
@@ -282,6 +282,15 @@ pub fn Live.full_page(mut l: Live, title: str) needs { ConsoleInput } {
     l.full.page = lines
     l.full.name = title.clone()
     l.full.at = 0
+}
+
+/// Whether /diff is the page over the chat.
+fn Live.shows_diff(l: Live) -> bool { l.full.on && !l.full.page.is_empty() && l.full.name == "Diff" }
+
+/// The last command, as it was typed.
+fn Live.last_slash(l: Live) -> str {
+    let all = [b.text.clone() for b in l.full.blocks if b.kind == "slash"]
+    if all.is_empty() { "" } else { all[all.len() - 1].clone() }
 }
 
 /// Without the empty ones at both ends.
@@ -602,7 +611,7 @@ fn Live.full_pages(mut l: Live, w: u64, h: u64) -> Vec<str> {
     for i in l.full.at..to { rows.push("  ${all[i]}") }
     rows.push("")
     let hint = if to < all.len() { "↑↓/jk line · Enter/Space/PgDn page · b/PgUp back · g/G top/bottom · Esc/q close ($to/${all.len()})" } else { "end · ↑↓/jk · b/PgUp back · g top · Esc/q close (${all.len()} lines)" }
-    rows.push("  ${ui.ink(BANNER_DIM, hint)}")
+    rows.push("  ${ui.ink(BANNER_DIM, "${if l.shows_diff() { "s staged or all · r again · " } else { "" }}$hint")}")
     rows.push("")
     boxed(ui, color_code(ui.hue(PANEL_EDGE), 38), rows, w)
 }
@@ -635,9 +644,10 @@ fn Live.full_foot(l: Live, now: u64, w: u64, h: u64, first: str) -> (Vec<str>, O
     let quiet = color_code(ui.hue(BANNER_DIM), 38)
     let out: Vec<str> = [""]
     // A question for a yes takes the place of the line.
-    let writes = l.full.marked == 0 && (l.asks.is_empty() || l.asks == "✎")
+    let writes = l.full.marked == 0 && (l.asks.is_empty() || l.asks == "✎" || l.asks == FILTER)
     let high = std.num.max(h, 8) - 6
-    let above = [l.above[i].clone() for i in l.above.len() - std.num.min(l.above.len(), high)..l.above.len()]
+    let above = if l.full.marked > 0 { [] } else { l.side_rows(w, std.num.min(high - std.num.min(l.above.len(), high), h / 2)) }
+    for i in l.above.len() - std.num.min(l.above.len(), high)..l.above.len() { above.push(l.above[i].clone()) }
     for r in above { if !l.finding { out.push(" ${cut_row(r, w)}") } }
     if !above.is_empty() && !l.finding { out.push("") }
     if !l.later.is_empty() && l.busy {
@@ -657,7 +667,7 @@ fn Live.full_foot(l: Live, now: u64, w: u64, h: u64, first: str) -> (Vec<str>, O
     let (lines, r, c) = lay_out(l.text, l.at, 0, room)
     let from = if r + 1 > TYPE_ROWS { r + 1 - TYPE_ROWS } else { 0 }
     let to = std.num.min(lines.len(), from + TYPE_ROWS)
-    let hint = if !l.text.is_empty() { "" } else if !l.asks.is_empty() { "type your answer here and press Enter" } else if l.busy { "Ctrl+C to interrupt…" } else if !l.guess.is_empty() { "${l.guess}  Tab" } else if l.has_past { "" } else { l.idea.clone() }
+    let hint = if !l.text.is_empty() || l.asks == FILTER { "" } else if !l.asks.is_empty() { "type your answer here and press Enter" } else if l.busy { "Ctrl+C to interrupt…" } else if !l.guess.is_empty() { "${l.guess}  Tab" } else if l.has_past { "" } else { l.idea.clone() }
     let row = out.len() + r - from
     let line = out.len()
     for i in from..to {
@@ -745,7 +755,7 @@ fn Live.draw_full(mut l: Live) needs { std.sys.Clock, ConsoleInput } {
     for i in 0..rows.len() { if i >= l.full.was.len() || l.full.was[i] != rows[i] { out.push_str("\u{1b}[${i + 1};1H$RESET\u{1b}[2K${rows[i]}$RESET") } }
     let place = if cursor is .Some((r, c)) { "\u{1b}[${r + 1};${c + 1}H\u{1b}[?25h" } else { "\u{1b}[?25l" }
     let parts = [clean(one_line(p, 100)) for p in [l.facts.title.clone(), l.facts.model.clone(), l.facts.place.clone()] if !p.is_empty()]
-    let tab = "${if !l.asks.is_empty() { "⚠ " } else if l.busy { "… " } else { "" }}${std.text.join(parts, " · ")}"
+    let tab = "${if !l.asks.is_empty() && l.asks != FILTER { "⚠ " } else if l.busy { "… " } else { "" }}${std.text.join(parts, " · ")}"
     if tab != l.full.tab { out.push_str("\u{1b}]0;$tab\u{7}"); l.full.tab = tab }
     let text = out.finish()
     if text.is_empty() && place == l.seen { return }
@@ -755,19 +765,26 @@ fn Live.draw_full(mut l: Live) needs { std.sys.Clock, ConsoleInput } {
 }
 
 /// The box that asks for a yes.
-fn Live.full_ask(l: Live, what: str, about: str, choices: Vec<str>, picked: u64, w: u64, h: u64) -> (Vec<str>, bool) {
+fn Live.full_ask(l: Live, what: str, about: str, marks: Vec<str>, choices: Vec<str>, picked: u64, w: u64, h: u64) -> (Vec<str>, bool) {
     let ui = l.ui
     let rows: Vec<str> = [" ${ui.strong(WARN, "Approval needed")}"]
     let body = card_rows(what.trim_matches("\n"), w - 6, "")
     let notes = if about.trim().is_empty() { [] } else { card_rows(about, w - 6, "") }
+    let signs: Vec<str> = []
+    for m in marks { for r in card_rows(m, w - 6, "  ") { signs.push(if m.starts_with("▲") { ui.strong(WARN, r) } else { ui.ink(BANNER_DIM, r) }) } }
     // Its edges, title and hint, the blank rows around it and the status line take 10 rows.
-    let room = std.num.max(h, choices.len() + notes.len() + 11) - choices.len() - notes.len() - 10
+    let more = choices.len() + notes.len() + signs.len()
+    // In a low window the command itself matters more than what is said about it, which goes into the chat then.
+    let low = more + 11 > h && more > choices.len()
+    if low { notes = []; signs = if marks.is_empty() { [] } else { [ui.strong(WARN, SEE_ABOVE)] }; more = choices.len() + signs.len() }
+    let room = std.num.max(h, more + 11) - more - 10
     // All of it has to be seen before a yes: `approve` puts a longer one into the chat, which can be scrolled.
     for i in 0..std.num.min(body.len(), room) { rows.push("  ${ui.ink(BANNER_TEXT, if i + 1 == room && body.len() > room { "… all of it is in the chat above (PgUp)" } else { body[i].clone() })}") }
+    for r in signs { rows.push("  $r") }
     for r in notes { rows.push("  ${ui.ink(BANNER_DIM, r)}") }
     for i in 0..choices.len() { rows.push(" ${if i == picked { ui.paint("$BOLD${color_code(ui.own_hue(MENU_PICKED_BG), 48)}${color_code(ui.own_hue(BANNER_TEXT), 38)}", "▸ ${i + 1}. ${choices[i]}") } else { ui.ink(BANNER_DIM, "  ${i + 1}. ${choices[i]}") }}") }
     rows.push(" ${ui.ink(BANNER_DIM, "↑/↓ select · Enter confirm · 1-${choices.len()} quick pick · Esc/Ctrl+C deny")}")
-    (boxed(ui, color_code(ui.hue(WARN), 38), rows, w), body.len() > room)
+    (boxed(ui, color_code(ui.hue(WARN), 38), rows, w), low || body.len() > room)
 }
 
 /// The model's questions, with the choices of the one at hand.

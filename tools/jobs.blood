@@ -21,6 +21,10 @@ pub struct Job {
     sent: u64 = 0
     /// Whether the model knows it ended.
     told: bool = false
+    /// For the list of agents: its last output, also when that has been read, and when it began and ended.
+    tail: std.bytes.Bytes
+    since: u64 = 0
+    until: u64 = 0
 }
 
 /// Adds to `buf` and keeps only the newest bytes, at least `max` of them. True when something was dropped.
@@ -37,7 +41,7 @@ pub fn start_job(id: str, title: str, cmd: std.sys.Command) -> Job needs { std.s
     }
     let running = Vec.new_linear<std.sys.IoChild>()
     running.push_linear(move child)
-    Job { id: id.clone(), title: title.clone(), child: running, out: std.bytes.Bytes.new() }
+    Job { id: id.clone(), title: title.clone(), child: running, out: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new() }
 }
 
 /// Takes in what the program has written, and notices when it ends.
@@ -52,6 +56,7 @@ pub fn Job.pump(mut j: Job) needs { std.sys.Process } {
         let n = j.child[0].read_stdout_within(mut piece, if done is .Some(_) { 1_000_000_000 } else { 0 }) ?? 0
         if n == 0 { break }
         if push_newest(mut j.out, piece, JOB_OUTPUT) { j.lost = true }
+        let _ = push_newest(mut j.tail, piece, 4000)
     }
     if done is .Some(x) {
         j.ok = x is .Code { code: 0 }
@@ -120,11 +125,12 @@ pub fn drop_jobs(move jobs: Vec<Job>) needs { std.sys.Process } {
 }
 
 /// Starts a background job, with `input` as the first it reads, and returns its id.
-pub fn Jobs.start(s: Jobs, title: str, cmd: std.sys.Command, input: str) -> str needs { std.sys.Process } fails { Failed } {
+pub fn Jobs.start(s: Jobs, title: str, cmd: std.sys.Command, input: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Failed } {
     if input.len() > JOB_INPUT { fail Failed { msg: "that's too long for a background command. Put it into a file and run that" } }
     std.sync.Shared.with_mutex(s.raw) { mut l =>
         let id = "job${l.started + 1}"
         let j = start_job(id, title, cmd)?
+        j.since = std.sys.Clock.now()
         if !input.is_empty() { j.sent = input.len(); j.child[0].write_all(input) ?? () }
         l.jobs.push_linear(move j)
         l.started += 1
@@ -133,11 +139,12 @@ pub fn Jobs.start(s: Jobs, title: str, cmd: std.sys.Command, input: str) -> str 
 }
 
 /// A subagent as a job, with its task on the input. The model isn't told when it ends.
-pub fn Jobs.start_task(s: Jobs, title: str, cmd: std.sys.Command, input: str) -> str needs { std.sys.Process } fails { Failed } {
+pub fn Jobs.start_task(s: Jobs, title: str, cmd: std.sys.Command, input: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Failed } {
     if input.len() > JOB_INPUT { fail Failed { msg: "that's too long for a background task. Put it in a file and name that" } }
     std.sync.Shared.with_mutex(s.raw) { mut l =>
         let id = "job${l.started + 1}"
         let j = start_job(id, title, cmd)?
+        j.since = std.sys.Clock.now()
         // A failed write shows as an early end.
         j.child[0].write_all(input) ?? ()
         j.child[0].close_stdin()
@@ -178,6 +185,25 @@ pub fn Jobs.news(s: Jobs) -> Vec<str> {
 /// The id and title of each job that runs, telling nothing.
 pub fn Jobs.running(s: Jobs) -> Vec<(str, str)> {
     std.sync.Shared.with_mutex(s.raw) { mut l => [(l.jobs[i].id.clone(), l.jobs[i].title.clone()) for i in 0..l.jobs.len() if l.jobs[i].is_running()] }
+}
+
+/// Every job with its last output, for the list of agents.
+pub fn Jobs.crew(s: Jobs, now: u64) -> Vec<(Mate, str)> {
+    std.sync.Shared.with_mutex(s.raw) { mut l =>
+        let out: Vec<(Mate, str)> = []
+        for i in 0..l.jobs.len() {
+            let runs = l.jobs[i].is_running()
+            // The first look after the end stops its clock.
+            if !runs && l.jobs[i].until == 0 { l.jobs[i].until = now }
+            let j = l.jobs[i]
+            out.push((Mate { id: j.id.clone(), title: "${j.id}  ${one_line(j.title, 200)}", mark: if runs { "●" } else if j.ok { "✓" } else { "✗" }, took: ((if runs { now } else { j.until }) - j.since) / 1_000_000_000, doing: if runs { "" } else { j.end.clone() } }, std.text.from_utf8_lossy(j.tail)))
+        }
+        out
+    }
+}
+
+pub fn Jobs.stop(s: Jobs, id: str) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(s.raw) { mut l => for i in 0..l.jobs.len() { if l.jobs[i].id == id { l.jobs[i].stop("stopped") } } }
 }
 
 pub fn Jobs.list(s: Jobs) -> str {

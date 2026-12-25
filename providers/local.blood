@@ -1,0 +1,105 @@
+/// Models on this PC: which servers run here, and how much of a chat they really take.
+namespace hermes
+
+/// Where these programs answer when nobody changed it. All of them are in PROVIDERS.
+const LOCAL_SERVERS: [str; 4] = ["ollama", "lmstudio", "llamacpp", "vllm"]
+/// What Ollama's own guide advises for agents.
+const GOOD_WINDOW: u64 = 64000
+
+/// The servers that run on this PC, with their models.
+pub fn find_local(watch: std.sys.SignalWatcher) -> Vec<(str, Vec<str>)> needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } {
+    let jobs = Vec.new_linear<Job>()
+    // All at once: Windows needs a second to find out that nobody answers.
+    for name in LOCAL_SERVERS {
+        let cmd = std.sys.command(system32("curl.exe"))
+        cmd.args = ["-q", "-sS", "-f", "--connect-timeout", "1", "--max-time", "3", "${builtin_url(name)}/models"]
+        if (try start_job(name, "", cmd)) is .Ok(j) { jobs.push_linear(move j) }
+    }
+    let out: Vec<(str, Vec<str>)> = []
+    while true {
+        let busy = false
+        for i in 0..jobs.len() { jobs[i].pump(); if jobs[i].is_running() { busy = true } }
+        if !busy || !wait_tick(watch) { break }
+    }
+    for i in 0..jobs.len() {
+        // Something else may use the port: only a list of models counts.
+        if jobs[i].is_running() || !jobs[i].ok { continue }
+        let names = [m.0.clone() for m in read_models(jobs[i].take_output()) ?? []]
+        if !names.is_empty() { out.push((jobs[i].id.clone(), names)) }
+    }
+    drop_jobs(move jobs)
+    out
+}
+
+/// The answers to several requests to one server, "" for each that failed. A `body` makes it a POST.
+fn ask_near(base_url: str, key: str, asks: Vec<(str, str)>, limit: u64, watch: std.sys.SignalWatcher, on_wait: || -> bool) -> Vec<str>
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } {
+    if !check_url(base_url, key).is_empty() { return ["" for _ in asks] }
+    let root = near_root(base_url)
+    let parts = ["${curl_lines("$root${x.0}", base_url, key)}connect-timeout = 2\nmax-time = $limit\n${if x.1.is_empty() { "" } else { "data-raw = \"${curl_quote(x.1)}\"\n" }}" for x in asks]
+    let cmd = std.sys.command(system32("curl.exe"))
+    cmd.args = ["-q", "-sS", "-K", "-"]
+    let got = std.bytes.Bytes.new()
+    let _ = try run_watched(cmd, std.text.join(parts, "next\n"), limit + 5, watch) { bytes => if got.len() < 5_000_000 { got.push_bytes(bytes) }; on_wait() }
+    let pieces = "\n${std.text.from_utf8_lossy(got)}".split("\n:status ")
+    let out: Vec<str> = []
+    for i in 0..asks.len() {
+        // Each piece but the first begins with the status of the answer before it.
+        let ok = i + 1 < pieces.len() && pieces[i + 1].starts_with("2")
+        out.push(if !ok { "" } else if i == 0 { pieces[0].trim() } else { std.text.splitn(pieces[i], "\n", 2)[1].trim() })
+    }
+    out
+}
+
+/// The address without its version: these questions aren't part of OpenAI's API.
+fn near_root(base_url: str) -> str { let r = api_root(base_url); if r.ends_with("/v1") { r[0..r.len() - 3].clone() } else { r } }
+
+/// Whether this is Ollama, and the window in tokens that the server gives `model` now. 0: it doesn't say.
+pub fn window_in(model: str, ollama: str, llamacpp: str, lmstudio: str) -> (bool, u64) {
+    if (try std.json.Value.parse(ollama)) is .Ok(v) && v.get_view("models") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(m) && [field(m, "name"), field(m, "model")].any({ n => n == model || n == "$model:latest" }) { return (true, dig(m, ["context_length"]).as_u64() ?? 0) }
+        }
+        return (true, 0)
+    }
+    if (try std.json.Value.parse(llamacpp)) is .Ok(v) && dig(v, ["default_generation_settings", "n_ctx"]).as_u64() is .Some(n) { return (false, n) }
+    if (try std.json.Value.parse(lmstudio)) is .Ok(v) && v.get_view("data") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(m) && field(m, "id") == model { return (false, dig(m, ["loaded_context_length"]).as_u64() ?? 0) } }
+    }
+    (false, 0)
+}
+
+/// Asks a server nearby how large the window of `model` really is. 0 when it doesn't say.
+pub fn served_window(base_url: str, key: str, model: str, watch: std.sys.SignalWatcher, on_wait: || -> bool) -> u64
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } {
+    let got = ask_near(base_url, key, [("/api/ps", ""), ("/props", ""), ("/api/v0/models", "")], 3, watch, on_wait)
+    let (ollama, size) = window_in(model, got[0], got[1], got[2])
+    if !ollama || size > 0 { return size }
+    // Ollama only settles it when it loads the model, which the first message would make it do anyway.
+    let loaded = ask_near(base_url, key, [("/api/generate", "{\"model\":${std.json.encode(model)}}"), ("/api/ps", "")], 180, watch, on_wait)
+    window_in(model, loaded[1], "", "").1
+}
+
+/// What to tell someone whose server takes less than hermes-blood needs.
+pub fn small_window(base_url: str, model: str, size: u64) -> str {
+    let how = if host_of(base_url).ends_with(":11434") { "Set the context length to ${thousands(GOOD_WINDOW)} in Ollama's settings, or start it with OLLAMA_CONTEXT_LENGTH=$GOOD_WINDOW" } else { "Start the server with a larger one, such as -c $GOOD_WINDOW for llama.cpp" }
+    "${clean(model)} has a window of only ${thousands(size)} tokens there, and what doesn't fit may be cut off without a word. $how"
+}
+
+/// Before the first message to a model nearby: takes the window it really has, and warns if that's too small.
+fn Agent.size_near(mut a: Agent, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let who = writer_id(a.cfg)
+    if a.sized == who || !is_near(a.cfg.base_url) || is_claude_api(a.cfg.base_url) { return }
+    a.sized = who
+    a.live.doing = "Asking the server how much it takes"
+    let (c, key) = (a.cfg.clone(), a.key.clone())
+    let size = served_window(c.base_url, key, c.model, watch) { if a.live.tick(watch) { a.stop = true }; a.stop }
+    a.live.wipe()
+    a.live.doing = ""
+    if size == 0 || size >= a.cfg.context_tokens { return }
+    a.cfg.context_tokens = size
+    // Chats are summarized at half of the window.
+    let need = a.used_tokens() * 2
+    if size < need { a.live.pay(); say_error(a.ui, "${small_window(a.cfg.base_url, a.cfg.model, size)}. hermes-blood's instructions and this chat take about ${thousands(need / 2)}; /tools off NAME makes them shorter") }
+    else { a.live.tell("${a.ui.dim("${clean(a.cfg.model)} has a window of ${thousands(size)} tokens there, so that is what's used")}\n") }
+}

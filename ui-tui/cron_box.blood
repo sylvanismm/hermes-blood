@@ -65,6 +65,8 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
     a.wear_pet(watch)
     while got is .None {
         a.hear_asides()
+        for id in std.mem.replace(mut a.live.ends, []) { a.stop_job(id, watch) }
+        if a.live.crew_at > 0 { a.live.crew = a.crew_now(); if a.live.crew.is_empty() { a.live.leave_crew() } }
         let clock = std.sys.Clock.now()
         if looked == 0 || clock - looked > 1_000_000_000 {
             looked = clock
@@ -82,6 +84,7 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
             match act {
                 .Send { s } => if got is .None { if (a.live.editing == 0 || a.send_edit(s)) && !s.is_empty() { got = .Some(.Text { s: s.clone() }) } } else if !s.is_empty() { a.queue.push(s.clone()) }
                 .Leave => got = .Some(.End)
+                .Find => a.live.find_past(watch)
                 .Back => try { a.go_back(watch)? } catch { Failed { msg } => say_error(a.ui, msg) }
                 _ => {}
             }
@@ -89,6 +92,7 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
         if got is .None { a.live.draw(); std.sys.Clock.sleep(std.time.millis(30)) }
     }
     a.live.above = []
+    a.live.leave_crew()
     a.live.wipe()
     if !a.live.guess.is_empty() { a.live.untaken = if got is .Some(.Text { s }) && s.starts_with(a.live.guess) { 0 } else { a.live.untaken + 1 } }
     a.drop_guess()

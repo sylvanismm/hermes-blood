@@ -33,10 +33,13 @@ The screen is kept quiet: white and grey text with one red, a line per tool call
 - Type `/` for a menu of commands and `@` for files. Up and down bring back earlier messages, and the right arrow takes the grey suggestion.
 - You can type during a reply. Enter stops it and goes on with your line, Tab sends the line afterwards. `/busy` changes what Enter does.
 - Ctrl+C stops a reply, clears what is typed, and leaves when there's nothing of either.
-- Ctrl+P finds a command or skill by a part of its name.
+- Ctrl+P finds a command or skill by a part of its name, and Ctrl+R a message you typed before. Ctrl+Z takes typing back. A long paste stands in the line as `[Pasted #1: 40 lines]` and is sent in full.
 - Esc twice drops what is typed. On an empty line it goes back to an earlier question, to change it or to go on from there in a copy, like `/rewind`.
 - The model names a new chat and guesses your next message, which Tab takes. Each is one more small request: `"auto_titles": false` and `"suggestions": "off"` in `config.json` stop them.
-- Questions about permission are a list: arrows and Enter, or a number. Enter alone means "Allow once".
+- Questions about permission are a list: arrows and Enter, or a number. Enter alone means "Allow once". `▲` marks the commands known to be dangerous and says why, such as `git push --force`. No mark doesn't mean safe. The last choice says no and lets you write what to do instead.
+- `/resume` and `/model` open a list: arrows and Enter pick, typing narrows it down.
+- The plan of a longer task stays above the line, and Ctrl+T folds it. While subagents run, each has a row there: the down arrow goes to them, Enter shows an agent's last lines, and x twice stops it. `/agents` shows the same for `/bg` tasks and background commands.
+- The terminal rings when a turn of more than 10 seconds ends and when you're asked for permission, and Windows Terminal shows progress in the taskbar. `/alerts off` stops both.
 
 `hermes-blood --tui` is the other interface: the chat takes the whole window and scrolls above the line you type in, with PgUp, PgDn and the mouse wheel. Hold Shift to mark text with the mouse. `"interface": "tui"` in `config.json` makes it the usual one, and `hermes-blood --cli` is the way back.
 
@@ -45,6 +48,7 @@ The screen is kept quiet: white and grey text with one red, a line per tool call
 `/help` lists every command. Some to know:
 
 - `/goal TEXT` works on something turn after turn until another look says it's done, 20 turns at most. `/loop 10m TASK` repeats a task in this chat, `/bg TASK` runs one beside it.
+- `/goal gate "npm test"` gives the goal a check of its own: it only counts as reached once that command succeeds, and what failed goes back to the model, which is asked for another approach each time. A command you name here runs without asking. After four failures, or three turns that bring nothing new, the goal pauses. It's kept with the chat: `/goal resume` goes on after a restart.
 - `/plan`, `/review`, `/diff` and `/rollback` plan work, check it, show it and undo Hermes Blood's own edits.
 - `/btw QUESTION` asks something outside the chat. `/moa QUESTION` first asks the models in `"advisors": [{"provider": "openai", "model": "MODEL"}]` in `config.json`, which see the chat so far.
 - `/yolo` stops the questions in this chat, except about files that hold secrets, Hermes Blood's own folder and commands or scripts that can wreck the PC. It recognizes those by their usual names only, so it can miss some: use it for work you could lose.
@@ -71,7 +75,7 @@ Some groups of tools are off until you turn them on with `hermes-blood tools ena
     hermes-blood skills install pdf                  one of those, or all
     hermes-blood skills install OWNER/REPO/FOLDER    from GitHub, or a folder on this PC
 
-43 skills come with Hermes Blood, in the `skills` folder next to `hermes-blood.exe`, and 142 for special purposes in `optional-skills`: `hermes-blood skills browse WORD` finds them, and they install by name too. Every installed one adds a line to what the model reads in each chat. Many use Python packages or programs they name themselves, and some have examples for Linux shells. A skill from elsewhere is shown before it's installed: it tells the model what to do, so take only what you trust.
+43 skills come with Hermes Blood, in the `skills` folder next to `hermes-blood.exe`, and 157 for special purposes in `optional-skills`: `hermes-blood skills browse WORD` finds them, and they install by name too. Every installed one adds a line to what the model reads in each chat. Many use Python packages or programs they name themselves, and some have examples for Linux shells. A skill from elsewhere is shown before it's installed: it tells the model what to do, so take only what you trust.
 
 `/learn` makes a skill of files, pages or the chat, `hermes-blood bundles` groups some under one name, and `hermes-blood curator` puts away those you don't use.
 
@@ -111,12 +115,13 @@ Settings to add by hand in `config.json`:
 - `allow_commands`: commands that run without asking, also with `-q` and in subagents: `["npm test", "cargo build *"]`. Everything must match; `*` stands for plain arguments, never for `;`, `|`, `$`, quotes or a new line. It also matches any option of that program, so don't use it for programs that can run others. Not used while a command has changed variables.
 - `env_passthrough`: variables that look like keys but that commands may have: `["GH_TOKEN", "NPM_TOKEN"]`.
 - `security_guidance`: `true` gives the model a note when code it wrote has something that often opens a security hole.
+- `guards`: small checks on the model's own work, on unless this is `false`. It is told when the same call keeps giving the same result, when an edit leaves a JSON, Python or JavaScript file that doesn't parse, and when it says "done" though the last test run failed (English replies only). A call that has failed five times in the same way isn't run again in that turn.
 - `subagents`: how many run at once (3).
 - `subagent_seconds`: how long each may take (900).
 
 ## The board, the API and editors
 
-- `hermes-blood kanban` keeps a board of tasks. Cards wait for each other, go to profiles of Hermes Blood that work on them by themselves, and come back for review. `hermes-blood kanban help` lists the commands.
+- `hermes-blood kanban` keeps a board of tasks. Cards wait for each other, go to profiles of Hermes Blood that work on them by themselves, and come back for review. After three rounds of review a card waits for a person. `hermes-blood kanban help` lists the commands.
 - `hermes-blood serve` offers an OpenAI-style API at `http://127.0.0.1:8642/v1`, on this PC only, with the key from `serve_key.txt` in the data folder. `hermes-blood webhook add NAME "TASK"` lets signed requests, such as GitHub's, start a task there. Both refuse whatever needs approval.
 - `hermes-blood acp` talks to editors with the Agent Client Protocol. In Zed's settings:
 
@@ -135,6 +140,17 @@ Settings to add by hand in `config.json`:
     "fallbacks": [{"provider": "anthropic", "model": "claude-sonnet-5-6"}]
 
 `context_tokens` there is the model's context window. Setup fills it in when the server says what it is.
+
+After "too many requests" the chosen model is left alone for as long as its service asks, or for a minute that doubles each time, and the fallbacks take over until then. `/model NAME` tries it again right away.
+
+**Lanes** are names for models, so that easy work goes to a cheap one and hard work to a strong one. Subagents and cards on the board can take a lane; without any, they use the chat's model.
+
+    hermes-blood lanes add quick openrouter MODEL low      the effort is optional
+    hermes-blood lanes add deep anthropic MODEL high       a second one for a lane is its fallback
+    hermes-blood lanes check                               whether each service still lists its model
+    hermes-blood kanban add "Fix the typo" --lane quick
+
+**Models on this PC**: setup looks for Ollama, LM Studio, llama.cpp and vLLM and lists what they offer. Before the first message Hermes Blood asks such a server how much of a chat it really takes, uses that number, and warns when it is too small: Ollama often gives 4,096 tokens, and cuts off the rest without a word. Some of these models write their tool calls into the answer as plain text; those are recognized and run like any other call, with the same questions. `"repair_calls": "off"` in `config.json` stops that, `"always"` does it for servers elsewhere too.
 
 ## Scheduled jobs
 

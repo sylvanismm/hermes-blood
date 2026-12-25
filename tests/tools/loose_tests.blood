@@ -39,3 +39,12 @@ test "an edit gives what the original gives, or is refused" {
         assert same >= 13
     }
 }
+
+test "a miss shows the closest place, and pasted line numbers don't matter" {
+    let text = "import os\n\ndef total(items):\n    sum = 0\n    for i in items:\n        sum += i.price\n    return sum\n\ndef other():\n    pass\n"
+    let got = try replace_text(text, "def total(items):\n    sum = 0\n    for item in items:\n        sum += item.cost\n", "x", false)
+    assert got is .Err(e) && e.msg.contains("3|def total(items):") && e.msg.contains("6|        sum += i.price") && !e.msg.contains("10|")
+    assert (try replace_text(text, "completely unrelated words", "x", false)) is .Err(e) && !e.msg.contains("|")
+    assert replace_text("a\nb\nc\n", "1|a\n2|b\n", "1|a\n2|B\n", false)? == "a\nB\nc\n"
+    assert replace_text("a\nb\nc\n", "  2|b", "z", false)? == "a\nz\nc\n"
+}

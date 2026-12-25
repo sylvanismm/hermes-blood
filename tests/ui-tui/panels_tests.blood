@@ -1,0 +1,66 @@
+namespace hermes
+
+fn step(status: str, content: str) -> Todo { Todo { id: "x", content: content.clone(), status: status.clone() } }
+fn key(vk: u32, char: u32) -> Key { Key { vk, char } }
+
+test "the plan shows what is done, now and next, and goes when all is done" {
+    let ui = Ui { color: true }
+    let plan: Vec<Todo> = [step("completed", "Build"), step("cancelled", "Skip"), step("in_progress", "Export"), step("pending", "Verify")]
+    let rows = [bare(r) for r in plan_rows(ui, plan, false, false, 80)]
+    assert std.text.join(rows, "|") == "  Plan  1/4  Ctrl+T folds|  ✓ Build|  – Skip|  ● Export|  ○ Verify"
+    assert bare(plan_rows(ui, plan, true, true, 80)[0]) == "  Plan  1/4  ● Export"
+    let long: Vec<Todo> = [step(if i < 15 { "completed" } else { "pending" }, "step $i") for i in 0..20]
+    let part = [bare(r) for r in plan_rows(ui, long, true, false, 80)]
+    assert part.len() == 8 && part[0].contains("13 more") && part.any({ r => r.contains("step 15") })
+    let done: Vec<Todo> = [step("completed", "a"), step("completed", "b")]
+    assert plan_rows(ui, done, false, false, 80).is_empty() && plan_rows(ui, done, true, false, 80).len() == 3 && plan_rows(ui, [], true, false, 80).is_empty()
+}
+
+test "agents have a row each; the chosen one shows its log and ends after two x" {
+    let l = Live { on: true, ui: Ui { color: true }, busy: true, crew: [Mate { id: "1", title: "Docs", took: 14, doing: "Read a.txt", log: ["one", "two"] }, Mate { id: "2", title: "Flag", mark: "✗", took: 8, doing: "no such flag" }] }
+    let rows = [bare(r) for r in l.side_rows(80, 20)]
+    assert rows.len() == 3 && rows[0].starts_with("  Agents  1 running · 1 failed") && rows[1].starts_with("  ● Docs") && rows[1].contains("14s") && rows[1].ends_with("Read a.txt") && rows[2].ends_with("no such flag")
+    assert !l.crew_key(key(38, 0)) && l.crew_key(key(40, 0)) && l.crew_at == 1
+    assert l.crew_key(key(13, 13)) && [bare(r) for r in l.side_rows(80, 20)][3] == "    │ two"
+    assert l.crew_key(key(88, 'x')) && l.ends.is_empty() && l.crew_key(key(40, 0)) && l.crew_key(key(88, 'x')) && l.ends.is_empty() && l.crew_key(key(88, 'x')) && l.ends == ["2"]
+    // Any other key is for the line.
+    assert !l.crew_key(key(72, 'h')) && l.crew_at == 0 && l.crew.len() == 2
+    l.busy = false
+    l.crew_at = 1
+    assert l.crew_key(key(27, 27)) && l.crew.is_empty()
+}
+
+test "a list is narrowed by every word, and the picked row stays in view" {
+    let list = [Choice { text: "Export the PDF $i", note: "$i messages", head: if i < 5 { "Today" } else { "Yesterday" } } for i in 0..30]
+    assert choices_for(list, "pdf 7 EXPORT") == [7u64, 17, 27] && choices_for(list, "yesterday").len() == 25 && choices_for(list, "zz").is_empty()
+    let rows = [bare(r) for r in choice_rows(Ui { color: true }, "Resume", list, choices_for(list, ""), 20, 70, 10)]
+    assert rows.len() == 12 && rows[0] == "  Resume  30" && rows.any({ r => r.starts_with("  ❯ Export the PDF 20") && r.ends_with("20 messages") }) && rows[10].contains("PDF 21")
+    let first = [bare(r) for r in choice_rows(Ui { color: true }, "Resume", list, choices_for(list, ""), 0, 70, 10)]
+    assert first[1] == "  Today" && first[2].starts_with("  ❯ Export the PDF 0")
+    assert bare(choice_rows(Ui { color: true }, "Model", list, [], 0, 70, 10)[1]).contains("nothing matches")
+    assert ago(5) == "just now" && ago(7300) == "2 h ago" && ago(90000) == "1 day ago" && ago(864000) == "10 days ago"
+}
+
+test "Ctrl+Z takes typing back by the word, and a long paste is one step and one sign" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { on: true, ui: Ui { color: true } }
+        for c in "one two".chars() { let _ = l.press(Key { vk: 0, char: c }, false) }
+        let undo = Key { vk: 90, char: 26, ctrl: true }
+        let _ = l.press(undo, false)
+        assert l.text == "one "
+        for _ in 0..2 { let _ = l.press(undo, false) }
+        assert l.text.is_empty() && l.press(undo, false) is .Leave
+        l.put("see ")
+        let from = l.at
+        for _ in 0..12 { l.put("line\n") }
+        l.fold_paste(from)
+        assert l.text == "see [Pasted\u{a0}#1:\u{a0}13\u{a0}lines]" && l.whole() == "see ${"line\n".repeat(12)}"
+        // It moves and goes like one character.
+        let _ = l.press(key(37, 0), false)
+        assert l.at == 4 && l.outside(9) == 4
+        let _ = l.press(key(39, 0), false)
+        assert l.at == l.text.len()
+        let _ = l.press(key(8, 8), false)
+        assert l.text == "see "
+    }
+}

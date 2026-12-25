@@ -55,7 +55,7 @@ fn Agent.run_far(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatcher) -> st
     // `git` can run programs that the folder's own settings name, and here nobody checks whose folder it is.
     let looks = is_read_only(x.command) && !x.command.trim().starts_with("git")
     if !f.p.is_apart() && !looks && !a.grants.commands.contains(grant) {
-        if a.approve_or_always("  in $dir, ${f.p.label()}\n  ${x.command.replace("\n", "\n  ")}", "this exact command", watch)? { a.grants.commands.push(grant) }
+        if a.ask_user("  in $dir, ${f.p.label()}\n  ${x.command.replace("\n", "\n  ")}", "this exact command", "", risk_rows(x.command), watch)? is .Session { a.grants.commands.push(grant) }
     }
     let mark = new_mark()?
     let id = mark.trim_matches(":")

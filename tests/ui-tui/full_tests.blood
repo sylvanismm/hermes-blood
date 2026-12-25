@@ -68,7 +68,10 @@ test "the status line leaves out what doesn't fit, but never the model" {
 test "a yes is only asked for when all of it can be seen" {
     let l = full_live(0)
     let long = std.text.join(["row $i" for i in 0..40], "\n")
-    let (rows, hides) = l.full_ask(long, "", ["Allow once", "Deny"], 0, 58, 20)
+    let (rows, hides) = l.full_ask(long, "", [], ["Allow once", "Deny"], 0, 58, 20)
     assert hides && rows.len() <= 16 && rows.any({ r => bare(r).contains("all of it is in the chat above") })
-    assert !l.full_ask("dir", "", ["Allow once", "Deny"], 0, 58, 20).1
+    assert !l.full_ask("dir", "", [], ["Allow once", "Deny"], 0, 58, 20).1
+    // A low window keeps the command and the choices, and sends the rest to the chat.
+    let (small, more) = l.full_ask("git push -f", "note one", risk_rows("git push -f"), ["a", "b", "c", "d", "e"], 0, 58, 17)
+    assert more && small.len() <= 11 && small.any({ r => bare(r).contains("git push -f") }) && small.any({ r => bare(r).contains("read it above") })
 }

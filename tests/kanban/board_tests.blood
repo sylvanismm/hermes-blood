@@ -45,3 +45,17 @@ test "cards can't wait for each other, and a review goes to the reviewer" {
         assert l[0].status == "ready"
     }
 }
+
+test "a card that keeps coming back from review waits for a person" {
+    provide { std.sys.Host } {
+        let l = [card("a", [])].to_vec()
+        for n in 1..4 {
+            act_on_card(mut l, 0, "kanban_request_review", BoardArgs { summary: "look", reviewer: "critic" }, "default", 5)?
+            act_on_card(mut l, 0, "kanban_request_changes", BoardArgs { reason: "shorter" }, "critic", 7)?
+            assert l[0].status == (if n < 3 { "todo" } else { "blocked" })
+        }
+        assert l[0].kind == "needs_input"
+        act_on_card(mut l, 0, "kanban_unblock", BoardArgs {}, "user", 8)?
+        assert l[0].status == "todo" && l[0].rounds == 0
+    }
+}

@@ -59,7 +59,7 @@ pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatch
         if can_save && !a.can_ask { a.refused.push(want.clone()) }
         let judged = a.cfg.approvals == "smart" && a.can_ask && !a.yolo && !outside && a.is_harmless(x.command, dir, watch)
         if a.stop { fail Failed { msg: "interrupted by the user" } }
-        if !judged { match a.ask_user("$place  ${x.command.replace("\n", "\n  ")}", "this exact command", if can_save { "every chat and scheduled job may run it, in any folder" } else { "" }, watch)? {
+        if !judged { match a.ask_user("$place  ${x.command.replace("\n", "\n  ")}", "this exact command", if can_save { "every chat and scheduled job may run it, in any folder" } else { "" }, risk_rows(x.command), watch)? {
             .Once => {}
             .Session => a.grants.commands.push(grant)
             .Saved => a.allow_for_good(want)?
@@ -120,6 +120,7 @@ pub fn new_mark() -> str needs { std.sys.Random } fails { Failed } {
 pub fn Agent.forget_shell(mut a: Agent) needs { std.sys.Process } {
     a.yolo = false
     a.goal = ""
+    a.gate = ""
     a.given = []
     a.shell = Shell { env: [] }
     if a.far.clone() is .Some(f) { f.dir = ""; f.env = ""; a.far = .Some(f) }

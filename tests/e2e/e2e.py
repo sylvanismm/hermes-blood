@@ -300,7 +300,7 @@ def subagent_limits():
 def subagent_ctrl_c():
     b = Box("subctrlc", allow_commands=["ping *"]); cmd = tool("terminal", command="ping -n 60 127.0.0.91")
     out = b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}, {"goal": "slow"}]), "wait:3", "ctrlc", "wait:0.6", "type:still here", "wait:0.6", "type:/quit")
-    has(out, "• $", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
+    has(out, "$ ping", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
     b = Box("subcrash", allow_commands=["ping *"]); b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}]), "wait:3"); assert not processes("127.0.0.91")
 
 class WebBox(Box):
@@ -411,8 +411,8 @@ def claude_summary():
 def switch_provider():
     b = Box("switch"); (b.cwd / "a.txt").write_text("alpha"); (b.cwd / "b.txt").write_text("bravo")
     saved(b, "claude", "switch-claude", claude=CLAUDE, open=LOCAL)
-    out = b.drive("type:both", "wait:1", "type:/model open", "type:quirk reason", "wait:1", "type:/model claude", "type:back", "wait:0.8", "type:/model", "type:/model nope x", "type:/model other", "type:/quit")
-    has(out, "switch-open at open", "You said: back", "saved: open, last used with switch-open", "no saved provider 'nope'", "other at claude"); hasnt(out, "error: HTTP")
+    out = b.drive("type:both", "wait:1", "type:/model open", "type:quirk reason", "wait:1", "type:/model claude", "type:back", "wait:0.8", "type:/model", "wait:0.8", "key:switch-open", "wait:0.3", "key:\x1b", "wait:0.3", "type:/model nope x", "type:/model other", "type:/quit")
+    has(out, "switch-open at open", "You said: back", "asking claude for its models", "❯ switch-open", "used last", "1 of ", "no saved provider 'nope'", "other at claude"); hasnt(out, "error: HTTP")
     first, second, third = log("switch-claude")[:2], log("switch-open"), log("switch-claude")[2:]
     assert len(first) == 2 and len(second) == 2 and len(third) == 1
     assert {r["key"] for r in first + third} == {"key-claude"} and {r["key"] for r in second} == {"key-open"}
@@ -440,9 +440,45 @@ def fallback():
 
 def fallback_each_turn():
     b = Box("fbturn"); saved(b, "open", "402-turn", [("claude", "turn-claude")], open=LOCAL, claude=CLAUDE)
-    out = b.drive("type:one", "wait:1", "type:two", "wait:1", "type:/model", "type:/quit"); has(out, "You said: two", "402-turn at open")
+    out = b.drive("type:one", "wait:1", "type:two", "wait:1", "type:/model", "wait:0.8", "key:\r", "wait:0.3", "type:/quit"); has(out, "You said: two", "❯ 402-turn", "in use", "402-turn at open")
     assert len(log("402-turn")) == 2 and [len(thinking(r)) for r in log("turn-claude")] == [0, 1]
     assert json.loads((b.home / "config.json").read_text())["model"] == "402-turn"
+
+def busy_model():
+    """After "too many requests" the chosen model is left alone, also in the next turns, until /model picks it again."""
+    b = Box("busy"); saved(b, "open", "429-busy", [("claude", "busy-second")], open=LOCAL, claude=CLAUDE)
+    out = b.drive("type:one", "wait:1.2", "type:two", "wait:1.2", "type:/model 429-busy", "wait:0.6", "type:three", "wait:1.2", "type:/quit")
+    has(out, "asks to wait 3600 seconds", "switching to busy-second", "tried again in 60 min", "You said: two", "You said: three")
+    assert len(log("429-busy")) == 2 and len(log("busy-second")) == 3
+
+def lanes():
+    """Named models for subagents and cards. The model may only pick a lane that exists."""
+    b = Box("lanes"); saved(b, "open", "lanes", open=LOCAL, other=LOCAL)
+    b.ask("hi"); hasnt(json.dumps(b.requests()[-1]["body"]["tools"]), '"lane"')
+    has(b.run("lanes"), "no lanes yet"); has(b.run("lanes", "add", "quick", "nobody", "x"), "isn't a saved provider"); has(b.run("lanes", "add", "quick", "other", "x", "huge"), "the effort is")
+    b.run("lanes", "add", "quick", "other", "402-lane"); has(b.run("lanes", "add", "quick", "other", "lane-quick", "low"), "quick", "2. lane-quick at other, effort low")
+    code, out = b.ask(tool("delegate_task", tasks=[{"goal": "easy one", "lane": "quick"}, {"goal": "usual one"}])); has(out, "You said: easy one", "You said: usual one"); has(b.ask(tool("delegate_task", tasks=[{"goal": "odd one", "lane": "nope"}]))[1], "there's no lane 'nope'")
+    assert {r["key"] for r in log("lane-quick")} == {"key-other"} and "easy one" in json.dumps(log("lane-quick")[0]["body"]) and log("lane-quick")[0]["body"]["reasoning_effort"] == "low", log("lane-quick")
+    assert len(log("402-lane")) == 1 and '"enum": ["quick"]' in json.dumps(b.requests()[-1]["body"]["tools"])
+    has(b.run("kanban", "add", "X", "--lane", "nope"), "nope"); b.run("kanban", "add", "Card", "--lane", "quick", "--body", f"DO: {tool('kanban_complete', summary='done fast')}"); before = len(log("lane-quick")); b.run("kanban", "dispatch")
+    until(lambda: "done fast" in b.run("kanban", "show", next(c["id"] for c in json.loads((b.home / "kanban/default.json").read_text("utf-8")) if c["title"] == "Card"))); assert len(log("lane-quick")) > before
+    has(b.run("lanes", "remove", "quick", "1"), "1. lane-quick"); has(b.run("lanes", "remove", "quick"), "no lanes yet")
+
+def local_window():
+    """A server nearby that takes less than the settings say: the real size counts, and too little of it is said out loud."""
+    at = lambda kind: LOCAL.replace("/v1", f"/{kind}/v1")
+    code, out = Box("windowol", at("ol")).ask("hi"); has(out, "window of only 4,096 tokens", "You said: hi")
+    code, out = Box("windowls", at("ls")).ask("hi"); has(out, "window of only 5,000 tokens", "You said: hi")
+    b = Box("windowlc", at("lc")); out = b.drive("type:hi", "wait:1", "type:again", "wait:1", "type:/usage", "wait:0.4", "type:/quit"); has(out, "of 100,000 tokens"); hasnt(out, "window of only"); assert out.count("has a window of 100,000") == 1
+    out = Box("windowset", None).drive("type:" + at("ol"), "type:", "wait:1", "type:unsized", "wait:0.8", "type:", "wait:0.5", args=("setup",)); has(out, "window of only 4,096 tokens", "[4096]", "saved in")
+
+def leaked_calls():
+    """A call that a local model wrote as text runs like any other, with the same questions. An example in a sentence doesn't."""
+    b = Box("leaked"); (b.cwd / "a.txt").write_text("alpha"); arg = json.dumps({"path": "a.txt"})
+    for form in ["json", "tags", "bare"]: code, out = b.ask(f"leak {form} read_file {arg}"); has(out, "1|alpha"); hasnt(out, "tool_call", '"arguments"', "<function")
+    n = len(b.requests()); code, out = b.ask(f"leak talk read_file {arg}"); has(out, "Like this: <tool_call>"); assert len(b.requests()) == n + 1
+    has(b.ask("leak json write_file " + json.dumps({"path": "../out.txt", "content": "x"}))[1], "approval"); assert not (b.cwd.parent / "out.txt").exists()
+    code, out = Box("leakoff", repair_calls="off").ask(f"leak json read_file {arg}"); has(out, "<tool_call>")
 
 def keys_stay_put():
     b = Box("keysput"); saved(b, "claude", "keysput-claude", claude=CLAUDE, open=LOCAL); b.env["HERMES_API_KEY"] = "key-from-env"
@@ -492,8 +528,8 @@ def undo_retry():
 
 def branch_save():
     b = Box("branch"); (b.cwd / "taken.md").write_text("mine")
-    out = b.drive("type:one", "wait:0.6", "type:/branch other way", "type:two", "wait:0.6", "type:/save", "type:/save taken.md", "type:/save chat.txt", "type:/resume", "type:/quit")
-    has(out, "this is now a copy", "exists already", "other way"); old, new = session(b, 0), session(b, 1)
+    out = b.drive("type:one", "wait:0.6", "type:/branch other way", "type:two", "wait:0.6", "type:/save", "type:/save taken.md", "type:/save chat.txt", "type:/resume", "wait:0.4", "key:\r", "wait:0.6", "type:/quit")
+    has(out, "this is now a copy", "exists already", "other way", "  Today", "2 messages", "just now", "resumed "); old, new = session(b, 0), session(b, 1)
     texts = sorted(["one"] + ["one", "two"]); assert sorted(m["content"] for p in (old, new) for m in lines(p) if m["role"] == "user") == texts
     has(next(b.cwd.glob("hermes-blood-*.md")).read_text("utf-8"), "# other way", "## User\n\ntwo"); has((b.cwd / "chat.txt").read_text("utf-8"), "\nUser\n\ntwo")
     assert (b.cwd / "taken.md").read_text() == "mine"
@@ -697,7 +733,7 @@ def look():
     """The chat's screen: its name, rows for tools, the line to type in and its status; plain text without colors."""
     b = Box("look"); (b.cwd / "a.txt").write_text("alpha\n")
     out = b.drive("type:" + tool("read_file", path="a.txt"), "wait:1.2", "type:" + tool("patch", path="a.txt", old_string="alpha", new_string="beta"), "wait:1.2", "type:" + tool("read_file", path="gone.txt"), "wait:1", "key:/mod", "wait:0.4", "key:\x15", "type:slow", "wait:4", "type:/quit")
-    has(out, "█▀▀▄ █▄ ▄█", "128K context", "of 128K", "/help lists the commands.", "• Read a.txt", "• Patch a.txt", "│ @@ -1 +1 @@", "-alpha", "+beta", "✗ Read gone.txt", "  Tool said: 1|alpha", "read 1 file", "edited 1 file +1 -1", "Switch model (usage", "type to queue a message", "ctrl+c stop", "word0 word1", "Go on with this chat:  hermes-blood --resume")
+    has(out, "█▀▀▄ █▄ ▄█", "128K context", "of 128K", "/help lists the commands.", "• Read a.txt", "• Patch a.txt", "│ 1 -alpha", "│ 1 +beta", "✗ Read gone.txt", "  Tool said: 1|alpha", "read 1 file", "edited 1 file +1 -1", "Switch model (usage", "type to queue a message", "ctrl+c stop", "word0 word1", "Go on with this chat:  hermes-blood --resume")
     for w, art in [("50", "look50  ·  128K context"), ("90", "█▀▀▄ █▄ ▄█")]:
         c = Box("look" + w); out = c.drive("type:one two three four five six seven", "wait:0.8", "type:/quit", env={"DRIVE_COLUMNS": w}); has(out, art, "/help lists", "You said: one two three four five six seven", "[exit 0]")
     c = Box("lookplain"); out = c.drive("type:hi", "wait:0.8", "type:/quit", env={"NO_COLOR": "1"}); hasnt(out, "─", "╭", "Working", "█▀▀▄ █"); has(out, "You said: hi")
@@ -752,7 +788,7 @@ def pets():
     has(b.run("pets"), "2 pet(s)"); has(b.run("pets", "doctor"), "no pets installed"); has(b.run("pets", "install", "far"), "refusing non-petdex host evil.test"); has(b.run("pets", "install", "nope"), "not in the petdex manifest"); assert not visits("evil.test")
     out = b.drive("type:/pet", "wait:0.4", "type:/pet blob", "wait:7", "type:slow", "wait:1.5", "wait:4.5", "type:/pet scale 1", "wait:5", "type:/pet scale big", "type:/pet off", "wait:0.6", "type:/quit")
     has(out, "no pets installed — /pet list", "(o_o) Fetching 'blob' from petdex…", "(^_^)b Blob is out", "(^_^) Pet scale → 1.", "(x_x) not a number: 'big'", "(-_-)zzZ Pet put away."); red, blue, green = ["48;2;" + c for c in ("254;0;0m", "0;0;254m", "0;254;0m")] if "48;2;254;0;0m" in b.raw else ["48;2;" + c for c in ("255;0;0m", "0;0;255m", "0;255;0m")]
-    has(b.raw, red, blue, green); assert b.raw.index(red) < b.raw.index(blue) < b.raw.index(green)
+    has(b.raw, red, blue, green); first = [b.raw.index(c) for c in (red, blue, green)] + [b.raw.index("Blob is out"), b.raw.index("word0")]; assert first[0] < first[1] < first[2], f"idle, busy, done, out and the reply first at {first}"
     at = b.home / "pets" / "blob"; assert {p.name for p in at.iterdir()} == {"spritesheet.png", "pet.json", "frames-16.json", "frames-24.json"}; assert json.loads((at / "pet.json").read_text("utf-8"))["description"] == "a plain blob"
     has(b.run("pets", "list", "--installed"), "Installed pets (1):", "Blob"); has(b.run("pets", "select", "blob"), "active pet set to Blob"); has(b.run("pets", "doctor"), "✓ ready"); has(b.run("pets", "remove", "blob"), "✓ removed blob"); assert not at.exists(); has(b.run("pets", "remove", "blob"), "'blob' is not installed")
 
@@ -792,10 +828,36 @@ def goals():
     has(out, "goal, turn 1 of 20: continue. because", "goal, turn 2 of 20: done. because", "no goal. Set one", "blocked. because", "the goal is paused. Answer first", "goal: ask me first", "the loop is finished", "next run in 30 s", "loop ended", "use /loop 5m TASK")
     has(json.dumps(b.requests()), "The goal isn't reached yet: because")
 
+def trust():
+    """A goal's check runs by itself and its failure goes back to the model, a goal waits after a restart, and "done" after a failed test is doubted."""
+    b = Box("trust", approvals="off"); gate = "if (Test-Path made) { 'gate fine' } else { ni made | Out-Null; 'gate broken'; exit 3 }"
+    out = b.drive("type:/goal gate " + gate, "type:/goal ship it", "wait:7", "type:/goal", "type:/quit"); has(out, "a goal counts as reached once this succeeds", "goal, turn 2 of 20: done", "the check failed (1 of 4)", "goal, turn 3 of 20: done", "its check passed", "no goal. Set one")
+    told = json.dumps(b.requests()); has(told, "gate broken", "Find the cause and fix it."); assert not list((b.home / "sessions").glob("*.goal"))
+    c = Box("trustkept"); out = c.drive("type:/goal ask me first", "wait:1.5", "type:/quit"); out = c.drive("type:/goal resume", "wait:1.5", "type:/goal clear", "type:/quit", args=("-c",)); has(out, "a goal is waiting here: ask me first", "blocked. because", "no goal"); assert not list((c.home / "sessions").glob("*.goal"))
+    d = Box("trustdone", approvals="off"); out = d.drive("type:" + tool("terminal", command="'all done'; exit 1 # npm test"), "wait:3", "type:" + tool("write_file", path="a.json", content='{"a": }'), "wait:1.5", "type:/quit"); has(out, "the last test run failed, so the model is asked"); sent = json.dumps(d.requests()); has(sent, "[hermes-blood] Your reply says the work is done", "the file doesn't parse now")
+    e = Box("trustoff", approvals="off", guards=False); out = e.drive("type:" + tool("terminal", command="'all done'; exit 1 # npm test"), "wait:3", "type:/quit"); hasnt(out, "the last test run failed")
+
+def panels():
+    """The plan and the agents stay above the line, a dangerous command is named, and a no can say what to do instead."""
+    esc, down = "key:\x1b", "key:\x1b[B"; todos = [{"id": "1", "content": "Build it", "status": "completed"}, {"id": "2", "content": "Export it", "status": "in_progress"}, {"id": "3", "content": "Check it", "status": "pending"}]
+    for name, args in [("panels", ()), ("panelstui", ("--tui",))]:
+        b = Box(name, subagents=2, busy="queue")
+        out = b.drive("type:" + tool("todo_list", todos=todos), "wait:1.2", "key:\x14", "wait:0.3", "type:" + tool("terminal", command="cd .; git push --force"), "wait:1", "type:n", "wait:0.8",
+            "type:" + tool("terminal", command="New-Item no.txt"), "wait:1", "key:5", "wait:0.5", "type:write a list", "wait:1", "type:" + tool("delegate_task", tasks=[{"goal": "slow"}, {"goal": "slow", "context": "b"}, {"goal": "say this"}]), "wait:1.2", down, "wait:0.2", down, "wait:0.2", "key:x", "wait:0.3", "key:x", "wait:4.5",
+            "key:one", "wait:0.1", "key: two", "wait:0.2", "key:\x1a", "wait:0.3", "key:\x15", "key:\x12", "wait:0.3", "key:write", "wait:0.3", esc, "wait:0.3", "type:bye", "wait:0.8", "type:/quit", args=args, env={"WT_SESSION": "x", "DRIVE_ROWS": "50"})
+        has(out, "Plan  1/3", "✓ Build it", "● Export it", "○ Check it", "Plan  1/3  ● Export it", "▲ git push --force: overwrites what others pushed", "+ not marked, which doesn't mean safe: cd", "5. Deny, and say what to do instead", "What should be done instead?",
+            "Agents  2 running · 1 waiting", "x again stops 2", "stopped by the user", "Typed before", "You said: bye", "[exit 0]", "\x07", "\\e]9;4;3;0", "\\e]9;4;4;100", "\\e]9;4;0;0")
+        said = json.dumps(b.requests()); has(said, "the user said no, and what to do instead: write a list", "stopped by the user", "You said: say this"); assert not (b.cwd / "no.txt").exists()
+    c = Box("quiet", alerts=False); out = c.drive("type:" + tool("terminal", command="New-Item no.txt"), "wait:0.8", "type:n", "wait:0.6", "type:/alerts on", "type:/quit", env={"WT_SESSION": "x"}); hasnt(out, "\x07", "9;4;4"); has(out, "alerts: on")
+
+def long_paste():
+    b = Box("longpaste"); text = "\r".join(f"row {i} of what was pasted" for i in range(40))
+    out = b.drive("key:" + "see " + text, "wait:0.8", "key: and answer", "wait:0.3", "type:", "wait:1", "type:/quit"); has(out, "[Pasted\u00a0#1:\u00a040\u00a0lines]", " and answer"); sent = b.requests()[-1]["body"]["messages"][-1]["content"]; assert sent == "see " + text.replace("\r", "\n") + " and answer", sent
+
 def aside():
     """/btw and /bg stay out of the chat, /review goes into it."""
-    b = Box("aside"); out = b.drive("type:echo: my secret plan", "wait:0.6", "type:/btw what is it", "wait:0.8", "type:/bg slow", "wait:0.3", "type:/agents", "wait:5", "type:/bg fail2", "type:/stop", "type:/agents", "type:/review look", "wait:1.5", "type:last", "wait:0.6", "type:/quit")
-    has(out, "aside: knows", "job1: running: slow", "• job1: slow", "word0", "No background jobs", "[task 1]"); chat = b.requests()[-1]["body"]["messages"]; assert chat[-1]["content"] == "last", chat[-1]
+    b = Box("aside"); out = b.drive("type:echo: my secret plan", "wait:0.6", "type:/btw what is it", "wait:0.8", "type:/bg slow", "wait:0.3", "type:/agents", "wait:0.4", "key:\r", "wait:1.2", "key:\x1b", "wait:4", "type:/bg slow", "wait:0.8", "type:/agents", "key:\x1b[B", "key:x", "wait:0.2", "key:x", "wait:0.6", "key:\x1b", "type:/bg fail2", "type:/agents tail job1", "type:/agents stop job9", "type:/stop", "type:/agents", "type:/review look", "wait:1.5", "type:last", "wait:0.6", "type:/quit")
+    has(out, "aside: knows", "Agents  1 running", "● job1  slow", "│ word0", "x again stops job2", "✗ job2  slow", "stopped", "there's no job 'job9'", "• job1: slow", "word0", "No background jobs", "[task 1]"); chat = b.requests()[-1]["body"]["messages"]; assert chat[-1]["content"] == "last", chat[-1]
     text = json.dumps(chat); has(text, "[/review] An independent reviewer"); hasnt(text, "aside:", "word0")
     review = next(m["content"] for r in b.requests() for m in r["body"]["messages"] if "independent senior reviewer" in m["content"]); has(review, "my secret plan", "look")
 
@@ -1213,7 +1275,7 @@ def polled_apps():
     sms("old news"); chat("old news"); app_say("ntfy", {"id": "old", "time": 5, "event": "message", "message": "old news"})
     sent = lambda host, text: [p for p in posts("/" + host + "/") if text in p["post"]]
     with Running(b, 44) as run:
-        until(lambda: sent("api.twilio.com", "is+listening") and sent("ntfy.out", "is listening") and any("is listening" in h for h in mail.heard)); time.sleep(1)
+        until(lambda: sent("api.twilio.com", "is+listening") and sent("ntfy.out", "is listening") and any("is listening" in h for h in mail.heard) and visits(":acknowledge")); time.sleep(1)
         sms("stranger", "+666"); sms("hello sms"); note("hello ntfy"); chat("stranger", "eve@example.org"); chat("hello google"); mail.say("stranger", who="kim@example.org.evil.org"); mail.say("forged", auth="mx.test; dmarc=fail"); mail.say("robot", more="Auto-Submitted: auto-replied\r\n"); mail.say("hellö mail\n\nOn Monday bot@example.org wrote:\n> before")
         until(lambda: sent("api.twilio.com", "hello+sms") and sent("ntfy.out", "You said: hello ntfy") and sent("chat.googleapis.com", "You said: hello google")); until(lambda: any("You said: hellö mail" in h for h in mail.heard), 35)
     has(run.out, "[exit 0]"); hasnt(run.out, "canary"); told = json.dumps([r["body"]["messages"] for r in b.requests()]); hasnt(told, "stranger", "forged", "robot", "old news", "before"); assert mail.login == b"\0bot@example.org\0mail-canary", mail.login
@@ -1276,7 +1338,7 @@ def agents():
     has(out, "[exit 0]", "(another agent) hello")
 
 
-ALL = [agents, polled_apps, called_apps, open_lines, program_apps, in_docker, in_docker_jobs, over_ssh, in_clouds, killed_midway, hidden_keys, full_screen, typed_into_reply, pets, hatching, light_terminal, palette_and_rewind, titles_and_guesses, responses_api, chosen_services, logins, chat_app, manage_sessions, profiles, library, plugins, cron_more, kanban, serving, editor, typing_meanwhile, worktrees, telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, look, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
+ALL = [agents, polled_apps, called_apps, open_lines, program_apps, in_docker, in_docker_jobs, over_ssh, in_clouds, killed_midway, hidden_keys, full_screen, typed_into_reply, pets, hatching, light_terminal, palette_and_rewind, titles_and_guesses, responses_api, trust, panels, long_paste, chosen_services, logins, chat_app, manage_sessions, profiles, library, plugins, cron_more, kanban, serving, editor, typing_meanwhile, worktrees, telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, look, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, busy_model, lanes, local_window, leaked_calls, keys_stay_put, old_config, vision]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:

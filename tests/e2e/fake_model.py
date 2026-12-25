@@ -13,10 +13,12 @@ Every request body is appended to LOGFILE as one JSON line (the key only as "aut
   a subagent's task counts by its first line
   a kanban worker does what the line "DO: ..." of its card says
   a request for a title gets "Named by the model", or "Friendly greeting" for "hi"; one for the next message gets "run the tests"
+  "leak FORM NAME JSON" the same call as "tool", but written into the answer. FORM: json, tags, bare, talk (an example in a sentence)
+/ol, /lc and /ls before /v1 are Ollama (4096 tokens, once it loaded the model), llama.cpp (100000) and LM Studio (5000).
   "overflow"       HTTP 400 about the context length until the chat is under 1200 characters
 GET serves the pages in PAGES below under any host name; POST to /api.keenable.ai/... and /search.parallel.ai/... and GET
 to /api.search.brave.com/... answer searches. These are logged as {"web": "HOST/PATH", ...}, with "model": "web" as body.
-A model name that starts with "NNN-" always gets that HTTP status. A picture gets "I see TYPE of N bytes".
+A model name that starts with "NNN-" always gets that HTTP status, and 429 asks to wait an hour. A picture gets "I see TYPE of N bytes".
 /anthropic/v1/messages speaks Anthropic's API, as strict as the real one. It signs its thinking and refuses a block whose
 signature doesn't fit what now comes before it. Messages there: "tool NAME JSON", "both" (reads a.txt and b.txt, with thinking
 in between), "busy" (overloaded inside the stream, once), "refuse" (the model declines), "stale" (refuses all thinking), anything else.
@@ -27,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT, LOG = int(sys.argv[1]), sys.argv[2]
 LOCK = threading.Lock()  # Two requests at once would tear each other's lines.
 
-seen = set(); judged = []
+seen = set(); judged = []; loaded = []
 
 # path: (type, body), or (status, address) for a redirect. PORT is filled in.
 tg, mm = [], [{"id": "0", "create_at": 1, "user_id": "kim1", "type": "", "message": "old news"}]
@@ -95,7 +97,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/ntfy.in/json": since = int(re.search(r"since=(\d+)", self.path)[1]); self.note_web(); return ok("".join(json.dumps(m) + "\n" for m in apps["ntfy"] if m["time"] >= since))
         if host == "api.twilio.com" and self.command == "GET": self.note_web(); return ok({"messages": apps["sms"][::-1]})
         if path.endswith(":pull"): n = apps["google"][:]; return ok({"receivedMessages": [{"ackId": str(i), "message": {"data": base64.b64encode(json.dumps(m).encode()).decode()}} for i, m in enumerate(n)]})
-        if path.endswith(":acknowledge"): del apps["google"][:len(json.loads(raw)["ackIds"])]; return ok({})
+        if path.endswith(":acknowledge"): self.note_web(); del apps["google"][:len(json.loads(raw)["ackIds"])]; return ok({})
         if host not in ("api.twilio.com", "ntfy.out", "oauth2.googleapis.com", "login.microsoftonline.com", "smba.trafficmanager.net", "chat.googleapis.com", "graph.facebook.com", "api.line.me"): return False
         self.note_web(post=raw.decode(), key=self.headers.get("Authorization")); return ok({"access_token": "tok-" + host.split(".")[1], "expires_in": 3600})
 
@@ -125,9 +127,14 @@ class H(BaseHTTPRequestHandler):
     def picture(self, png): self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Content-Length", str(len(png))); self.end_headers(); self.wfile.write(png)
 
     def do_GET(self):
+        if self.path == "/ls/api/v0/models": return self.give("application/json", json.dumps({"data": [{"id": "windowls", "state": "loaded", "max_context_length": 200000, "loaded_context_length": 5000}]}))
+        if self.path.endswith("/api/v0/models"): return self.refuse(404)
         if self.path.partition("?")[0].endswith("/models"): return self.models()
         if "daytona.io" in self.path or self.path.startswith("/api.vercel.com/"): self.cloud(None); return
         if self.app(b""): return
+        if self.path == "/ol/api/ps": return self.give("application/json", json.dumps({"models": [{"name": m, "model": m, "context_length": 4096} for m in loaded]}))
+        if self.path == "/lc/props": return self.give("application/json", json.dumps({"default_generation_settings": {"n_ctx": 100000}}))
+        if self.path.endswith(("/api/ps", "/props")): return self.refuse(404)
         self.note_web()
         if "/getUpdates?" in self.path:
             q = dict(p.split("=") for p in self.path.split("?")[1].split("&")); first, end = int(q["offset"]), time.time() + min(int(q["timeout"]), 3)
@@ -170,6 +177,7 @@ class H(BaseHTTPRequestHandler):
             return self.give("application/json", json.dumps({"data": [{"b64_json": base64.b64encode(strip).decode()}]}))
         if self.path.endswith("/images/edits"): self.note({"model": "(edit)", "form": raw.decode("latin-1")}); return self.give("application/json", json.dumps({"data": [{"b64_json": base64.b64encode(PNG).decode()}]}))
         body = json.loads(raw)
+        if self.path == "/ol/api/generate": loaded.append(body["model"]); return self.give("application/json", json.dumps({"done": True}))
         if self.path == "/tg-say":
             for chat, sender, text in body: tg.append({"update_id": 100 + len(tg), "message": {"message_id": 1, "text": text, "chat": {"id": chat}, "from": {"id": sender}}})
             return self.give("application/json", "{}")
@@ -193,7 +201,7 @@ class H(BaseHTTPRequestHandler):
             if "/broken" in self.path: return self.refuse(404, why=f"no such hook {self.path}")
             return self.give("application/json", "{}")
         self.note(body)
-        if re.match(r"\d{3}-", body["model"]): return self.refuse(int(body["model"][:3]))
+        if re.match(r"\d{3}-", body["model"]): return self.refuse(int(body["model"][:3]), 3600 if body["model"].startswith("429") else None)
         if self.path == "/anthropic/v1/messages": return self.claude(body)
         if self.path == "/v1/responses": return self.openai_responses(body)
         msgs = body["messages"]
@@ -256,6 +264,11 @@ class H(BaseHTTPRequestHandler):
             self.ev({"tool_calls": [{"index": 0, "function": {"arguments": args[half:]}}]})
             self.end("tool_calls")
             return
+        elif user.startswith("leak "):
+            _, form, name, args = user.split(" ", 3); call = json.dumps({"name": name, "arguments": json.loads(args)})
+            whole = {"json": f"<tool_call>\n{call}\n</tool_call>", "bare": call, "talk": f"Like this: <tool_call>{call}</tool_call>",
+                "tags": f"<think>let me see</think><tool_call>\n<function={name}>\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in json.loads(args).items()) + "</function>\n</tool_call>"}[form]
+            self.text([whole[i:i + 5] for i in range(0, len(whole), 5)])
         elif user.startswith("echo: "): self.text([user[6:]])
         elif user == "slow":
             self.text([f"word{i} " for i in range(10)], 0.3)

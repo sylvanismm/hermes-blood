@@ -106,3 +106,14 @@ test "the original's schedules mean the same here" {
         for bad in ["abc", "hourx", "30x", "", "m30", "monday banana at 9am", "funday at 9am", "every monday 25am", "every monday 9pm pizza", "0 9 * * FUNDAY"] { assert (try parse_schedule(bad, now)) is .Err(_) }
     }
 }
+
+test "another hermes-blood inherits everything but the lane, the card and what it's given anew" {
+    provide { std.sys.Env.Test } {
+        for (k, v) in [("HERMES_BLOOD_LANE", "quick"), ("HERMES_BLOOD_MODEL", "old"), ("HERMES_KANBAN_TASK", "t1"), ("HERMES_BLOOD_TEST_WEB", "99")] { std.sys.Env.Test.set(k, v) }
+        let plain = child_env("/h", [])
+        assert plain.contains("HERMES_BLOOD_TEST_WEB=99") && plain.contains("HERMES_BLOOD_MODEL=old") && plain.contains("HERMES_BLOOD_HOME=/h")
+        assert !plain.any({ e => e.starts_with("HERMES_BLOOD_LANE") || e.starts_with("HERMES_KANBAN_") })
+        let given = child_env("/h", ["HERMES_BLOOD_LANE=deep", "HERMES_BLOOD_MODEL="])
+        assert given.contains("HERMES_BLOOD_LANE=deep") && given.contains("HERMES_BLOOD_MODEL=") && !given.contains("HERMES_BLOOD_MODEL=old")
+    }
+}

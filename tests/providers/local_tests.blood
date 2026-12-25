@@ -1,0 +1,21 @@
+namespace hermes
+
+test "each local server says how large its window is" {
+    let ps = r#"{"models":[{"name":"qwen3:8b","model":"qwen3:8b","context_length":4096},{"name":"llama3:latest","model":"llama3:latest","context_length":8192}]}"#
+    assert window_in("qwen3:8b", ps, "", "") == (true, 4096) && window_in("llama3", ps, "", "") == (true, 8192)
+    // Not loaded yet: it's Ollama, but the size isn't settled.
+    assert window_in("other", ps, "", "") == (true, 0) && window_in("x", r#"{"models":[]}"#, "", "") == (true, 0)
+    assert window_in("any", "", r#"{"default_generation_settings":{"n_ctx":16384}}"#, "") == (false, 16384)
+    let studio = r#"{"data":[{"id":"a","loaded_context_length":4096,"max_context_length":131072},{"id":"b","max_context_length":32768}]}"#
+    assert window_in("a", "", "", studio) == (false, 4096) && window_in("b", "", "", studio) == (false, 0)
+    assert window_in("a", "<html>", "nope", "{}") == (false, 0)
+}
+
+test "the server's own questions aren't under /v1" {
+    assert near_root("http://localhost:11434/v1") == "http://localhost:11434" && near_root("http://localhost:11434/v1/") == "http://localhost:11434" && near_root("http://localhost:8080") == "http://localhost:8080"
+    for n in LOCAL_SERVERS { assert is_near(builtin_url(n)) }
+}
+
+test "advice fits the server" {
+    assert small_window("http://localhost:11434/v1", "m", 4096).contains("OLLAMA_CONTEXT_LENGTH=64000") && small_window("http://localhost:8080/v1", "m", 4096).contains("-c 64000")
+}

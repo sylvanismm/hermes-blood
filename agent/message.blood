@@ -68,6 +68,8 @@ pub struct Reply {
     pub failure: str = ""
     /// The HTTP-like code of an error sent inside the stream, or 0.
     pub code: u64 = 0
+    /// After "too many requests": the seconds to wait that the server asked for, or 0.
+    pub busy: Option<u64> = .None
     pub reasoning: str = ""
     /// `reasoning_details` items as JSON text, in the order they came.
     pub details: Vec<str>

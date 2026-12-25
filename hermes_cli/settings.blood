@@ -9,6 +9,7 @@ hermes-blood -p NAME ...     any command with another profile
 hermes-blood backup [FILE|snapshot|snapshots|restore ID|prune N]      hermes-blood import FILE
 hermes-blood model [PROVIDER MODEL]      hermes-blood models [WORD]      hermes-blood auth [list|remove NAME]
 hermes-blood fallback [list|add PROVIDER MODEL|remove N|clear|check]      hermes-blood moa [the same]
+hermes-blood lanes [list|add NAME PROVIDER MODEL [EFFORT]|remove NAME [N]|check]      models for subagents and cards, by the kind of work
 hermes-blood tools [list|enable NAME|disable NAME]      hermes-blood toolsets
 hermes-blood mcp [list|add NAME COMMAND-OR-URL ...|remove NAME|enable NAME|disable NAME]
 hermes-blood plugins [list|install FOLDER-or-OWNER/REPO/FOLDER|remove NAME|enable NAME|disable NAME]
@@ -42,6 +43,7 @@ pub fn manage(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWat
         "models" => models_command(ui, home, rest, watch)?
         "fallback" => chain_command(ui, home, rest, false, watch)?
         "moa" => chain_command(ui, home, rest, true, watch)?
+        "lanes" => lanes_command(ui, home, rest, watch)?
         "toolsets" => show_toolsets(ui, home)?
         "approvals" => approvals_command(ui, home, cwd, rest)?
         "bundles" => bundles_command(ui, home, rest)?
@@ -184,8 +186,10 @@ fn full_config() -> Config {
     words.insert("x", "x")
     let hooks: Map<str, Vec<Hook>> = Map.new()
     hooks.insert("x", [])
+    let lanes: Map<str, Vec<Fallback>> = Map.new()
+    lanes.insert("x", [f.clone()])
     Config {
-        base_url: "x", model: "x", allow_commands: ["x"], web_hosts: ["x"], provider: "x", fallbacks: [f.clone()], personality: "x", personalities: words, reasoning: "x", hooks, advisors: [f.clone()],
+        base_url: "x", model: "x", allow_commands: ["x"], web_hosts: ["x"], provider: "x", fallbacks: [f.clone()], lanes, repair_calls: "x", personality: "x", personalities: words, reasoning: "x", hooks, advisors: [f.clone()],
         image_model: .Some(f.clone()), voice_model: .Some(f.clone()), video_model: .Some(f.clone()), speech_model: .Some(f.clone()), disabled_tools: ["x"], enabled_tools: ["x"], mcp_servers: "{\"x\":1}",
         search: "x", approvals: "x", busy: "x", skin: "x", verbose: "x"
     }
@@ -210,7 +214,7 @@ fn pin_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.pin"
 
 fn drop_session(home: str, id: str) needs { std.sys.Fs } fails { Failed } {
     try { std.sys.Fs.remove(session_path(home, id))? } catch { e => fail Failed { msg: io_text(e) } }
-    for p in [title_path(home, id), pin_path(home, id), checkpoint_path(home, id)] { std.sys.Fs.remove(p) ?? () }
+    for p in [title_path(home, id), goal_path(home, id), pin_path(home, id), checkpoint_path(home, id)] { std.sys.Fs.remove(p) ?? () }
 }
 
 /// The sessions nobody wrote in for `days` days, but not the pinned ones.
@@ -493,6 +497,50 @@ fn models_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher) 
     ui.tell("${ui.dim("$n models at ${clean(p.name)}")}\n")
 }
 
+/// Whether each model's server answers and lists it.
+fn check_models(ui: Ui, saved: Vec<Provider>, list: Vec<Fallback>, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    for f in list {
+        let said = match find_provider(saved, f.provider) {
+            .None => "isn't a saved provider"
+            .Some(p) => try { if list_models(p.base_url, p.active_key(), watch)?.any({ m => m.0 == f.model }) { "ok" } else { "answers, but doesn't list this model" } } catch { Failed { msg } => one_line(msg, 200) }
+        }
+        ui.tell("${clean(f.model)} at ${clean(f.provider)}  ${if said == "ok" { ui.dim(said) } else { ui.red(clean(said)) }}\n")
+    }
+}
+
+/// `hermes-blood lanes`: which models do which kind of work.
+fn lanes_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cfg = load_config(home)?
+    let lanes = cfg.lanes.clone()
+    let saved = load_providers(home, mut cfg)?
+    let what = if w.is_empty() { "list" } else { w[0].clone() }
+    if what == "check" { for name in lanes.keys() { ui.tell("${ui.white(name)}\n"); check_models(ui, saved, lanes.get(name) ?? [], watch) }; return }
+    if what == "add" && (w.len() == 4 || w.len() == 5) {
+        if !valid_skill_name(w[1]) { fail Failed { msg: "a lane's name has lowercase letters, digits, - and _" } }
+        if find_provider(saved, w[2]) is .None { fail Failed { msg: "'${w[2]}' isn't a saved provider. Add it with: hermes-blood setup" } }
+        if w.len() == 5 && !EFFORTS.any({ e => e == w[4] }) { fail Failed { msg: "the effort is none, minimal, low, medium, high, xhigh or max" } }
+        let chain = lanes.get(w[1]) ?? []
+        chain.push(Fallback { provider: w[2].clone(), model: w[3].clone(), effort: if w.len() == 5 { w[4].clone() } else { "" } })
+        lanes.insert(w[1].clone(), chain)
+    } else if what == "remove" && (w.len() == 2 || w.len() == 3) {
+        let chain = lanes.get(w[1]) ?? fail Failed { msg: "there's no lane '${w[1]}'" }
+        let n = if w.len() == 3 { std.text.parse_u64(w[2]) ?? 0 } else { 0 }
+        if w.len() == 3 && (n == 0 || n > chain.len()) { fail Failed { msg: "give the number of one in the lane" } }
+        if n > 0 { let _ = chain.try_remove(n - 1) }
+        if n == 0 || chain.is_empty() { let _ = lanes.remove(w[1]) } else { lanes.insert(w[1].clone(), chain) }
+    } else if what != "list" { fail Failed { msg: "use list, add NAME PROVIDER MODEL [EFFORT], remove NAME [N] or check" } }
+    if what != "list" { change_config(home) { mut c => c.lanes = lanes.clone() }? }
+    let names = [k.clone() for k in lanes.keys()]
+    names.sort()
+    for name in names {
+        ui.tell("${ui.white(name)}\n")
+        let chain = lanes.get(name) ?? []
+        for i in 0..chain.len() { ui.tell("  ${i + 1}. ${clean(chain[i].model)} ${ui.dim("at ${clean(chain[i].provider)}${if chain[i].effort.is_empty() { "" } else { ", effort ${clean(chain[i].effort)}" }}")}\n") }
+    }
+    if names.is_empty() { ui.tell("${ui.dim("no lanes yet, so subagents use the chat's model. Add one with: hermes-blood lanes add quick PROVIDER MODEL low")}\n") }
+}
+
 /// `hermes-blood fallback` and `hermes-blood moa`: the two lists of models in config.json.
 fn chain_command(ui: Ui, home: str, w: Vec<str>, advisors: bool, watch: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
@@ -501,13 +549,7 @@ fn chain_command(ui: Ui, home: str, w: Vec<str>, advisors: bool, watch: std.sys.
     let saved = load_providers(home, mut cfg)?
     let what = if w.is_empty() { "list" } else { w[0].clone() }
     if what == "check" {
-        for f in list {
-            let said = match find_provider(saved, f.provider) {
-                .None => "isn't a saved provider"
-                .Some(p) => try { if list_models(p.base_url, p.active_key(), watch)?.any({ m => m.0 == f.model }) { "ok" } else { "answers, but doesn't list this model" } } catch { Failed { msg } => one_line(msg, 200) }
-            }
-            ui.tell("${clean(f.model)} at ${clean(f.provider)}  ${if said == "ok" { ui.dim(said) } else { ui.red(clean(said)) }}\n")
-        }
+        check_models(ui, saved, list, watch)
         return
     }
     if what == "add" && w.len() == 3 {
@@ -607,7 +649,7 @@ const COMPLETION: str = r#"
 # hermes-blood completion | Out-String | Invoke-Expression     (add that line to $PROFILE)
 Register-ArgumentCompleter -Native -CommandName hermes-blood -ScriptBlock {
     param($word)
-    'setup','doctor','browser','cron','gateway','skills','config','sessions','profile','backup','import','model','models','auth','fallback','moa','tools','toolsets','mcp','hooks','approvals','memory','bundles','curator','journey','blueprint','suggestions','worktree','checkpoints','status','usage','insights','prompt-size','dump','logs','pause','resume','verify','security','send','webhook','sandbox','a2a','serve','acp','vault','kanban','skin','completion','update','uninstall','version' | Where-Object { $_ -like "$word*" }
+    'setup','doctor','browser','cron','gateway','skills','config','sessions','profile','backup','import','model','models','auth','fallback','lanes','moa','tools','toolsets','mcp','hooks','approvals','memory','bundles','curator','journey','blueprint','suggestions','worktree','checkpoints','status','usage','insights','prompt-size','dump','logs','pause','resume','verify','security','send','webhook','sandbox','a2a','serve','acp','vault','kanban','skin','completion','update','uninstall','version' | Where-Object { $_ -like "$word*" }
 }
 "#
 

@@ -1,0 +1,75 @@
+/// The line's memory: Ctrl+Z, and long pastes that stand in it as a few words until it's sent.
+namespace hermes
+
+/// Steps that Ctrl+Z can take back.
+const UNDO_STEPS: u64 = 100
+/// A paste of this many lines or bytes is folded.
+const PASTE_LINES: u64 = 6
+const PASTE_BYTES: u64 = 1000
+
+/// Keeps the line as it is before a change. A run of typed characters is one step.
+fn Live.remember(mut l: Live, typed: bool) {
+    if typed && l.run { return }
+    l.run = typed
+    l.undo.push((l.text.clone(), l.at))
+    if l.undo.len() > UNDO_STEPS { let _ = l.undo.try_remove(0) }
+}
+
+/// Ctrl+Z. False when there's nothing to take back.
+fn Live.undo_typing(mut l: Live) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if l.undo.is_empty() { return false }
+    let (text, at) = l.undo[l.undo.len() - 1].clone()
+    l.undo.truncate(l.undo.len() - 1)
+    l.run = false
+    l.text = text
+    l.at = at
+    l.changed()
+    true
+}
+
+/// The line with every paste in full.
+fn Live.whole(l: Live) -> str {
+    let out = l.text.clone()
+    for (sign, text) in l.pastes { out = out.replace(sign, text) }
+    out
+}
+
+/// Empties the line and returns what stood there, which is kept for the arrow up.
+fn Live.take_line(mut l: Live) -> str needs { std.sys.Env, std.sys.Fs } {
+    let s = join_lines(l.whole().split("\n"))
+    l.keep_past(s)
+    l.back = 0
+    l.pastes = []
+    l.undo = []
+    l.set("")
+    s
+}
+
+/// Folds what has just been pasted at `from`, when it's long. Its spaces don't break, so it moves like one word.
+fn Live.fold_paste(mut l: Live, from: u64) needs { std.sys.Env, std.sys.Fs } {
+    if from >= l.at || !l.text.is_char_boundary(from) { return }
+    let added = l.text[from..l.at].clone()
+    let lines = added.split("\n").len()
+    if lines < PASTE_LINES && added.len() < PASTE_BYTES { return }
+    let sign = "[Pasted #${l.pastes.len() + 1}: ${if lines < PASTE_LINES { "${thousands(added.len())} characters" } else { "$lines lines" }}]".replace(" ", "\u{a0}")
+    l.text = "${l.text[0..from]}$sign${l.text[l.at..]}"
+    l.at = from + sign.len()
+    l.pastes.push((sign, added))
+    l.changed()
+}
+
+/// The place one character to the left or right, where a folded paste counts as one.
+fn Live.left(l: Live) -> u64 {
+    for (sign, _) in l.pastes { if l.text[0..l.at].ends_with(sign) { return l.at - sign.len() } }
+    before(l.text, l.at)
+}
+fn Live.right(l: Live) -> u64 {
+    for (sign, _) in l.pastes { if l.text[l.at..].starts_with(sign) { return l.at + sign.len() } }
+    after(l.text, l.at)
+}
+
+/// `at`, or the start of the folded paste it would be inside of.
+fn Live.outside(l: Live, at: u64) -> u64 {
+    for (sign, _) in l.pastes { let from = std.text.find(l.text, sign) ?? continue; if at > from && at < from + sign.len() { return from } }
+    at
+}

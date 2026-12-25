@@ -2,7 +2,7 @@
 namespace hermes
 
 /// (group, name, what it does, how it's used). The words are the original's where the command does the same.
-const COMMANDS: [(str, str, str, str); 87] = [
+const COMMANDS: [(str, str, str, str); 89] = [
     ("Session", "new", "Start a new session (fresh session ID + history)", ""),
     ("Session", "clear", "Clear screen", ""),
     ("Session", "redraw", "Force a full UI repaint (recovers from terminal drift)", ""),
@@ -29,11 +29,11 @@ const COMMANDS: [(str, str, str, str); 87] = [
     ("Context", "context", "Show what fills the context window", ""),
     ("Background & Automation", "bg", "Run a prompt in a separate background session", "<prompt>"),
     ("Background & Automation", "btw", "Ask a side question about the current conversation without adding to it", "<question>"),
-    ("Background & Automation", "agents", "Show active agents and running tasks", ""),
+    ("Background & Automation", "agents", "Show active agents and running tasks, look into one or stop it", "[tail <id> | stop <id>]"),
     ("Background & Automation", "journey", "Open the learning journey timeline", "[delete <id>|edit <id>]"),
     ("Background & Automation", "queue", "Queue a prompt for the next turn, or list/rm/clear queued prompts", "[<prompt>|list|rm N|clear]"),
     ("Background & Automation", "steer", "Inject a message after the next tool call without interrupting", "<prompt>"),
-    ("Background & Automation", "goal", "Set a standing goal to work on across turns until achieved", "[text | show | pause | resume | clear]"),
+    ("Background & Automation", "goal", "Set a standing goal to work on across turns until achieved", "[text | gate <command> | show | resume | clear]"),
     ("Background & Automation", "refine", "Review this conversation now and save lessons to memory/skills", "[focus instructions]"),
     ("Background & Automation", "loop", "Re-run a prompt on a recurring interval in this session", "[interval] <prompt>"),
     ("Background & Automation", "moa", "Ask your other models first, then answer", "<prompt> | list | add <provider> <model> | clear"),
@@ -58,8 +58,10 @@ const COMMANDS: [(str, str, str, str); 87] = [
     ("Configuration", "model", "Switch model", "[provider] [model]"),
     ("Configuration", "models", "List the server's models", ""),
     ("Configuration", "fallback", "Models to try when the current one fails", "[list | add <provider> <model> | clear]"),
+    ("Configuration", "lanes", "Models for subagents and cards, by the kind of work", "[list | add <name> <provider> <model> [effort] | remove <name> [n] | check]"),
     ("Configuration", "personality", "Set a predefined personality", "[name]"),
     ("Configuration", "statusbar", "Toggle the context/model status bar", "[on|off]"),
+    ("Configuration", "alerts", "Ring when a long turn ends or a yes is needed, and show progress in the taskbar", "[on|off]"),
     ("Configuration", "timestamps", "Toggle timestamps on messages", "[on|off]"),
     ("Configuration", "verbose", "Cycle tool progress display", "[off|new|all]"),
     ("Configuration", "yolo", "Toggle YOLO mode (skip dangerous command approvals)", ""),

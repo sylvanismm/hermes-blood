@@ -1,0 +1,70 @@
+namespace hermes
+
+const LEAK_TOOLS: str = r#"[{"type":"function","function":{"name":"terminal","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"background":{"type":"boolean"}}}}}]"#
+
+/// The calls as "name arguments|name arguments", "-" when there are none.
+fn leaks_in(text: str) -> str {
+    let .Some((calls, _)) = leaked_calls(text, LEAK_TOOLS) else { return "-" }
+    std.text.join(["${c.function.name} ${c.function.arguments}" for c in calls], "|")
+}
+
+test "calls written as text are found in each of the usual forms" {
+    let ls = r#"terminal {"command":"ls"}"#
+    for t in [
+        r#"<tool_call>{"name":"terminal","arguments":{"command":"ls"}}</tool_call>"#,
+        "<tool_call>\n{\"name\":\"terminal\",\"arguments\":{\"command\":\"ls\"}}",
+        "<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
+        "<function_calls><invoke name=\"terminal\"><parameter name=\"command\">ls</parameter></invoke></function_calls>",
+        "<｜DSML｜function_calls><｜DSML｜invoke name=\"terminal\"><｜DSML｜parameter name=\"command\">ls</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>",
+        r#"[TOOL_CALLS][{"name":"terminal","arguments":{"command":"ls"}}]"#,
+        r#"{"name":"terminal","parameters":{"command":"ls"}}"#,
+        r#"{"tool_calls":[{"function":{"name":"terminal","arguments":"{\"command\":\"ls\"}"}}]}"#,
+        "```json\n{\"name\":\"terminal\",\"arguments\":{\"command\":\"ls\"}}\n```",
+    ] { assert leaks_in(t) == ls }
+    let two = r#"<tool_call>{"name":"terminal","arguments":{"command":"a"}}</tool_call><tool_call>{"name":"terminal","arguments":{"command":"b"}}</tool_call>"#
+    assert leaks_in(two) == r#"terminal {"command":"a"}|terminal {"command":"b"}"#
+}
+
+test "values get the type that the tool asks for" {
+    let got = leaks_in("<function=terminal><parameter=command>\n12\n</parameter><parameter=timeout>30</parameter><parameter=background>True</parameter></function>")
+    assert got == r#"terminal {"command":"12","timeout":30,"background":true}"#
+}
+
+test "a thought before the call is kept apart" {
+    let .Some((calls, thought)) = leaked_calls("<think>look first</think>\n<tool_call>{\"name\":\"terminal\",\"arguments\":{}}</tool_call>", LEAK_TOOLS) else { assert false; return }
+    assert calls.len() == 1 && thought == "look first"
+}
+
+test "nothing runs that isn't clearly a call" {
+    for t in [
+        "Use this:\n<tool_call>{\"name\":\"terminal\",\"arguments\":{\"command\":\"ls\"}}</tool_call>",
+        "<tool_call>{\"name\":\"terminal\",\"arguments\":{\"command\":\"ls\"}}</tool_call> would list the files",
+        r#"<tool_call>{"name":"format_disk","arguments":{}}</tool_call>"#,
+        r#"<tool_call>{"name":"terminal","arguments":{"command":"l"#,
+        "<function=terminal><parameter=command>ls",
+        "<function=terminal><parameter=command>ls</parameter><parameter=command>rm</parameter></function>",
+        r#"{"name":"terminal","description":"runs a command"}"#,
+        r#"{"name":"terminal","arguments":[1]}"#, r#"{"name":"Ada","age":3}"#, "[]", "{}", "", "Hello.",
+        "```json\n{\"name\":\"terminal\",\"arguments\":{}}\n```\nand\n```json\n{}\n```",
+    ] { assert leaks_in(t) == "-" }
+}
+
+test "only text that may become a call is held back" {
+    for t in ["<", "<tool", "<tool_call>{", "[TOOL", "```json\n{\"name\"", "{\"name\": \"terminal\"", "  <function=x", "<think>so", "<think>so</think>\n<tool"] { assert may_be_call(t) }
+    for t in ["Hello", "<b>bold</b>", "[1] a source", "<think>so</think>\nHello", "```python\nprint(1)", "{\"city\": \"Rome\", \"people\": 2800000, \"river\": \"Tiber\"}"] { assert !may_be_call(t) }
+}
+
+test "servers far away are left alone unless asked" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let cfg = load_config("/h")?
+        cfg.base_url = "http://localhost:11434/v1"
+        assert repairs_calls(cfg)
+        cfg.repair_calls = "off"
+        assert !repairs_calls(cfg)
+        cfg.repair_calls = ""
+        cfg.base_url = "https://openrouter.ai/api/v1"
+        assert !repairs_calls(cfg)
+        cfg.repair_calls = "always"
+        assert repairs_calls(cfg)
+    }
+}

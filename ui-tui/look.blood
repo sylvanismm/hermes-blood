@@ -446,6 +446,66 @@ fn hunk_part(at: u64, count: u64) -> str { "${if count == 0 { at } else { at + 1
 
 fn lines_of(s: str) -> Vec<str> { [l.trim_matches("\r") for l in (if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }).split("\n")] }
 
+/// Rows of the parts of a diff, with line numbers and a sign where lines are left out. `w` is the room for the text.
+pub fn diff_rows(ui: Ui, lines: Vec<(u32, str)>, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let (old, new) = (0u64, 0u64)
+    let most: u64 = 1
+    for (sign, text) in lines { if sign == '@' { most = std.num.max(most, std.num.max(hunk_start(text, "-"), hunk_start(text, "+")) + lines.len()) } }
+    let wide = "$most".len()
+    for (sign, text) in lines {
+        if sign == '@' {
+            if !out.is_empty() { out.push("${" ".repeat(wide)} ${ui.ink(BAR_DIM, "⋮")}") }
+            old = hunk_start(text, "-")
+            new = hunk_start(text, "+")
+            continue
+        }
+        let n = if sign == '-' { "$old" } else { "$new" }
+        if sign != '+' { old += 1 }
+        if sign != '-' { new += 1 }
+        let parts = card_rows(clean(text.replace("\t", "    ")), std.num.max(w, wide + 12) - wide - 1, "")
+        for i in 0..parts.len() {
+            let number = ui.ink(BAR_DIM, "${" ".repeat(wide - if i == 0 { n.len() } else { 0 })}${if i == 0 { n.clone() } else { "" }}")
+            out.push("$number ${match sign {
+                '+' => ui.paint("${color_code(0xd5e8d8, 38)}${color_code(0x16301d, 48)}", "+${parts[i]}")
+                '-' => ui.paint("${color_code(0xf3d3d5, 38)}${color_code(0x45181c, 48)}", "-${parts[i]}")
+                _ => ui.ink(BANNER_DIM, " ${parts[i]}")
+            }}")
+        }
+    }
+    out
+}
+
+/// The line a part begins at, from `@@ -12,3 +14,5 @@`.
+fn hunk_start(s: str, sign: str) -> u64 {
+    let at = std.text.find(s, " $sign") ?? return 0
+    let from = at + 2
+    std.text.parse_u64(s[from..std.text.skip_bytes(s, from) { b => b >= '0' && b <= '9' }]) ?? 0
+}
+
+/// What `git diff` printed, file by file: its name, a word about it, and its lines as diff_lines has them.
+pub fn git_files(text: str) -> Vec<(str, str, Vec<(u32, str)>)> {
+    let out: Vec<(str, str, Vec<(u32, str)>)> = []
+    let inside = false
+    for l in text.split("\n") {
+        if l.starts_with("diff --") {
+            // An odd name stands in quotes, without the sign; then the line says it whole.
+            let at = std.text.rfind(l, " b/") ?? 0
+            let name = if at > 0 { l[at + 3..].clone() } else { l[7..].clone() }
+            out.push((name, "", []))
+            inside = false
+            continue
+        }
+        if out.is_empty() { continue }
+        let n = out.len() - 1
+        if l.starts_with("@@") { inside = true; out[n].2.push(('@', l.clone())) }
+        else if inside { if l.starts_with("+") { out[n].2.push(('+', l[1..].clone())) } else if l.starts_with("-") { out[n].2.push(('-', l[1..].clone())) } else if l.starts_with(" ") { out[n].2.push((' ', l[1..].clone())) } }
+        else if l.starts_with("new file") { out[n].1 = "new" } else if l.starts_with("deleted file") { out[n].1 = "deleted" }
+        else if l.starts_with("rename from ") { out[n].1 = "was ${l[12..]}" } else if l.starts_with("Binary files") { out[n].1 = "binary" }
+    }
+    out
+}
+
 /// The edit under its row, behind a faint line. Those that count are in the line that ends the turn.
 fn Agent.show_edit(mut a: Agent, e: FileEdit, counts: bool) needs { std.sys.Stdio } {
     let ui = a.ui
@@ -456,18 +516,7 @@ fn Agent.show_edit(mut a: Agent, e: FileEdit, counts: bool) needs { std.sys.Stdi
     let side = "  ${ui.ink(RULE, "│")}"
     let name = if e.path.starts_with("${a.cwd}\\") { e.path[a.cwd.len() + 1..].clone() } else { e.path.clone() }
     let out: str = "$side ${ui.bold(clean(name))}\n"
-    let w = std.num.max(ui.width, 24) - 6
-    for i in 0..std.num.min(lines.len(), DIFF_ROWS) {
-        let (sign, text) = (lines[i].0, clean(lines[i].1.replace("\t", "    ")))
-        for r in card_rows(text, w, "") {
-            out.push("$side ${match sign {
-                '@' => ui.ink(BAR_DIM, r)
-                '+' => ui.paint("${color_code(0xd5e8d8, 38)}${color_code(0x16301d, 48)}", "+$r")
-                '-' => ui.paint("${color_code(0xf3d3d5, 38)}${color_code(0x45181c, 48)}", "-$r")
-                _ => ui.ink(BANNER_DIM, " $r")
-            }}\n")
-        }
-    }
+    for r in diff_rows(ui, [lines[i].clone() for i in 0..std.num.min(lines.len(), DIFF_ROWS)], std.num.max(ui.width, 24) - 6) { out.push("$side $r\n") }
     if lines.len() > DIFF_ROWS { out.push("$side ${ui.dim("… ${lines.len() - DIFF_ROWS} more lines")}\n") }
     say(out)
 }

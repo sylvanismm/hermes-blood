@@ -55,6 +55,7 @@ pub fn Agent.branch(mut a: Agent, name: str) needs { std.sys.Fs, std.sys.Stdio, 
     rewrite_session(a.home, id, a.msgs)?
     set_title(a.home, id, if name.is_empty() { "${title_of(a.home, old, a.msgs)} (branch)" } else { name })?
     a.id = id
+    a.keep_goal()
     a.ui.tell("${a.ui.dim("this is now a copy, ${a.id}. The original stays at $old")}\n")
 }
 

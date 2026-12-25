@@ -24,6 +24,10 @@ pub struct Config {
     pub provider: str = ""
     /// What to try, in order, when the current model fails.
     @std.Json(omit_empty: true) pub fallbacks: Vec<Fallback> = []
+    /// Models by the kind of work, such as "quick" and "deep", for subagents and board cards. Each has its own fallbacks after it.
+    @std.Json(omit_empty: true) pub lanes: Map<str, Vec<Fallback>> = Map.new()
+    /// Runs tool calls that a model wrote as plain text: "always", "off", or "" for servers nearby only.
+    @std.Json(omit_empty: true) pub repair_calls: str = ""
     /// The voice picked with /personality, and the user's own ones by name.
     @std.Json(omit_empty: true) pub personality: str = ""
     @std.Json(omit_empty: true) pub personalities: Map<str, str> = Map.new()
@@ -57,7 +61,11 @@ pub struct Config {
     pub footer: bool = false
     /// The line under the prompt's box, and the time of each message.
     pub statusbar: bool = true
+    /// The bell when a turn of more than 10 seconds ends or a yes is needed, and progress in the taskbar.
+    pub alerts: bool = true
     pub timestamps: bool = false
+    /// Notes to the model when it repeats itself, says "done" after a failed test or breaks a file's syntax.
+    pub guards: bool = true
     /// The model gives a new chat its title, with one small request.
     pub auto_titles: bool = true
     /// After a reply, the model guesses what you may write next: "off" never, "always" also with a server of your own.

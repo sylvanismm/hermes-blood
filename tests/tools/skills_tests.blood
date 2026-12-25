@@ -20,6 +20,9 @@ test "skills can be made, listed, patched and removed, all or nothing" {
         assert list.len() == 1 && list[0].name == "demo" && list[0].category == "dev" && list[0].description == "Use when testing."
         assert view_skill("/h", "demo", "")?.contains("Do it well.") && view_skill("/h", "demo", "")?.contains("references/a.md")
         assert view_skill("/h", "demo", "references/a.md")? == "ref"
+        std.sys.Fs.make_dir_all("/h/skills/dev/demo/toolkit/scripts")?
+        std.sys.write_text("/h/skills/dev/demo/toolkit/scripts/a.py", "print(1)")?
+        assert view_skill("/h", "demo", "")?.contains("- toolkit/scripts/a.py") && view_skill("/h", "demo", "toolkit/scripts/a.py")? == "print(1)"
         for p in ["../../../x", "/etc/x", "C:/x", "a/../../x"] { assert (try view_skill("/h", "demo", p)) is .Err(_) }
         let half = try manage_skills("/h", [
             SkillOp { action: "write_file", name: "demo", file_path: "references/b.md", file_content: "b" }, SkillOp { action: "patch", name: "demo", old_string: "nope", new_string: "" },

@@ -90,3 +90,37 @@ test "context sizes from model lists" {
 test "running out of credit isn't a passing failure" {
     assert is_no_credit("{\"error\":{\"code\":\"insufficient_quota\"}}") && is_no_credit("Your credit balance is too low") && !is_no_credit("rate limit reached, try again in 2s")
 }
+
+test "a busy model rests as long as it asks, or longer each time" {
+    assert rest_seconds(30, 5) == 30 && rest_seconds(999999, 0) == 86400
+    assert rest_seconds(0, 0) == 60 && rest_seconds(0, 1) == 120 && rest_seconds(0, 99) == 14400
+}
+
+test "a lane picks its first model at a saved provider, and the rest stand by" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/config.json", r#"{"lanes":{"quick":[{"provider":"gone","model":"a"},{"provider":"openai","model":"b","effort":"low"},{"provider":"openai","model":"c"}],"empty":[]}}"#)?
+        let cfg = load_config("/h")?
+        cfg.reasoning = "high"
+        let saved: Vec<Provider> = [Provider { name: "openai", base_url: "https://api.openai.com/v1", key: "k", model: "b", context_tokens: 7000 }]
+        let c = on_lane(cfg, "quick", saved)?
+        assert c.provider == "openai" && c.model == "b" && c.reasoning == "low" && c.context_tokens == 7000 && c.base_url == "https://api.openai.com/v1"
+        assert c.fallbacks.len() == 1 && c.fallbacks[0].model == "c"
+        for n in ["empty", "nope"] { assert (try on_lane(cfg, n, saved)) is .Err(_) }
+    }
+}
+
+test "tools offer the lanes, and stay as they are without any" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/config.json", r#"{"lanes":{"quick":[{"provider":"openai","model":"say \"b\""}],"deep":[{"provider":"openai","model":"c"}]}}"#)?
+        let cfg = load_config("/h")?
+        for (tool, last) in [(DELEGATE_TOOLS, "\"required\":[\"goal\"]"), (BOARD_TOOLS, "\"required\":[\"title\",\"assignee\"]")] {
+            let with = with_lanes(cfg, tool.trim(), last)
+            assert with.contains("\"lane\":{\"type\":\"string\",\"enum\":[\"deep\",\"quick\"]") && (try std.json.Value.parse("[$with]")) is .Ok(_)
+            let none = cfg.clone()
+            none.lanes = Map.new()
+            assert with_lanes(none, tool.trim(), last) == tool.trim()
+        }
+    }
+}

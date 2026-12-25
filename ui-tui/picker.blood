@@ -1,0 +1,142 @@
+/// Lists above the line to pick from, narrowed down by typing: earlier chats, models, and what was typed before.
+namespace hermes
+
+/// A row: what it says, a word at its end, and the heading it stands under.
+pub struct Choice { pub text: str, pub note: str = "", pub head: str = "" }
+
+/// Stands in `asks` while what is typed narrows a list.
+const FILTER: str = "filter"
+/// Chats a list shows. Each is read for it.
+// shortcut: older ones are only found with /resume WORDS; keep an index of titles if that's not enough.
+const CHATS_SHOWN: u64 = 300
+
+/// The places of the rows that hold every word of `find`.
+pub fn choices_for(list: Vec<Choice>, find: str) -> Vec<u64> {
+    let words = std.text.split_whitespace(std.text.ascii_lower_str(find))
+    let out: Vec<u64> = []
+    for i in 0..list.len() { let text = std.text.ascii_lower_str("${list[i].text} ${list[i].head}"); if words.all({ w => text.contains(w) }) { out.push(i) } }
+    out
+}
+
+/// The list as rows of at most `w` columns, about `room` of them, with the one at `at` in view.
+pub fn choice_rows(ui: Ui, title: str, list: Vec<Choice>, hits: Vec<u64>, at: u64, w: u64, room: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let (picked, head) = (0u64, "")
+    let notes: u64 = 0
+    for n in hits { notes = std.num.max(notes, std.num.min(std.text.str_width(list[n].note), w / 2)) }
+    let texts = std.num.max(w, notes + 16) - notes - 8
+    // Beside a short text, a word at the far edge would be hard to follow.
+    let longest: u64 = 0
+    for n in hits { longest = std.num.max(longest, std.text.str_width(clean(list[n].text))) }
+    texts = std.num.min(texts, std.num.max(longest, 24))
+    for i in 0..hits.len() {
+        let c = list[hits[i]]
+        if c.head != head { head = c.head.clone(); rows.push("  ${ui.ink(BANNER_DIM, clean(head))}") }
+        if i == at { picked = rows.len() }
+        let text = fit(clean(c.text), texts)
+        rows.push("  ${if i == at { ui.strong(ACCENT, "❯ $text") } else { "  ${ui.ink(BANNER_TEXT, text)}" }}  ${ui.ink(BAR_DIM, clean(c.note))}")
+    }
+    if rows.is_empty() { rows.push("  ${ui.ink(BANNER_DIM, "  nothing matches")}") }
+    // One more row than the picked one, so it shows that the list goes on.
+    let from = std.num.min(if picked + 2 > room { picked + 2 - room } else { 0 }, rows.len() - std.num.min(rows.len(), room))
+    let out: Vec<str> = ["  ${ui.strong(BAR_STRONG, title)}  ${ui.ink(BAR_DIM, if hits.len() == list.len() { "${list.len()}" } else { "${hits.len()} of ${list.len()}" })}"]
+    for i in from..std.num.min(rows.len(), from + room) { out.push(rows[i].clone()) }
+    out.push("  ${ui.ink(BAR_DIM, "↑↓ choose · Enter takes it · type to filter · Esc back")}")
+    [cut_row(r, w) for r in out]
+}
+
+/// Lets the user pick a row, `start` first. None after Esc or Ctrl+C. What was typed before is back in the line after it.
+pub fn Live.choose(mut l: Live, title: str, list: Vec<Choice>, start: u64, find: str, watch: std.sys.SignalWatcher) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env } {
+    let at = start
+    let draft = l.text.clone()
+    l.asks = FILTER
+    l.set(find)
+    defer { l.above = []; l.asks = ""; l.undo = []; l.set(draft); l.wipe() }
+    while true {
+        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { return .None }
+        let hits = choices_for(list, l.text)
+        for k in keys_now() {
+            let last = std.num.max(hits.len(), 1) - 1
+            match k.vk {
+                27 => return .None
+                13 => if at < hits.len() { return .Some(hits[at]) }
+                38 => at -= std.num.min(at, 1)
+                40 => at = std.num.min(at + 1, last)
+                33 => at -= std.num.min(at, 10)
+                34 => at = std.num.min(at + 10, last)
+                _ => {
+                    let was = l.text.clone()
+                    if l.press(k, false) is .Leave { return .None }
+                    if l.text != was { at = 0; hits = choices_for(list, l.text) }
+                }
+            }
+        }
+        let (w, h) = screen_size()
+        // The heading, the hint, the line between its rules and the status take the rest.
+        l.above = choice_rows(l.ui, title, list, hits, at, std.num.max(w, 24) - 2, std.num.max(h, 16) - 12)
+        l.draw()
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    .None
+}
+
+/// Ctrl+R: what was typed before, the newest first. What stands in the line already narrows it.
+pub fn Live.find_past(mut l: Live, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env } {
+    let texts: Vec<str> = []
+    for i in 0..l.past.len() { let p = l.past[l.past.len() - 1 - i]; if !texts.contains(p) { texts.push(p.clone()) } }
+    let find = if l.text.contains("\n") { "" } else { l.text.clone() }
+    if l.choose("Typed before", [Choice { text: one_line(t, 300) } for t in texts], 0, find, watch) is .Some(n) { l.set(texts[n]) }
+}
+
+/// How long ago, in words.
+pub fn ago(s: i64) -> str {
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 86400 { "${s / 3600} h ago" } else if s < 172800 { "1 day ago" } else { "${s / 86400} days ago" }
+}
+
+/// The heading for a day: by the calendar of this PC.
+fn day_head(t: i64, now: i64) -> str needs { std.sys.Clock } {
+    let (day, today, before) = (show_time(t), show_time(now), show_time(now - 86400))
+    if day.len() < 10 || today.len() < 10 || before.len() < 10 { return "" }
+    if day[0..10] == today[0..10] { "Today" } else if day[0..10] == before[0..10] { "Yesterday" } else if now - t < 604800 { "The last 7 days" } else { day[0..7].clone() }
+}
+
+/// /resume without words. The chat that is picked, or "".
+pub fn Agent.pick_session(mut a: Agent, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env } {
+    let now = unix_now()
+    let all: Vec<(i64, str)> = []
+    for id in list_sessions(a.home) {
+        if id == a.id { continue }
+        if (try std.sys.Fs.stat(session_path(a.home, id))) is .Ok(s) { all.push((s.modified.ns / 1_000_000_000, id.clone())) }
+    }
+    all.sort_by({ x, y => y.0.cmp(x.0) })
+    all.truncate(CHATS_SHOWN)
+    if all.is_empty() { a.ui.tell("${a.ui.dim("no other chats yet")}\n"); return "" }
+    let list: Vec<Choice> = []
+    for (t, id) in all {
+        let lines = [l.clone() for l in (read_if_exists(session_path(a.home, id)) ?? "").split("\n") if !l.trim().is_empty()]
+        let first: Vec<Msg> = []
+        for l in lines { if (try std.json.decode<Msg>(l)) is .Ok(m) && m.role == "user" { first.push(m.clone()); break } }
+        list.push(Choice { text: title_of(a.home, id, first), note: "${fit("${lines.len()} message${if lines.len() == 1 { "" } else { "s" }}", 14)} ${ago(now - t)}", head: day_head(t, now) })
+    }
+    if a.live.choose("Resume", list, 0, "", watch) is .Some(n) { all[n].1.clone() } else { "" }
+}
+
+/// /model without words: the models of the server, and the last one of every other provider. "" or what /model takes.
+pub fn Agent.pick_from_models(mut a: Agent, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process } {
+    a.live.above = ["  ${a.ui.dim("asking ${clean(a.cfg.provider)} for its models…")}"]
+    a.live.draw()
+    let mine = try { list_models(a.cfg.base_url, a.key, watch)? } catch { _ => [] }
+    a.live.above = []
+    if !mine.any({ m => m.0 == a.cfg.model }) { let all: Vec<(str, u64)> = [(a.cfg.model.clone(), a.cfg.context_tokens)]; for m in mine { all.push(m.clone()) }; mine = all }
+    let list: Vec<Choice> = []
+    let words: Vec<str> = []
+    let at: u64 = 0
+    for m in mine {
+        if m.0 == a.cfg.model { at = list.len() }
+        list.push(Choice { text: m.0.clone(), note: "${if m.1 > 0 { short_tokens(m.1) } else { "" }}${if m.0 == a.cfg.model { "  in use" } else { "" }}", head: a.cfg.provider.clone() })
+        words.push("${a.cfg.provider} ${m.0}")
+    }
+    for p in a.providers { if p.name != a.cfg.provider && !p.model.is_empty() { list.push(Choice { text: p.model.clone(), note: "${short_tokens(p.context_tokens)}  used last", head: p.name.clone() }); words.push("${p.name} ${p.model}") } }
+    if a.live.choose("Model", list, at, "", watch) is .Some(n) && n != at { words[n].clone() } else { "" }
+}

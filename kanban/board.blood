@@ -23,6 +23,8 @@ pub struct Card {
     @std.Json(omit_empty: true) pub skills: Vec<str> = []
     /// PROVIDER MODEL, or "" for the profile's own.
     @std.Json(omit_empty: true) pub model: str = ""
+    /// The kind of model for it, from the profile's `lanes`.
+    @std.Json(omit_empty: true) pub lane: str = ""
     pub max_seconds: u64 = 0
     /// How often a worker that stops early is told to go on.
     pub turns: u64 = 2
@@ -38,6 +40,8 @@ pub struct Card {
     @std.Json(omit_empty: true) pub claim: str = ""
     /// Whether this run reviews.
     pub reviewing: bool = false
+    /// How often a reviewer has sent it back.
+    pub rounds: u64 = 0
     /// Runs in a row that ended without a word.
     pub lost: u64 = 0
     @std.Json(omit_empty: true) pub summary: str = ""
@@ -52,11 +56,13 @@ pub struct Card {
 pub struct BoardArgs {
     task_id: str = "", title: str = "", assignee: str = "", body: str = "", @std.Json(omit_empty: true) parents: Vec<str> = [], tenant: str = "", priority: i64 = 0
     workspace_kind: str = "", workspace_path: str = "", triage: bool = false, idempotency_key: str = "", max_runtime_seconds: u64 = 0, initial_status: str = ""
-    @std.Json(omit_empty: true) skills: Vec<str> = [], goal_mode: bool = false, goal_max_turns: u64 = 20, model: str = "", provider: str = "", status: str = "", include_archived: bool = false, limit: u64 = 50
+    @std.Json(omit_empty: true) skills: Vec<str> = [], goal_mode: bool = false, goal_max_turns: u64 = 20, model: str = "", provider: str = "", lane: str = "", status: str = "", include_archived: bool = false, limit: u64 = 50
     kind: str = "", reason: str = "", until: str = "", summary: str = "", result: str = "", reviewer: str = "", @std.Json(raw: true, omit_empty: true) metadata: str = "", @std.Json(omit_empty: true) artifacts: Vec<str> = []
     note: str = "", parent_id: str = "", child_id: str = "", filename: str = "", content_base64: str = "", url: str = ""
 }
 
+/// Reviews that may send a card back before a person has to look.
+const REVIEW_ROUNDS: u64 = 3
 const BOARD_STATES: [str; 9] = ["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"]
 const MAX_CARDS: u64 = 500
 const CARD_SECONDS: u64 = 3600
@@ -201,6 +207,7 @@ fn new_card(home: str, cards: Vec<Card>, x: BoardArgs, cwd: str, now: i64) -> Ca
     if [1u8 for c in cards if !is_over(c.status)].len() >= MAX_CARDS { fail Failed { msg: "the board has $MAX_CARDS open cards, which is the limit" } }
     let who = if x.assignee.is_empty() { "default" } else { x.assignee.clone() }
     if !profile_names(root_dir(home)).contains(who) { fail Failed { msg: "there's no profile '$who'. There are: ${std.text.join(profile_names(root_dir(home)), ", ")}" } }
+    if !x.lane.is_empty() && !load_config(profile_home(root_dir(home), who))?.lanes.contains(x.lane) { fail Failed { msg: "the profile '$who' has no lane '${x.lane}'. See: hermes-blood lanes" } }
     for p in x.parents { let _ = card_at(cards, p)? }
     let kind = if !x.workspace_kind.is_empty() { x.workspace_kind.clone() } else if x.workspace_path.is_empty() { "scratch" } else { "dir" }
     if !["scratch", "dir", "worktree"].any({ k => k == kind }) { fail Failed { msg: "workspace_kind must be scratch, dir or worktree" } }
@@ -208,7 +215,7 @@ fn new_card(home: str, cards: Vec<Card>, x: BoardArgs, cwd: str, now: i64) -> Ca
     if !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) { fail Failed { msg: "there's no folder $folder" } }
     Card {
         id: "t_${new_mark()?[1..9]}", title: one_line(x.title, 300), body: x.body.clone(), assignee: who, parents: x.parents.clone(), priority: x.priority, tenant: x.tenant.clone(), workspace: kind, folder,
-        skills: x.skills.clone(), model: "${x.provider} ${x.model}".trim(), max_seconds: x.max_runtime_seconds, turns: if x.goal_mode { std.num.clamp(x.goal_max_turns, 1, 100) } else { 2 }, key: x.idempotency_key.clone(), made: now,
+        skills: x.skills.clone(), model: "${x.provider} ${x.model}".trim(), lane: x.lane.clone(), max_seconds: x.max_runtime_seconds, turns: if x.goal_mode { std.num.clamp(x.goal_max_turns, 1, 100) } else { 2 }, key: x.idempotency_key.clone(), made: now,
         status: if x.triage { "triage" } else if x.initial_status == "blocked" { "blocked" } else { "todo" }
     }
 }
@@ -333,7 +340,7 @@ pub fn act_on_card(mut cards: Vec<Card>, i: u64, action: str, x: BoardArgs, me: 
             c.status = if c.kind == "dependency" && !is_free(cards, c) { "todo" } else { "blocked" }
             c.comments.push(Note { at: now, who: me.clone(), text: why.clone() })
         }
-        "kanban_unblock" => { if c.status != "blocked" && c.status != "scheduled" && c.status != "triage" { fail Failed { msg: "${c.id} is ${c.status}, not blocked" } }; c.status = "todo"; c.kind = ""; c.lost = 0; c.wake = 0 }
+        "kanban_unblock" => { if c.status != "blocked" && c.status != "scheduled" && c.status != "triage" { fail Failed { msg: "${c.id} is ${c.status}, not blocked" } }; c.status = "todo"; c.kind = ""; c.lost = 0; c.rounds = 0; c.wake = 0 }
         "kanban_schedule" => {
             c.wake = if x.until.is_empty() { 0 } else { moment_of(x.until)? }
             if c.wake > 0 && c.wake <= now { fail Failed { msg: "that time has passed" } }
@@ -343,8 +350,10 @@ pub fn act_on_card(mut cards: Vec<Card>, i: u64, action: str, x: BoardArgs, me: 
         "kanban_request_changes" => {
             if why.trim().is_empty() { fail Failed { msg: "say in reason what must change" } }
             if !c.reviewing && c.status != "review" { fail Failed { msg: "${c.id} isn't in review" } }
-            c.status = "todo"
-            c.comments.push(Note { at: now, who: me.clone(), text: "Changes needed: $why" })
+            c.rounds += 1
+            // Worker and reviewer could go on like this forever.
+            if c.rounds >= REVIEW_ROUNDS { c.status = "blocked"; c.kind = "needs_input" } else { c.status = "todo" }
+            c.comments.push(Note { at: now, who: me.clone(), text: "Changes needed${if c.rounds >= REVIEW_ROUNDS { " after $REVIEW_ROUNDS reviews, so a person should look" } else { "" }}: $why" })
         }
         "kanban_heartbeat" => { cards[i].beat = now; if !x.note.is_empty() { cards[i].note(now, me, x.note) }; return }
         "kanban_comment" => { if x.body.trim().is_empty() { fail Failed { msg: "the comment is empty" } }; cards[i].comments.push(Note { at: now, who: me.clone(), text: clip(x.body, 20000) }); return }
@@ -399,7 +408,7 @@ fn work_card(home: str, board: str, c: Card, split: bool, watch: std.sys.SignalW
         let cmd = std.sys.command(own_exe()?)
         cmd.args = ["--task"]
         cmd.cwd = workspace_of(home, c, watch)?
-        cmd.env = .Some(child_env(own_home, ["HERMES_KANBAN_TASK=${c.id}", "HERMES_KANBAN_BOARD=$board", "HERMES_KANBAN_CLAIM=${c.claim}", "HERMES_KANBAN_TURNS=${c.turns}", "HERMES_BLOOD_MODEL=${c.model}"]))
+        cmd.env = .Some(child_env(own_home, ["HERMES_KANBAN_TASK=${c.id}", "HERMES_KANBAN_BOARD=$board", "HERMES_KANBAN_CLAIM=${c.claim}", "HERMES_KANBAN_TURNS=${c.turns}", "HERMES_BLOOD_MODEL=${c.model}", "HERMES_BLOOD_LANE=${if c.reviewing || split { "" } else { c.lane }}"]))
         let got = std.bytes.Bytes.new()
         let end = try { run_child(cmd, "$mark\n$text", limit_of(c), watch) { bytes => let _ = push_newest(mut got, bytes, 1_000_000) }? } catch { e => fail Failed { msg: "couldn't start: ${io_text(e)}" } }
         let out = std.text.from_utf8_lossy(got).replace("\r\n", "\n")
@@ -432,7 +441,7 @@ pub fn board_tick(home: str, cfg: Config, watch: std.sys.SignalWatcher)
 const BOARD_USAGE: str = """
 kanban [STATUS]                      the cards
 kanban show ID, log ID               one card; what its last worker printed
-kanban add "TITLE" [--to PROFILE] [--body TEXT] [--after ID] [--in FOLDER] [--worktree FOLDER] [--priority N] [--skill NAME] [--triage] [--goal]
+kanban add "TITLE" [--to PROFILE] [--body TEXT] [--after ID] [--in FOLDER] [--worktree FOLDER] [--priority N] [--skill NAME] [--lane NAME] [--triage] [--goal]
 kanban complete ID TEXT, block ID WHY, unblock ID, comment ID TEXT, archive ID
 kanban approve ID, changes ID TEXT   your verdict on a card in review
 kanban assign ID PROFILE, reviewer ID PROFILE, schedule ID TIME, link PARENT CHILD, unlink PARENT CHILD
@@ -496,6 +505,7 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
                     "--worktree" => { x.workspace_kind = "worktree"; x.workspace_path = v }
                     "--priority" => x.priority = (std.text.parse_u64(v) ?? 0).to_i64()
                     "--skill" => x.skills.push(v)
+                    "--lane" => x.lane = v
                     "--triage" => { x.triage = true; i -= 1 }
                     "--goal" => { x.goal_mode = true; i -= 1 }
                     _ => { x.title = "${x.title} ${w[i - 2]}".trim(); i -= 1 }

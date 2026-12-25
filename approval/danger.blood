@@ -1,0 +1,79 @@
+/// Says what a command could do that can't be taken back, for the question whether it may run. Only a help for the eye:
+/// nothing is allowed or refused by it.
+namespace hermes
+
+/// (what to look for, what it does). The first that fits a command of a chain counts.
+const DANGERS: [(str, str); 21] = [
+    (r"(?i)\bgit\b.*\bpush\b.*--force-with-lease", "replaces the branch on the server, unless others pushed meanwhile"),
+    (r"(?i)\bgit\b.*\bpush\b.*(?:\s--force\b|\s-\w*f\w*\b|\s\+\w)", "overwrites what others pushed"),
+    (r"(?i)\bgit\b.*\bpush\b.*(?:\s--(?:delete|mirror|prune)\b|\s-d\b|\s:\w)", "deletes branches on the server"),
+    (r"(?i)\bgit\b.*\breset\b.*--hard\b", "throws away changes that aren't committed"),
+    (r"(?i)\bgit\b.*\bclean\b.*(?:\s-\w*f|--force\b)", "deletes files that git doesn't know"),
+    (r"(?i)\bgit\b.*\b(?:checkout\b.*(?:\s--\s|\s\.(?:\s|$)|\s-f\b|--force\b)|restore\s+(?:--worktree|--source|[^-\s]))", "throws away changes that aren't committed"),
+    (r"(?i)\bgit\b.*\bstash\s+(?:drop|clear)\b", "deletes changes that were put aside"),
+    (r"\bgit\b.*\bbranch\b.*\s-\w*D\b", "deletes a branch, also when it isn't merged"),
+    (r"(?i)\bgit\b.*\b(?:filter-branch|filter-repo|reflog\s+expire|gc\b.*--prune)", "changes or drops history for good"),
+    (r"(?i)\bgit\b.*--no-verify\b", "skips the project's own checks"),
+    (r"(?i)(?:^|[^\w.-])(?:remove-item|ri|rm|rd|rmdir|del|erase)\b.*(?:\s-(?:r(?:e\w*)?|rf|fr)\b|\s/s\b)|\brmtree\b|::delete\(", "deletes a folder with all that's in it"),
+    (r"(?i)\b(?:npm|pnpm|yarn|cargo|poetry|gem)\s+(?:publish|push)\b|\btwine\s+upload\b|\bnuget\s+push\b|\bgh\s+release\s+create\b", "publishes it for everyone"),
+    (r"(?i)\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b", "deletes data from a database"),
+    (r"(?i)\b(?:terraform|tofu|pulumi)\b.*\bdestroy\b|\b(?:kubectl|gcloud|az)\b.*\sdelete\b|\baws\b.*\s(?:delete-\S+|terminate-\S+|rb|rm)\b", "deletes something in the cloud"),
+    (r"(?i)\bdocker\b.*\s(?:prune|rm|rmi)\b|\bdocker\b.*\sdown\b.*\s-v\b", "deletes containers, images or their data"),
+    (r"(?i)\b(?:stop-process|spps|taskkill|kill)\b", "ends running programs"),
+    (r"(?i)\bset-executionpolicy\b|\breg(?:\.exe)?\s+(?:add|delete|import)\b|\b(?:set|new|remove)-itemproperty\b.*\bhk|\bnetsh\b|\bsc(?:\.exe)?\s+(?:delete|config|create)\b|\bschtasks\b.*/(?:create|delete)\b|\bsetx\b|setenvironmentvariable\(", "changes settings of Windows"),
+    (r"(?i)-verb\s+runas\b|(?:^|\s)(?:sudo|runas)\s", "runs as administrator"),
+    (r"(?i)\b(?:iex|invoke-expression)\b", "runs text as a command"),
+    (r"(?i)-e(?:nc|ncodedcommand|c)?\s+[a-z0-9+/=]{16,}|frombase64string", "hides what it runs"),
+    (r"(?i)\b(?:format-volume|clear-disk|initialize-disk|remove-partition|diskpart|bcdedit|stop-computer|restart-computer|shutdown)\b", "can take down this PC")
+]
+/// Something downloaded that is run at once. It takes more than one command, so it's looked for in the whole line.
+const RUNS_DOWNLOAD: str = r"(?is)\b(?:iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod|downloadstring)\b.*\|\s*(?:&\s*)?(?:iex|invoke-expression|bash|sh|python|node|cmd|powershell|pwsh)\b|\b(?:iex|invoke-expression)\b.*\b(?:iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod|downloadstring)\b"
+
+/// The commands of a line, split where no quotes are open.
+pub fn command_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, i, quote) = (0u64, 0u64, 0u8)
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
+        if c == '"' || c == '\'' { quote = c }
+        let two = i + 1 < s.len() && s.byte(i + 1) == c
+        let ends = if c == ';' || c == '\n' || c == '|' && !two { 1u64 } else if two && (c == '&' || c == '|') { 2 } else { 0 }
+        if ends > 0 { out.push(s[from..i].trim()); from = i + ends; i = from } else { i += 1 }
+    }
+    out.push(s[from..].trim())
+    [p.clone() for p in out if !p.is_empty()]
+}
+
+/// Without what stands in quotes.
+fn without_quoted(s: str) -> str {
+    let out = std.text.Builder.new()
+    let open = ""
+    for c in s.chars() {
+        let sign = if c == '"' { "2" } else if c == '\'' { "1" } else { "" }
+        if !open.is_empty() { if sign == open { open = "" } } else if !sign.is_empty() { open = sign } else { let _ = out.push_scalar(c) }
+    }
+    out.finish()
+}
+
+fn risk_row(part: str, why: str) -> str { "▲ ${reveal(clip(one_line(part, 400), 60))}: $why" }
+
+/// Rows for the box: "▲" with each command that is known to be dangerous and why, then "+" with the others.
+pub fn risk_rows(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest: Vec<str> = []
+    if regex_hits(RUNS_DOWNLOAD, command) { out.push(risk_row(command, "runs what it downloads, unseen")) }
+    let parts = command_parts(command)
+    for p in parts {
+        // A message only talks about it.
+        let text = if regex_hits(r"(?i)^(?:git\s+commit|echo|write-output|write-host)\b", p) { without_quoted(p) } else { p.clone() }
+        let hit = DANGERS.find_index({ d => regex_hits(d.0, text) }) ?? { rest.push(reveal(std.text.split_whitespace(p)[0])); continue }
+        // Told already, as a whole.
+        if out.len() == 1 && DANGERS[hit].1 == "runs text as a command" { continue }
+        out.push(risk_row(p, DANGERS[hit].1))
+    }
+    if out.is_empty() && is_ruinous(command) { out.push(risk_row(command, "could take down this PC or delete a personal folder")) }
+    if touches_secret(command) { out.push(risk_row(command, "touches files that hold secrets")) }
+    if !rest.is_empty() && rest.len() < parts.len() && !regex_hits(RUNS_DOWNLOAD, command) { out.push("+ not marked, which doesn't mean safe: ${clip(std.text.join(rest, ", "), 120)}") }
+    out
+}

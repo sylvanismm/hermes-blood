@@ -98,6 +98,14 @@ pub fn session_title(msgs: Vec<Msg>) -> str {
     "(empty)"
 }
 
+/// The goal of a session, which outlives the window.
+@derive(std.Json)
+pub struct Goal { pub text: str = "", pub gate: str = "" }
+
+pub fn goal_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.goal") }
+
+pub fn load_goal(home: str, id: str) -> Goal needs { std.sys.Fs } { std.json.decode<Goal>(read_if_exists(goal_path(home, id)) ?? "") ?? Goal {} }
+
 fn title_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.title") }
 
 pub fn has_title(home: str, id: str) -> bool needs { std.sys.Fs } { !(read_if_exists(title_path(home, id)) ?? "x").trim().is_empty() }

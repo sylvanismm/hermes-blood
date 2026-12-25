@@ -141,7 +141,7 @@ fn Agent.check_site(mut a: Agent, u: std.url.Url, watch: std.sys.SignalWatcher) 
         a.refused.push(want)
         fail Failed { msg: "$site needs the user's approval, and nobody can be asked in this mode. Only sites listed under web_hosts in config.json can be read. Not done." }
     }
-    if a.ask_user("  open ${u.text}\n  yes allows $site for the rest of this session", "", "every chat and scheduled job may open $site", watch)? is .Saved { a.allow_for_good(want)? }
+    if a.ask_user("  open ${u.text}\n  yes allows $site for the rest of this session", "", "every chat and scheduled job may open $site", [], watch)? is .Saved { a.allow_for_good(want)? }
     a.web_ok.push(site)
 }
 

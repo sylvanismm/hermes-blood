@@ -1,0 +1,104 @@
+/// Small checks on the model's own work: the same call over and over, "done" after a failed test, files that no longer parse.
+namespace hermes
+
+/// What the calls of this turn gave.
+pub struct Guard {
+    /// (call and result, call, whether it failed), newest last.
+    pub seen: Vec<(str, str, bool)> = []
+    /// The last test run failed, and the model has been told once that this doesn't fit its reply.
+    pub red: bool = false
+    pub told: bool = false
+}
+
+const SAME_CALLS: u64 = 3
+const SAME_FAILURES: u64 = 5
+const TESTS: str = r"(?i)\b(?:pytest|unittest|vitest|jest|tox|nox|phpunit|rspec|ctest|(?:cargo|go|blood|dotnet|make|mvn|gradlew?(?:\.bat)?)\s(?:[^|;&]*\s)?test|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test)\b"
+/// Counts even when a pipe hid the exit code.
+const TEST_FAILED: str = r"(?m)\bFAILED\b|^FAIL\b|--- FAIL|\b[1-9]\d* (?:failed|failing)\b|\bfailed=[1-9]"
+const SAYS_DONE: str = r"(?i)\btests? (?:are |now |all )*pass|\b(?:all|everything) (?:\w+ )*(?:pass|works?)|\b(?:completed?|done|fixed|resolved|finished|successfully)\b"
+const ADMITS: str = r"(?i)\bfail(?:s|ed|ing|ure|ures)?\b|\bnot (?:yet )?(?:pass|passing|fixed|done|complete|resolved|working)\b|\b(?:unable to|could not|couldn't|cannot|can't|didn't|doesn't|unresolved|still (?:broken|red))\b"
+
+/// Whether a command ended well: .None when it didn't end by itself.
+pub fn ended_well(out: str) -> Option<bool> {
+    let at = std.text.rfind(out, "\n[") ?? 0
+    let last = out[at..].trim()
+    if last.starts_with("[exit code 0]") || last.starts_with("[exit code 0,") { .Some(true) } else if last.starts_with("[exit code ") { .Some(false) } else { .None }
+}
+
+fn mark_of(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+
+/// Why a call isn't run again, or "".
+pub fn Guard.refuses(g: Guard, name: str, raw: str) -> str {
+    let n = g.seen.len()
+    if n < SAME_FAILURES || g.seen[n - 1].1 != mark_of("$name\n$raw") { return "" }
+    for i in n - SAME_FAILURES..n { if !g.seen[i].2 || g.seen[i].0 != g.seen[n - 1].0 { return "" } }
+    "error: not run. This exact $name call has failed $SAME_FAILURES times in the same way. Change what you do, or tell the user what blocks you."
+}
+
+/// Takes note of a call, and says so when it leads nowhere. Another result is progress, so waiting for something to change is fine.
+pub fn Guard.saw(mut g: Guard, name: str, raw: str, out: str) -> str {
+    if name == "terminal" {
+        let command = (try decode_args<ShellArgs>(raw)) is .Ok(x) && regex_hits(TESTS, x.command)
+        if command { if regex_hits(TEST_FAILED, out) || ended_well(out) is .Some(false) { g.red = true } else if ended_well(out) is .Some(true) { g.red = false } }
+    }
+    // Asking about a running job is meant to be repeated.
+    if name == "process_manage" { return "" }
+    let failed = out.starts_with("error: ") || ended_well(out) is .Some(false)
+    g.seen.push((mark_of("$name\n$raw\n$out"), mark_of("$name\n$raw"), failed))
+    let n = g.seen.len()
+    for lap in 1..5 {
+        if n < lap * SAME_CALLS { break }
+        let same = true
+        for i in n - lap * (SAME_CALLS - 1)..n { if g.seen[i].0 != g.seen[i - lap].0 { same = false } }
+        if same { return "\n[hermes-blood: ${if lap == 1 { "this same call" } else { "the same round of $lap calls" }} has now given the same result $SAME_CALLS times. Don't repeat it: use what you have, or do something else.]" }
+    }
+    ""
+}
+
+/// Whether a reply claims success although the last test run failed. Only English claims are known.
+pub fn Guard.doubts(g: Guard, reply: str) -> bool { g.red && !g.told && regex_hits(SAYS_DONE, reply) && !regex_hits(ADMITS, reply) }
+
+/// A program from the PATH, but never one that the working folder brings along: nobody is asked before it runs.
+fn trusted_program(name: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.which(name, .BinaryOnly) ?? ""
+    if path.is_empty() || is_inside(real_path(path), real_path(cwd)) { "" } else { path }
+}
+
+/// What a checker says about `text`, as "line 3: why", or "" when it's fine or can't be told. The text is only read, not run.
+fn Agent.syntax_error(mut a: Agent, path: str, text: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let name = std.text.ascii_lower_str(path).replace("\\", "/")
+    if name.ends_with(".json") {
+        // These may have comments.
+        if name.contains("/.vscode/") || name.contains("tsconfig") || name.contains("jsconfig") { return "" }
+        return if (try std.json.Value.parse(text)) is .Err(e) { one_line("$e", 200) } else { "" }
+    }
+    let python = name.ends_with(".py")
+    if !python && !name.ends_with(".js") && !name.ends_with(".mjs") && !name.ends_with(".cjs") { return "" }
+    let program = trusted_program(if python { "python" } else { "node" }, a.cwd)
+    if program.is_empty() { return "" }
+    let cmd = std.sys.command(program)
+    cmd.cwd = a.home.clone()
+    cmd.env = .Some(plain_env([]))
+    let module = name.ends_with(".mjs") || !name.ends_with(".cjs") && regex_hits(r"(?m)^\s*(?:import\b[^(]|export\b)", text)
+    cmd.args = if python { ["-I", "-S", "-c", "import sys, ast\ntry: ast.parse(sys.stdin.buffer.read())\nexcept (SyntaxError, ValueError) as e: print(f'line {getattr(e, \"lineno\", 0)}: {getattr(e, \"msg\", e)}')"] }
+        else { ["--input-type=${if module { "module" } else { "commonjs" }}", "--check", "-"] }
+    let got = std.bytes.Bytes.new()
+    let end = try { run_child(cmd, text, 10, watch) { bytes => let _ = push_newest(mut got, bytes, 100_000) }? } catch { _ => return "" }
+    if end is .Interrupted { a.stop = true }
+    if !(end is .Exited { .. }) { return "" }
+    let said = std.text.from_utf8_lossy(got).trim()
+    if python { return if said.starts_with("line ") { one_line(said, 200) } else { "" } }
+    // JSX is fine for the tools that build such a project.
+    let why = said.lines().find({ l => l.starts_with("SyntaxError: ") }) ?? return ""
+    if why.contains("token '<'") { return "" }
+    let line = said.lines().find({ l => l.starts_with("[stdin]:") }) ?? "[stdin]:?"
+    "line ${line[8..]}: ${one_line(why[13..], 200)}"
+}
+
+/// Added to the answer of write_file and patch when the edit broke the file. One that was broken before is left alone.
+pub fn Agent.syntax_note(mut a: Agent, path: str, old: str, text: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    if !a.cfg.guards || text.len() > 1_000_000 { return "" }
+    let why = a.syntax_error(path, text, watch)
+    if why.is_empty() || !old.trim().is_empty() && !a.syntax_error(path, old, watch).is_empty() { return "" }
+    "\n[the file doesn't parse now: $why]"
+}

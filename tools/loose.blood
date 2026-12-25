@@ -39,6 +39,60 @@ fn shift_line(line: str, shifts: Vec<Shift>) -> str fails { Failed } {
     fail Failed { msg: "old_string matches only with other indentation, and new_string can't be lined up with it. Read the file again and copy the text exactly." }
 }
 
+/// `s` without the `12|` that read_file puts before each line, or "" when not every line has it.
+fn without_numbers(s: str) -> str {
+    let out: Vec<str> = []
+    for l in s.split("\n") {
+        let n = std.text.skip_bytes(l, 0) { b => b == ' ' }
+        let end = std.text.skip_bytes(l, n) { b => b >= '0' && b <= '9' }
+        if l.trim().is_empty() { out.push(l.clone()); continue }
+        if end == n || end == l.len() || l.byte(end) != '|' { return "" }
+        out.push(l[end + 1..].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// How alike two lines are, from 0 to 100: the pairs of neighbouring bytes they share.
+fn likeness(a: str, b: str) -> u64 {
+    if a == b { return 100 }
+    if a.len() < 2 || b.len() < 2 { return 0 }
+    let left: Map<u64, u64> = Map.new()
+    for i in 0..a.len() - 1 { let k = a.byte(i).to_u64() * 256 + a.byte(i + 1).to_u64(); left.insert(k, (left.get(k) ?? 0) + 1) }
+    let both: u64 = 0
+    for i in 0..b.len() - 1 { let k = b.byte(i).to_u64() * 256 + b.byte(i + 1).to_u64(); let n = left.get(k) ?? 0; if n > 0 { both += 1; left.insert(k, n - 1) } }
+    both * 200 / (a.len() + b.len() - 2)
+}
+
+/// The part of a file most like `want`, with line numbers and two lines around it, or "" when nothing is.
+fn closest(text: str, want: Vec<str>) -> str {
+    let lines = [l.clone() for l in text.lines()]
+    let first = want.len()
+    for i in 0..want.len() { if first == want.len() && want[i].trim().len() > 1 { first = i } }
+    if first == want.len() || lines.is_empty() || lines.len() > 50_000 { return "" }
+    // The lines most like the first one wanted, then the one of them whose neighbours fit best.
+    let top: Vec<(u64, u64)> = []
+    for i in 0..lines.len() {
+        let s = likeness(clip(want[first].trim(), 300), clip(lines[i].trim(), 300))
+        if s < 30 || top.len() == 8 && s <= top[7].0 { continue }
+        let at = top.len()
+        while at > 0 && top[at - 1].0 < s { at -= 1 }
+        top.insert(at, (s, i)) ?? ()
+        top.truncate(8)
+    }
+    let best: (u64, u64) = (0, 0)
+    for t in top {
+        let sum: u64 = 0
+        let n = std.num.min(want.len() - first, 30)
+        for k in 0..n { if t.1 + k < lines.len() { sum += likeness(clip(want[first + k].trim(), 300), clip(lines[t.1 + k].trim(), 300)) } }
+        if sum / n > best.0 { best = (sum / n, t.1) }
+    }
+    if best.0 < 35 { return "" }
+    let out: str = ""
+    let from = std.num.max(best.1, first + 2) - first - 2
+    for i in from..std.num.min(lines.len(), std.num.min(best.1 + want.len() + 2, from + 28)) { out.push("${i + 1}|${lines[i]}\n") }
+    clip(out, 1800)
+}
+
 /// `text` with the one place that equals `old`, spaces at line ends and starts aside, replaced by `new`.
 pub fn loose_replace(text: str, old: str, new: str) -> str fails { Failed } {
     let find = old.replace("\r\n", "\n")
@@ -55,7 +109,12 @@ pub fn loose_replace(text: str, old: str, new: str) -> str fails { Failed } {
             if same { hits.push(i) }
         }
     }
-    if hits.is_empty() { fail Failed { msg: "old_string isn't in the file. Read it again and copy the text exactly." } }
+    if hits.is_empty() {
+        let plain = without_numbers(old)
+        if !plain.is_empty() { return replace_text(text, plain, if without_numbers(new).is_empty() { new.clone() } else { without_numbers(new) }, false)? }
+        let near = closest(text, want)
+        fail Failed { msg: "old_string isn't in the file. ${if near.is_empty() { "Read it again and copy the text exactly." } else { "This place is the most like it, with line numbers that aren't part of the text. Copy from it exactly:\n$near" }}" }
+    }
     if hits.len() > 1 { fail Failed { msg: "old_string isn't there exactly, and ${hits.len()} places match apart from spaces. Copy the text exactly, with surrounding lines." } }
     let shifts: Vec<Shift> = []
     for k in 0..want.len() {

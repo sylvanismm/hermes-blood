@@ -13,7 +13,7 @@
 <p align="center">
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-1b1b1f?style=flat-square">
   <img alt="Written in Blood 0.0.21" src="https://img.shields.io/badge/Blood-0.0.21-e5484d?style=flat-square&labelColor=1b1b1f">
-  <img alt="185 skills" src="https://img.shields.io/badge/Skills-185-1b1b1f?style=flat-square">
+  <img alt="200 skills" src="https://img.shields.io/badge/Skills-200-1b1b1f?style=flat-square">
 </p>
 
 **Hermes Blood** is a terminal-first AI agent for Windows. It reads and edits files, runs commands, searches the web, remembers your projects, and asks before doing anything risky.
@@ -124,7 +124,7 @@ Every weekday at 9, read notes.md and tell me what is due.
 <td width="33%" valign="top"><b>Web and browser</b><br>Searches, reads pages, and drives Chrome or Edge with your permission.</td>
 </tr>
 <tr>
-<td valign="top"><b>Memory and skills</b><br>Notes about you and your projects. 185 bundled and optional skills. <code>/learn</code> turns anything into a skill.</td>
+<td valign="top"><b>Memory and skills</b><br>Notes about you and your projects. 200 bundled and optional skills. <code>/learn</code> turns anything into a skill.</td>
 <td valign="top"><b>Automation</b><br>Scheduled jobs, background tasks, subagents and a task board.</td>
 <td valign="top"><b>Connect</b><br>Answers you in 19 chat apps, such as Telegram, WhatsApp, Slack and Signal. Also MCP, plugins, other agents, Zed and a local API.</td>
 </tr>
@@ -177,7 +177,7 @@ hermes-blood/
 ├── persistence/      settings, saved chats, undo
 ├── utils/            shared helpers
 ├── skills/           43 bundled skills
-├── optional-skills/  142 skills for special jobs
+├── optional-skills/  157 skills for special jobs
 ├── tests/            unit tests, and e2e/ for the whole program
 ├── docs/             the full guide
 └── assets/           images used in this README
@@ -201,4 +201,4 @@ The end-to-end tests need Python. Set `HERMES_EXE` to test another build than `h
 
 ## Licences
 
-The files in `skills` and `optional-skills` are from Hermes Agent by Nous Research (MIT, see [skills/LICENSE](skills/LICENSE)), changed where they named tools this version doesn't have. So are `gateway/whatsapp-bridge`, `gateway/photon-sidecar` and the test data in `tests/approval/dangerous.txt` and `tests/tools/edits.json`. Some name other authors and carry their own licence file. The checks behind `security_guidance` follow Anthropic's security-guidance plugin (Apache 2.0), as the original's do.
+The files in `skills` and `optional-skills` are from Hermes Agent by Nous Research (MIT, see [skills/LICENSE](skills/LICENSE)), changed where they named tools this version doesn't have. So are `gateway/whatsapp-bridge`, `gateway/photon-sidecar` and the test data in `tests/approval/dangerous.txt` and `tests/tools/edits.json`. Fifteen are shortened from [oh-my-hermes](https://github.com/rlaope/oh-my-hermes) (MIT). Those and some others carry their own licence file. The checks behind `security_guidance` follow Anthropic's security-guidance plugin (Apache 2.0), as the original's do.

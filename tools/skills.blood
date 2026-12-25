@@ -100,8 +100,11 @@ pub fn view_skill(home: str, name: str, rel: str) -> str needs { std.sys.Fs } fa
     if text.is_empty() { fail Failed { msg: "'$rel' is empty or missing" } }
     if !rel.is_empty() { return text }
     let files: str = ""
-    for sub in ["references", "templates", "scripts", "assets"] {
-        for e in std.sys.Fs.list(path_join(dir, sub)) ?? [] { files.push("\n- $sub/${e.name}") }
+    for sub in ["references", "templates", "scripts", "assets", "toolkit"] {
+        for e in std.sys.Fs.list(path_join(dir, sub)) ?? [] {
+            if !(e.kind is .Dir) { files.push("\n- $sub/${e.name}"); continue }
+            for f in std.sys.Fs.list(path_join(path_join(dir, sub), e.name)) ?? [] { files.push("\n- $sub/${e.name}/${f.name}") }
+        }
     }
     if files.is_empty() { "$text\n\nSkill folder: $dir" } else { "$text\n\nSkill folder: $dir\nLinked files (load with file_path):$files" }
 }

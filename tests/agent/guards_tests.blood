@@ -1,0 +1,41 @@
+namespace hermes
+
+fn ran(command: str) -> str { std.json.encode(ShellArgs { command: command.clone() }) }
+
+test "a call that changes nothing is pointed out, and one that keeps failing isn't run" {
+    let g = Guard {}
+    for _ in 0..2 { assert g.saw("read_file", "{}", "x") == "" }
+    assert g.saw("read_file", "{}", "x").contains("same result 3 times")
+    // Another result is progress, and so is anything in between.
+    assert g.saw("read_file", "{}", "y") == "" && g.saw("read_file", "{}", "x") == "" && g.saw("read_file", "{}", "x") == ""
+    let r = Guard {}
+    for i in 0..6 { let said = r.saw(if i % 2 == 0 { "a" } else { "b" }, "{}", "same"); assert (i == 5) == said.contains("round of 2 calls") }
+    let f = Guard {}
+    for _ in 0..5 { assert f.refuses("terminal", ran("x")) == ""; let _ = f.saw("terminal", ran("x"), "no\n[exit code 1]") }
+    assert f.refuses("terminal", ran("x")).starts_with("error: not run") && f.refuses("terminal", ran("y")) == ""
+    for _ in 0..9 { assert g.saw("process_manage", "{}", "running") == "" }
+}
+
+test "done after a failed test is doubted once it's claimed" {
+    for (command, out, red) in [("npm test", "x\n[exit code 1]", true), ("cd a; pytest -q | tail", "1 failed, 3 passed\n[exit code 0]", true), ("blood test", "ok\n[exit code 0]", false), ("cargo test", "0 failed\n[exit code 0, now in C:\\a]", false), ("npm run build", "x\n[exit code 1]", false), ("echo latest", "x\n[exit code 1]", false)] {
+        let g = Guard {}
+        let _ = g.saw("terminal", ran(command), out)
+        assert g.red == red
+    }
+    let g = Guard { red: true }
+    let _ = g.saw("terminal", ran("go test ./..."), "partial\n[stopped after 180 seconds]")
+    assert g.doubts("All done, it's fixed.") && g.doubts("Everything works now") && g.doubts("The tests pass.")
+    for honest in ["Two tests still fail.", "I couldn't fix it; done for now", "What should I do next?", "It's not done"] { assert !g.doubts(honest) }
+    let _ = g.saw("terminal", ran("go test ./..."), "ok\n[exit code 0]")
+    assert !g.doubts("done")
+    assert ended_well("[exit code 0, no output]") is .Some(true) && ended_well("a\n[exit code 10]") is .Some(false) && ended_well("[Interrupted]") is .None
+}
+
+test "a check in quotes is still a command" {
+    assert gate_of(" \"npm test\" ") == "npm test" && gate_of("'npm test'") == "npm test" && gate_of("off") == "" && gate_of("& \"C:\\a b\\t.exe\"") == "& \"C:\\a b\\t.exe\"" && gate_of("\"a\"; \"b\"") == "\"a\"; \"b\""
+}
+
+test "after each failure the goal's check asks for another approach" {
+    let (one, two, three) = (gate_failed("npm test", "boom", 1), gate_failed("npm test", "boom", 2), gate_failed("npm test", "boom", 3))
+    assert one.contains("boom") && one.contains("fix it") && two.contains("smallest case") && three.contains("two other designs")
+}

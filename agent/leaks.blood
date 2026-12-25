@@ -1,0 +1,143 @@
+/// Tool calls that a model wrote into its answer as plain text. Servers on this PC often don't recognize them.
+namespace hermes
+
+/// How such an answer begins.
+const LEAK_MARKS: [str; 9] = ["<tool_call>", "<tool_calls>", "<function_calls>", "<function=", "<invoke ", "[TOOL_CALLS]", "<｜DSML｜", "<|DSML|", "```json\n{"]
+
+/// Whether these servers' answers are looked through: those nearby, unless the setting says otherwise.
+fn repairs_calls(cfg: Config) -> bool { cfg.repair_calls == "always" || cfg.repair_calls != "off" && is_near(cfg.base_url) }
+
+/// Whether an answer that begins like this may turn out to be a call, so that it isn't shown yet.
+pub fn may_be_call(text: str) -> bool {
+    let t = text.trim_start().clone()
+    if t.starts_with("<think>") || "<think>".starts_with(t) {
+        // Shown once it's over: only then is it clear what follows.
+        let end = std.text.find(t, "</think>") ?? return true
+        t = t[end + 8..].trim_start().clone()
+    }
+    if t.starts_with("{") { return t.len() < 40 || t[0..std.text.floor_char_boundary(t, 40)].contains("\"name\"") || t.contains("calls\"") }
+    for m in LEAK_MARKS { if m.starts_with(t) || t.starts_with(m) { return true } }
+    false
+}
+
+/// The calls in an answer that holds nothing else, and what it thought before them.
+/// None as soon as anything is odd: an example in an explanation, or half a call, must never run.
+// shortcut: Gemma's own way of writing calls isn't known here; add it if a server passes that on.
+pub fn leaked_calls(content: str, tools: str) -> Option<(Vec<Call>, str)> {
+    let thought = ""
+    let text = content.trim()
+    let end = std.text.find(text, "</think>") ?? 0
+    if text.starts_with("<think>") && end > 0 {
+        thought = text[7..end].trim()
+        text = text[end + 8..].trim()
+    }
+    text = text.replace("｜DSML｜", "").replace("|DSML|", "")
+    if text.starts_with("[TOOL_CALLS]") { text = text[12..].trim() }
+    if text.starts_with("```json") && text.ends_with("```") && text.split("```").len() == 3 { text = text[7..text.len() - 3].trim() }
+    let known = std.json.Value.parse(tools) ?? return .None
+    let calls: Vec<Call> = []
+    let good = if text.starts_with("<") { tagged_calls(text, known, mut calls) } else if text.starts_with("{") || text.starts_with("[") { json_calls(text, known, mut calls) } else { false }
+    if good && !calls.is_empty() { .Some((calls, thought)) } else { .None }
+}
+
+/// Calls between tags. False when there's anything else.
+fn tagged_calls(text: str, known: std.json.Value, mut out: Vec<Call>) -> bool {
+    let rest = text.clone()
+    while !rest.is_empty() {
+        let wrap = wrapper_len(rest)
+        if wrap > 0 { rest = rest[wrap..].trim_start(); continue }
+        if rest.starts_with("{") {
+            // Some models stop before the closing tag.
+            let end = std.text.find(rest, "</tool_call>") ?? rest.len()
+            if !json_calls(rest[0..end].trim(), known, mut out) { return false }
+            rest = rest[end..].clone()
+            continue
+        }
+        let (open, close) = if rest.starts_with("<function=") { ("<function=", "</function>") } else if rest.starts_with("<invoke name=") { ("<invoke name=", "</invoke>") } else { return false }
+        let head = std.text.find(rest, ">") ?? return false
+        let end = std.text.find(rest, close) ?? return false
+        if end < head { return false }
+        let name = rest[open.len()..head].trim().trim_matches("\"")
+        let args = tagged_args(rest[head + 1..end].trim(), name, known) ?? return false
+        if find_tool(known, name) is .None { return false }
+        out.push(Call { function: CallFn { name, arguments: args } })
+        rest = rest[end + close.len()..].trim_start()
+    }
+    true
+}
+
+/// The length of a tag that only goes around calls.
+fn wrapper_len(text: str) -> u64 {
+    for w in ["<tool_call>", "</tool_call>", "<tool_calls>", "</tool_calls>", "<function_calls>", "</function_calls>"] { if text.starts_with(w) { return w.len() } }
+    0
+}
+
+/// `<parameter=KEY>VALUE</parameter>` or `<parameter name="KEY">VALUE</parameter>`, as a JSON object.
+fn tagged_args(body: str, tool: str, known: std.json.Value) -> Option<str> {
+    let rest = body.clone()
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    while !rest.is_empty() {
+        if !rest.starts_with("<parameter") { return .None }
+        let head = std.text.find(rest, ">") ?? return .None
+        let end = std.text.find(rest, "</parameter>") ?? return .None
+        if end < head { return .None }
+        let key = param_name(rest[10..head])
+        if key.is_empty() || seen.contains(key) { return .None }
+        let value = rest[head + 1..end].clone()
+        // The line breaks next to the tags belong to them.
+        if value.starts_with("\n") { value = value[1..].clone() }
+        if value.ends_with("\n") { value = value[0..value.len() - 1].clone() }
+        out.push("${std.json.encode(key)}:${typed_value(value, tool, key, known)}")
+        seen.push(key)
+        rest = rest[end + 12..].trim_start()
+    }
+    .Some("{${std.text.join(out, ",")}}")
+}
+
+/// The KEY in `=KEY` or ` name="KEY"`. "" when it's neither.
+fn param_name(tag: str) -> str {
+    let words = tag.trim().clone()
+    if words.starts_with("name=") { words = words[4..].clone() }
+    if words.starts_with("=") { words[1..].trim().trim_matches("\"") } else { "" }
+}
+
+/// A parameter's text as JSON, of the type the tool asks for.
+fn typed_value(value: str, tool: str, key: str, known: std.json.Value) -> str {
+    let kind = if find_tool(known, tool) is .Some(t) { if dig(t, ["function", "parameters", "properties", key.clone(), "type"]).as_str() is .Some(k) { k } else { "" } } else { "" }
+    if kind.is_empty() || kind == "string" { return std.json.encode(value) }
+    let t = if kind == "boolean" { std.text.ascii_lower_str(value).trim() } else { value.trim() }
+    if (try std.json.Value.parse(t)) is .Ok(_) { t } else { std.json.encode(value) }
+}
+
+/// `{"name": .., "arguments": {..}}`, a list of those, or a list under "tool_calls" or "calls".
+fn json_calls(text: str, known: std.json.Value, mut out: Vec<Call>) -> bool {
+    let v = std.json.Value.parse(text) ?? return false
+    let list = v.clone()
+    for key in ["tool_calls", "calls"] { if v.get_view(key) is .Some(l) { if v.len() != 1 { return false }; list = l.to_owned() } }
+    if text.starts_with("{") && list == v { return json_call(v, known, mut out) }
+    if list.len() == 0 { return false }
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { return false }
+        if !json_call(c, known, mut out) { return false }
+    }
+    true
+}
+
+fn json_call(v: std.json.Value, known: std.json.Value, mut out: Vec<Call>) -> bool {
+    let c = if v.get_view("function") is .Some(f) { f.to_owned() } else { v.clone() }
+    let name = field(c, "name")
+    if find_tool(known, name) is .None { return false }
+    // Without arguments it's a description of a tool, not a call.
+    let args = if c.get_view("arguments") is .Some(a) { a.to_owned() } else if c.get_view("parameters") is .Some(a) { a.to_owned() } else { return false }
+    let json = args.as_str() ?? args.encode()
+    if !is_json_object(json) { return false }
+    out.push(Call { function: CallFn { name, arguments: json } })
+    true
+}
+
+fn find_tool(known: std.json.Value, name: str) -> Option<std.json.Value> {
+    if name.is_empty() { return .None }
+    for i in 0..known.len() { if known.at_view(i) is .Some(t) && tool_name(t) == name { return .Some(t.to_owned()) } }
+    .None
+}

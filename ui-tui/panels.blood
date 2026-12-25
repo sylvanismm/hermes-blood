@@ -1,0 +1,159 @@
+/// What stands above the line while work goes on: the plan, and a row for each agent or program that runs beside the chat.
+/// Also what the terminal around it is told: the bell, and the bar in the taskbar.
+namespace hermes
+
+/// Rows of the plan, and of agents, that show at once.
+const PLAN_ROWS: u64 = 7
+const CREW_ROWS: u64 = 6
+const LOG_ROWS: u64 = 8
+/// A turn this long, in seconds, rings at its end.
+const RING_AFTER: u64 = 10
+
+/// An agent or program at work.
+pub struct Mate {
+    pub id: str
+    pub title: str
+    /// "●" runs, "○" waits, "✓" is done, "✗" failed.
+    pub mark: str = "●"
+    /// Seconds.
+    pub took: u64 = 0
+    /// How it ended, or what it does.
+    pub doing: str = ""
+    /// Its last lines.
+    pub log: Vec<str> = []
+}
+
+/// Where a list of `total` rows starts so that `at` shows, with a few before it.
+fn window_from(at: u64, total: u64, rows: u64) -> u64 { std.num.min(at - std.num.min(at, rows / 2), total - std.num.min(total, rows)) }
+
+/// The plan: done, current and open steps. It goes once all is done and nothing runs.
+pub fn plan_rows(ui: Ui, plan: Vec<Todo>, busy: bool, folded: bool, w: u64) -> Vec<str> {
+    let open = plan.any({ t => t.status != "completed" && t.status != "cancelled" })
+    if plan.is_empty() || !open && !busy { return [] }
+    let done = [1u8 for t in plan if t.status == "completed"].len()
+    let now = plan.find_index({ t => t.status == "in_progress" }) ?? plan.find_index({ t => t.status != "completed" && t.status != "cancelled" }) ?? plan.len() - 1
+    let head = "  ${ui.strong(BAR_STRONG, "Plan")}  ${ui.ink(BAR_TEXT, "$done/${plan.len()}")}"
+    if folded { return [cut_row("$head  ${ui.ink(ACCENT, "●")} ${ui.ink(BANNER_TEXT, clean(one_line(plan[now].content, 200)))}", w)] }
+    let from = window_from(now, plan.len(), PLAN_ROWS)
+    let to = std.num.min(plan.len(), from + PLAN_ROWS)
+    let hidden = plan.len() - (to - from)
+    let out: Vec<str> = ["$head  ${ui.ink(BAR_DIM, "${if hidden > 0 { "$hidden more · " } else { "" }}Ctrl+T folds")}"]
+    for i in from..to {
+        let text = clean(one_line(plan[i].content, 200))
+        out.push("  ${match plan[i].status {
+            "completed" => ui.ink(BAR_DIM, "✓ $text")
+            "cancelled" => ui.ink(BAR_DIM, "– $text")
+            "in_progress" => ui.strong(ACCENT, "● $text")
+            _ => ui.ink(BANNER_TEXT, "○ $text")
+        }}")
+    }
+    [cut_row(r, w) for r in out]
+}
+
+/// The agents, `at` counted from 1 for the chosen one, whose last lines show when `open`. `doomed` was asked to stop once.
+pub fn crew_rows(ui: Ui, crew: Vec<Mate>, at: u64, open: bool, doomed: str, w: u64) -> Vec<str> {
+    if crew.is_empty() { return [] }
+    let told: Vec<str> = []
+    for (mark, word) in [("●", "running"), ("○", "waiting"), ("✓", "done"), ("✗", "failed")] { let n = [1u8 for m in crew if m.mark == mark].len(); if n > 0 { told.push("$n $word") } }
+    let out: Vec<str> = ["  ${ui.strong(BAR_STRONG, "Agents")}  ${ui.ink(BAR_TEXT, std.text.join(told, " · "))}${if at == 0 { "  ${ui.ink(BAR_DIM, "↓ to look at one")}" } else { "" }}"]
+    let names: u64 = 12
+    for m in crew { names = std.num.max(names, std.num.min(std.text.str_width(clean(one_line(m.title, 200))), std.num.max(w, 40) * 2 / 5)) }
+    let from = window_from(std.num.max(at, 1) - 1, crew.len(), CREW_ROWS)
+    for i in from..std.num.min(crew.len(), from + CREW_ROWS) {
+        let m = crew[i]
+        let title = fit(clean(one_line(m.title, 200)), names)
+        let mark = ui.ink(if m.mark == "✗" { BAD } else if m.mark == "●" { ACCENT } else { BAR_DIM }, m.mark)
+        out.push("  $mark ${if i + 1 == at { ui.strong(ACCENT, title) } else { ui.ink(BANNER_TEXT, title) }}  ${ui.ink(BAR_DIM, "${fit(if m.took > 0 || m.mark == "●" { short_time(m.took) } else { "" }, 6)} ${clean(one_line(m.doing, 200))}")}")
+        if i + 1 == at && open {
+            if m.log.is_empty() { out.push("    ${ui.ink(BAR_DIM, "│ nothing said yet")}") }
+            for k in m.log.len() - std.num.min(m.log.len(), LOG_ROWS)..m.log.len() { out.push("    ${ui.ink(BAR_DIM, "│ ${clean(one_line(m.log[k], 300))}")}") }
+        }
+    }
+    if at > 0 { out.push("  ${ui.ink(BAR_DIM, if doomed.is_empty() { "↑↓ choose · Enter its last lines · x x stops it · Esc back" } else { "x again stops ${clean(doomed)}" })}") }
+    [cut_row(r, w) for r in out]
+}
+
+/// Plan and agents in at most `room` rows; the plan folds, and then goes, when they don't fit.
+fn Live.side_rows(l: Live, w: u64, room: u64) -> Vec<str> {
+    if !l.asks.is_empty() || l.finding { return [] }
+    for folded in [l.folded, true] {
+        let out = crew_rows(l.ui, l.crew, l.crew_at, l.crew_open, l.doomed, w)
+        let plan = plan_rows(l.ui, l.plan, l.busy, folded, w)
+        if !out.is_empty() && !plan.is_empty() { out.push("") }
+        for r in plan { out.push(r.clone()) }
+        if out.len() <= room { return out }
+    }
+    let crew = crew_rows(l.ui, l.crew, l.crew_at, false, l.doomed, w)
+    if crew.len() <= room { crew } else { [] }
+}
+
+/// A key while agents are shown. True when it was for them: any other key goes to the line.
+fn Live.crew_key(mut l: Live, k: Key) -> bool {
+    if l.crew.is_empty() || !l.asks.is_empty() { return false }
+    if l.crew_at == 0 { if k.vk == 40 && l.busy && l.text.is_empty() { l.crew_at = 1; return true }; return false }
+    l.crew_at = std.num.min(l.crew_at, l.crew.len())
+    let id = l.crew[l.crew_at - 1].id.clone()
+    let doomed = std.mem.replace(mut l.doomed, "")
+    match k.vk {
+        38 => l.crew_at = std.num.max(l.crew_at, 2) - 1
+        40 => l.crew_at = std.num.min(l.crew_at + 1, l.crew.len())
+        13 => l.crew_open = !l.crew_open
+        27 => l.leave_crew()
+        _ => if k.char == 'x' && l.text.is_empty() { if doomed == id { l.ends.push(id) } else { l.doomed = id } } else { l.leave_crew(); return false }
+    }
+    true
+}
+
+/// Back to the line. Beside a chat that waits, the list only shows while it's looked at.
+fn Live.leave_crew(mut l: Live) { l.crew_at = 0; l.crew_open = false; l.doomed = ""; if !l.busy { l.crew = [] } }
+
+/// The last lines of what a program printed, without the marks around an answer.
+pub fn log_lines(text: str, mark: str) -> Vec<str> { [clean(l).trim_end() for l in text.split("\n") if !l.trim().is_empty() && (mark.is_empty() || !l.starts_with(mark))] }
+
+/// The jobs beside this chat, for the list.
+pub fn Agent.crew_now(a: Agent) -> Vec<Mate> needs { std.sys.Clock } {
+    let out: Vec<Mate> = []
+    for (m, tail) in a.jobs.crew(std.sys.Clock.now()) {
+        let task = a.tasks.find({ t => t.0 == m.id }) ?? ("", "")
+        let log = log_lines(tail, task.1)
+        let mate = m.clone()
+        if mate.doing.is_empty() && !log.is_empty() { mate.doing = log[log.len() - 1].replace("• ", "") }
+        mate.log = log
+        out.push(mate)
+    }
+    out
+}
+
+/// /agents: the list to look at, `/agents tail ID` and `/agents stop ID`.
+pub fn Agent.agents_command(mut a: Agent, rest: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let w = std.text.split_whitespace(rest)
+    if w.len() == 2 && (w[0] == "stop" || w[0] == "tail") {
+        let .Some(m) = a.crew_now().find({ m => m.id == w[1] }) else { fail Failed { msg: "there's no job '${w[1]}'. /agents lists them" } }
+        if w[0] == "stop" { a.stop_job(w[1], watch); a.ui.tell("${a.ui.dim("${w[1]} is stopped")}\n"); return }
+        a.ui.tell("${if m.log.is_empty() { a.ui.dim("it said nothing yet") } else { std.text.join(m.log, "\n") }}\n")
+        return
+    }
+    if !w.is_empty() { fail Failed { msg: "use /agents, /agents tail ID or /agents stop ID" } }
+    a.live.crew = if a.live.on { a.crew_now() } else { [] }
+    if a.live.crew.is_empty() { a.ui.tell("${clean(a.jobs.list().trim())}\n"); return }
+    a.live.crew_at = 1
+}
+
+pub fn Agent.stop_job(mut a: Agent, id: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    a.end_far(id, watch)
+    a.jobs.stop(id)
+}
+
+// ---- the terminal around it
+
+/// Sends what isn't text to the window itself.
+fn Live.send_code(l: Live, s: str) needs { std.sys.Stdio, ConsoleInput } { if !s.is_empty() { if l.full.on { raw(s) } else { say(s) } } }
+
+/// Rings once when the user is asked something, and has the taskbar show whether work goes on or waits.
+fn Live.signal(mut l: Live) needs { std.sys.Stdio, ConsoleInput } {
+    let asks = !l.asks.is_empty() && l.asks != FILTER
+    let state = if !l.alerts { "0;0" } else if asks { "4;100" } else if l.busy { "3;0" } else { "0;0" }
+    if !l.on || state == l.told { return }
+    l.told = state.clone()
+    l.send_code("${if asks { "\u{7}" } else { "" }}${if l.taskbar { "\u{1b}]9;4;$state\u{7}" } else { "" }}")
+}

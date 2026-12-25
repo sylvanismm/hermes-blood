@@ -37,8 +37,9 @@ const HELP: str = """
 
 /plan [task]      write a plan, change nothing
 /goal [text]      work on it turn after turn until it's reached
+/goal gate CMD    only count it as reached when this command succeeds, such as npm test
 /loop 5m task     do it again and again in this chat
-/bg task          a task beside this chat; /agents lists them, /stop ends them
+/bg task          a task beside this chat; /agents shows them, /agents stop ID ends one, /stop all
 /btw question     ask something aside, outside the chat
 /moa question     ask your other models first (/moa add PROVIDER MODEL)
 /queue text       send this once the reply is over
@@ -59,6 +60,7 @@ const HELP: str = """
 /init             write AGENTS.md for this project
 
 /model [PROVIDER] [MODEL], /models   show, change or list models; /fallback for when one fails
+/lanes [add quick PROVIDER MODEL]   models for subagents and cards, by the kind of work
 /reasoning [level], /fast, /personality [name]   how long it thinks, how it sounds
 /tools [on|off NAME], /toolsets   list tools, turn them on or off
 /approvals [manual|smart|off]   when it asks; /yolo stops asking in this chat
@@ -69,14 +71,15 @@ const HELP: str = """
 /kanban           the board of tasks
 /browser [connect|disconnect]   drive a browser that is open already
 /pet [list|NAME|scale N|off], /hatch WORDS   a mascot above the prompt
-/config, /skin, /timestamps, /verbose, /profile   settings
+/config, /skin, /timestamps, /verbose, /alerts [on|off], /profile   settings
 /backup, /sessions, /worktree, /verify, /security, /send, /pause   see hermes-blood help
 /status, /usage, /insights [DAYS]   this chat, its size, all your chats
 /help [word]      this list, or the lines with a word
 /quit             leave (also /exit, or Ctrl+C on an empty line)
 Ctrl+C            stop the current reply or command, or clear what is typed
 Enter, Tab        during a reply: put the line in its place, or send it afterwards
-Ctrl+P            find a command or skill by typing a part of it (also /palette)
+Ctrl+P, Ctrl+R    find a command or skill by a part of it (also /palette); find what you typed before
+Ctrl+Z, Ctrl+T    take typing back; fold the plan
 Esc Esc           drop what is typed; on an empty line, go back to an earlier question (also /rewind)
 Ctrl+G, Alt+V     write the message in an editor; ask about the picture in the clipboard
 A line that ends in \\ goes on in the next one. A pasted block is one message.
@@ -170,6 +173,8 @@ fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> 
     let pinned = std.text.split_whitespace(if is_child { std.sys.Env.var_non_empty("HERMES_BLOOD_MODEL") ?? "" } else { "" })
     let providers = load_providers(home, mut cfg)?
     let .Some(now) = find_provider(providers, cfg.provider) else { fail Failed { msg: "the provider '${cfg.provider}' in config.json isn't saved. Run: hermes-blood setup" } }
+    let lane = if is_child { std.sys.Env.var_non_empty("HERMES_BLOOD_LANE") ?? "" } else { "" }
+    if !lane.is_empty() { cfg = on_lane(cfg, lane, providers)?; now = find_provider(providers, cfg.provider) ?? now }
     if pinned.len() > 0 {
         if pinned.len() == 2 { now = find_provider(providers, pinned[0]) ?? fail Failed { msg: "the card's provider '${pinned[0]}' isn't saved" }; cfg.provider = now.name.clone(); cfg.base_url = now.base_url.clone() }
         cfg.model = pinned[pinned.len() - 1].clone()
@@ -189,6 +194,7 @@ fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> 
         shell: Shell { env: [] }, far: new_far(cfg, home, cwd), grants: Grants { commands: [], reads: [], writes: [], sites: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear(), asides: Vec.new_linear(), helpers: Vec.new_linear(), refused: [], cron_told: [], given: [], tasks: [], browser: Vec.new_linear(), plugins: if is_child { [] } else { load_plugins(home) }, on_card: is_child && std.sys.Env.var_non_empty("HERMES_KANBAN_TASK") is .Some(_)
     }
     defer close_agent(move a)
+    a.live.taskbar = std.sys.Env.var_non_empty("WT_SESSION") is .Some(_)
     if draws && full { a.live.enter_full(); a.refresh_live() }
     for k in early { let _ = a.live.press(k, true) }
     if question.is_empty() && !serves && !api && !acp { auto_prune(home, cfg); if !resume.is_empty() { a.id = resume.clone() }; a.show_banner(); auto_curate(ui, home) }
@@ -265,6 +271,8 @@ fn ask_setup(ui: Ui, home: str, cfg: Config, mut input: Input, watch: std.sys.Si
     for i in 0..SHORT_LIST { ui.tell("  ${i + 1}. ${PROVIDERS[i].0}\n") }
     let more = [PROVIDERS[i].0.clone() for i in SHORT_LIST..PROVIDERS.len]
     ui.tell("${ui.dim("or the name of another: ${std.text.join(more, ", ")}\nor the URL of any OpenAI-compatible server, such as http://localhost:1234/v1. One that ends in /anthropic is used with Anthropic's API.")}\n")
+    let here = find_local(watch)
+    for h in here { ui.tell("  ${ui.white(h.0)} ${ui.dim("runs on this PC: ${clean(clip(std.text.join(h.1, ", "), 300))}")}\n") }
     let .Some(choice) = ask_line(ui, "provider", now.provider, mut input, watch)? else { return false }
     let n = std.text.parse_u64(choice) ?? 0
     let name = if n >= 1 && n <= SHORT_LIST { PROVIDERS[n - 1].0.clone() } else if choice.contains("://") { name_for(choice) } else { std.text.ascii_lower_str(choice) }
@@ -295,9 +303,12 @@ fn ask_setup(ui: Ui, home: str, cfg: Config, mut input: Input, watch: std.sys.Si
     if model.contains(" ") { fail Failed { msg: "a model name has no spaces. Nothing saved." } }
     p.model = model
     let size = if p.model == old.model { old.context_tokens } else { 128000 }
+    // What the server really gives, which with Ollama is often far less than the model could take.
+    let real = if is_near(url) && !is_claude_api(url) { ui.tell("${ui.dim("asking the server how much of a chat it takes; that may load the model")}\n"); served_window(url, p.active_key(), p.model, watch) { false } } else { 0 }
     let listed = false
     for m in models { if m.0 == p.model { listed = true; if m.1 > 0 { size = m.1 } } }
     if !listed && !models.is_empty() { ui.tell("${ui.dim("the server doesn't list that model, so check the name")}\n") }
+    if real > 0 { size = real; if real < GOOD_WINDOW / 2 { say_error(ui, small_window(url, p.model, real)) } }
     let .Some(answer) = ask_line(ui, "context window in tokens", "$size", mut input, watch)? else { return false }
     p.context_tokens = std.text.parse_u64(answer.replace(",", "")) ?? 0
     if p.context_tokens < 4000 { fail Failed { msg: "the context window must be a number of at least 4000. Nothing saved." } }
@@ -328,7 +339,12 @@ fn Agent.resume(mut a: Agent, id: str) needs { ConsoleInput, std.sys.Env, std.sy
     for i in 0..a.msgs.len() { a.msgs[i].blocks = "" }
     a.saved = a.msgs.len()
     a.id = id.clone()
+    let g = load_goal(a.home, id)
+    a.goal = g.text
+    a.gate = g.gate
     a.edits = kept_edits(a.home, id)
+    a.todos = []
+    a.live.plan = []
     a.web_ok = []
     a.tokens = 0
     if a.live.full.on {
@@ -336,10 +352,12 @@ fn Agent.resume(mut a: Agent, id: str) needs { ConsoleInput, std.sys.Env, std.sy
         if a.live.full.blocks.any({ b => b.kind == "user" }) { a.live.full.blocks = [] }
         a.show_banner()
         a.full_recap()
+        a.tell_goal()
         return
     }
     a.ui.tell("${a.ui.dim("resumed $id: ${clean(title_of(a.home, id, a.msgs))} (${a.msgs.len()} messages)")}\n")
     if a.ui.color { a.show_recap() }
+    a.tell_goal()
 }
 
 /// Makes every tool call have its answer and every answer its call, as servers insist on.
@@ -388,6 +406,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             a.saved = 0
             a.tokens = 0
             a.todos = []
+            a.live.plan = []
             a.web_ok = []
             a.unsent = ""
             a.seen = Map.new()
@@ -400,6 +419,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             a.ui.tell("${a.ui.dim("new session")}\n")
         }
         "/model" => {
+            if rest.is_empty() && a.live.on { rest = a.pick_from_models(watch) }
             if !rest.is_empty() { a.switch_model(rest)? }
             a.ui.tell("${clean(a.cfg.model)} ${a.ui.dim("at ${clean(a.cfg.provider)} (${clean(a.cfg.base_url)}), ${thousands(a.cfg.context_tokens)} tokens of context")}\n")
             if rest.is_empty() {
@@ -421,6 +441,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             // An id, or else words from the chat.
             if !rest.is_empty() && list_sessions(a.home).any({ id => id.starts_with(rest) }) { a.resume(session_of(a.home, rest)?)?; return true }
             if !rest.is_empty() { a.ui.tell("${clean(search_sessions(a.home, if rest.starts_with("search ") { rest[7..].clone() } else { rest }, "", 15)?)}\n${a.ui.dim("/resume ID continues one")}\n"); return true }
+            if a.live.on { let id = a.pick_session(watch); if !id.is_empty() { a.resume(id)? }; return true }
             let ids = list_sessions(a.home)
             for i in 0..ids.len() {
                 if i == 15 { break }
@@ -453,7 +474,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
         "/moa" => { let _ = a.turn(a.advised(rest, watch)?, watch) }
         "/btw" => a.btw(rest, watch)?
         "/bg" => a.start_bg(rest)?
-        "/agents" => a.ui.tell("${clean(a.jobs.list().trim())}\n")
+        "/agents" => a.agents_command(rest, watch)?
         "/stop" => { a.end_far("", watch); a.jobs.clear(false); a.tasks = []; a.ui.tell("${a.ui.dim("background jobs and tasks are stopped")}\n") }
         "/personality" => a.personality(rest)?
         "/reasoning" => a.reasoning(rest)?
@@ -477,7 +498,7 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
         "/redraw" => { say(if a.ui.color { "\u{1b}[2J\u{1b}[3J\u{1b}[H" } else { "\n" }); a.show_banner() }
         "/whoami" => a.ui.tell("${profile_name(a.home)}  ${a.ui.dim("you, with everything your Windows account may do")}\n")
         "/profile" if rest.is_empty() => a.ui.tell("${profile_name(a.home)}  ${a.ui.dim("${clean(a.home)}. hermes-blood profile lists them all")}\n")
-        "/timestamps" | "/statusbar" | "/fast" => a.switch_setting(command, rest)?
+        "/timestamps" | "/statusbar" | "/fast" | "/alerts" => a.switch_setting(command, rest)?
         "/verbose" => a.set_verbose(rest)?
         "/autoprune" => {
             if !rest.is_empty() { let n = if rest == "off" { 0 } else { std.text.parse_u64(rest) ?? fail Failed { msg: "use /autoprune DAYS or /autoprune off" } }; change_config(a.home) { mut c => c.prune_days = n }?; a.cfg.prune_days = n }

@@ -75,15 +75,16 @@ pub fn Agent.pause(mut a: Agent, watch: std.sys.SignalWatcher) -> bool needs { C
 }
 
 /// Asks the model, streaming the answer into `r` and printing the text as it comes if `show`.
+/// With `tools`, an answer that is a tool call written as text becomes that call.
 /// Tries again after a passing failure, but not once text is on screen: it would appear twice.
-pub fn ask_model(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, mut r: Reply) -> Outcome
+pub fn ask_model(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, tools: str, mut r: Reply) -> Outcome
     needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let delay: u64 = 1
     for attempt in 0..RETRIES + 1 {
         r = Reply.new()
         let passing = false
         let asked: u64 = 0
-        let end = send_once(cfg, key, body, watch, mut live, show, mut r, mut passing, mut asked)
+        let end = send_once(cfg, key, body, watch, mut live, show, tools, mut r, mut passing, mut asked)
         let .Broken { msg } = end else { return end }
         if !passing || attempt == RETRIES || (show && !r.content.is_empty()) { return .Broken { msg: msg.clone() } }
         if asked > MAX_WAIT_S { return .Broken { msg: "$msg (the server asks to wait $asked seconds)" } }
@@ -98,7 +99,7 @@ pub fn ask_model(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher,
 
 /// One request. On failure, `passing` says whether trying again may help, and `asked` how many seconds
 /// the server wants first.
-fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, mut r: Reply, mut passing: bool, mut asked: u64) -> Outcome
+fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, tools: str, mut r: Reply, mut passing: bool, mut asked: u64) -> Outcome
     needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let why = check_url(cfg.base_url, key)
     if !why.is_empty() { return .Broken { msg: why } }
@@ -108,6 +109,9 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
     let line = std.bytes.Bytes.new()
     let status: u64 = 0
     let screen = Screen.new(show)
+    // What may turn out to be a call isn't shown until that's clear.
+    let held = ""
+    let holds = !tools.is_empty()
     live.think()
     let end = try {
         run_watched(cmd, curl_config(cfg.base_url, key, body), 3600, watch) { bytes =>
@@ -122,12 +126,21 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
                 } else {
                     let added = r.feed(text)
                     screen.think(mut live, r.reasoning)
-                    screen.text(mut live, added)
+                    holds = holds && may_be_call(r.content)
+                    held.push(added)
+                    if !holds { screen.text(mut live, held); held = "" }
                 }
             }
             live.tick(watch)
         }?
     } catch { e => { screen.finish(mut live); return .Broken { msg: "couldn't run curl.exe: ${io_text(e)}" } } }
+    if !tools.is_empty() && r.calls.is_empty() && r.failure.is_empty() && !r.finish.is_empty() && r.finish != "length" && leaked_calls(r.content, tools) is .Some(x) {
+        r.calls = x.0.clone()
+        r.content = ""
+        if !x.1.is_empty() { r.reasoning.push(x.1) }
+        held = ""
+    }
+    screen.text(mut live, held)
     screen.finish(mut live)
     match end {
         .Interrupted => return .Interrupted
@@ -137,6 +150,7 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
             if !ok { return .Broken { msg: "couldn't reach ${cfg.base_url}: ${one_line(r.other, 300)}" } }
         }
     }
+    if (status == 429 || r.code == 429) && !is_no_credit("${r.failure}${r.other}") { r.busy = .Some(asked) }
     passing = is_passing_status(if status >= 400 { status } else { r.code }) && !is_no_credit("${r.failure}${r.other}")
     if status >= 400 {
         let hint = if status == 401 || status == 403 { " (check your key with: hermes-blood setup)" } else { "" }

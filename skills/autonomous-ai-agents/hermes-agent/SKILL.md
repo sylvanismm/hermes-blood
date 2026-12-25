@@ -15,6 +15,7 @@ or print the keys. Prefer the commands below to editing files; most work both as
 | The user wants | Use |
 | --- | --- |
 | another model or provider | `hermes-blood setup`, `/model PROVIDER MODEL`, `/fallback add PROVIDER MODEL` |
+| a cheap model for easy subagents and cards, a strong one for hard ones | `/lanes add quick PROVIDER MODEL low`, `/lanes add deep PROVIDER MODEL high` |
 | a setting | `hermes-blood config show`, `hermes-blood config set KEY VALUE`, `hermes-blood config unset KEY` |
 | tools on or off | `/toolsets`, `/tools on kanban`, `/tools off terminal` |
 | fewer questions | `hermes-blood approvals add "npm test"`, `/approvals smart`, `/yolo` for one chat |

@@ -3,6 +3,9 @@ namespace hermes
 
 /// Turns a goal may take before it stops to ask.
 const GOAL_TURNS: u64 = 20
+/// How often its check may fail, and how many turns may bring nothing new, before it pauses.
+const GATE_FAILURES: u64 = 4
+const IDLE_TURNS: u64 = 3
 const LOOP_RUNS: u64 = 100
 const LOOP_END: str = "LOOP_COMPLETE"
 
@@ -96,31 +99,105 @@ pub fn read_verdict(text: str) -> (str, str) {
     if ["done", "continue", "blocked"].any({ x => x == v.verdict }) { (v.verdict.clone(), v.reason.clone()) } else { ("", "") }
 }
 
-/// /goal: works on it turn after turn until another look at the result says it's reached.
+/// Writes the goal down beside the session, or takes it away.
+pub fn Agent.keep_goal(a: Agent) needs { std.sys.Fs } {
+    if a.is_child { return }
+    if a.goal.is_empty() && a.gate.is_empty() { std.sys.Fs.remove(goal_path(a.home, a.id)) ?? (); return }
+    save(goal_path(a.home, a.id), std.json.encode(Goal { text: a.goal.clone(), gate: a.gate.clone() })) ?? ()
+}
+
+/// Says after reopening a session that its goal waits.
+fn Agent.tell_goal(a: Agent) needs { std.sys.Stdio } {
+    if !a.goal.is_empty() { a.ui.tell("${a.ui.dim(clean("a goal is waiting here: ${one_line(a.goal, 200)}\n/goal resume goes on, /goal clear drops it"))}\n") }
+}
+
+/// What the model is told when the goal's check failed for the `n`th time. The same kind of fix again would only burn turns.
+pub fn gate_failed(gate: str, out: str, n: u64) -> str {
+    let how = if n == 1 { "Find the cause and fix it." }
+        else if n == 2 { "This is the second failure, so stop patching. First find the smallest case that fails and its real cause, and say why the last fix didn't help. Only then change something." }
+        else { "This is failure $n, so the approach itself may be wrong. Write down two other designs that avoid the problem, pick the one that keeps what already works, and build that. Don't repeat an earlier fix." }
+    "You said the goal is reached, but its check `$gate` failed. The end of its output:\n${squeeze(out, 3000)}\n\n$how Don't weaken the check to make it pass."
+}
+
+/// The check as typed. In quotes as a whole it would only be a text to PowerShell, which always succeeds.
+pub fn gate_of(s: str) -> str {
+    let t = s.trim()
+    if t == "off" { return "" }
+    for q in ["\"", "'"] { if t.len() > 2 && t.starts_with(q) && t.ends_with(q) && !t[1..t.len() - 1].contains(q) { return t[1..t.len() - 1].trim() } }
+    t
+}
+
+/// Runs the goal's check, which the user wrote, in the working folder and without what the model changed in its shell.
+fn Agent.run_gate(mut a: Agent, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let shell = std.mem.replace(mut a.shell, Shell { env: [] })
+    let dir = if a.far.clone() is .Some(f) { f.p.start() } else { a.cwd.clone() }
+    let grant = if a.far.clone() is .Some(f) { "${f.p.kind} ${f.p.host}\n${f.env}\n$dir\n${a.gate}" } else { "\n$dir\n${a.gate}" }
+    if !a.grants.commands.contains(grant) { a.grants.commands.push(grant) }
+    let out = a.run_tool("terminal", std.json.encode(ShellArgs { command: a.gate.clone(), timeout: 600, workdir: dir }), watch)
+    a.shell = shell
+    out
+}
+
+/// /goal: works on it turn after turn until another look at the result says it's reached, and its check agrees.
 pub fn Agent.pursue(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if rest == "clear" { a.goal = ""; a.ui.tell("${a.ui.dim("no goal")}\n"); return }
+    let gate = if a.gate.is_empty() { "" } else { "\ncheck: ${a.gate}" }
+    if rest == "clear" { a.goal = ""; a.gate = ""; a.keep_goal(); a.ui.tell("${a.ui.dim("no goal")}\n"); return }
+    if rest == "gate" { a.ui.tell("${a.ui.dim(if gate.is_empty() { "no check. Set one with /goal gate COMMAND" } else { clean("${gate.trim()}\n/goal gate off removes it") })}\n"); return }
+    if rest.starts_with("gate ") {
+        a.gate = gate_of(rest[5..])
+        a.keep_goal()
+        a.ui.tell("${a.ui.dim(clean(if a.gate.is_empty() { "the goal has no check now" } else { "a goal counts as reached once this succeeds: ${a.gate}${if a.goal.is_empty() { "\nset the goal with /goal WHAT YOU WANT" } else { "" }}" }))}\n")
+        return
+    }
     if rest.starts_with("add ") {
         if a.goal.is_empty() { fail Failed { msg: "there's no goal to add to" } }
         a.goal.push("\nAlso needed: ${rest[4..].trim()}")
+        a.keep_goal()
         a.ui.tell("${a.ui.dim(clean("goal: ${a.goal}\n/goal resume goes on"))}\n")
         return
     }
-    if rest.is_empty() || rest == "status" || rest == "show" { a.ui.tell("${a.ui.dim(if a.goal.is_empty() { "no goal. Set one with /goal WHAT YOU WANT" } else { clean("goal: ${a.goal}\n/goal resume goes on, /goal add TEXT asks for more, /goal clear drops it") })}\n"); return }
+    if rest.is_empty() || rest == "status" || rest == "show" || rest == "pause" { a.ui.tell("${a.ui.dim(if a.goal.is_empty() { "no goal. Set one with /goal WHAT YOU WANT" } else { clean("goal: ${a.goal}$gate\n/goal resume goes on, /goal clear drops it") })}\n"); return }
     let again = rest == "resume"
     if again && a.goal.is_empty() { fail Failed { msg: "there's no goal to resume" } }
-    if !again { a.goal = rest.clone() }
-    let next = if again { "Go on with the goal: ${a.goal}" } else { "[/goal] ${a.goal}\n\nWork on this until it's reached. Take the next concrete steps now. Before you say it's done, check that it is and show how. If you need something from the user, say so and stop." }
+    if !again { a.goal = rest.clone(); a.keep_goal() }
+    if a.gate.is_empty() {
+        let tests = [c.1.clone() for c in recipe([e.name.clone() for e in std.sys.Fs.list(a.cwd) ?? []], read_if_exists(path_join(a.cwd, "package.json")) ?? "") if c.0 == "test"]
+        if !tests.is_empty() { a.ui.tell("${a.ui.dim(clean("only the model judges this goal. To have it checked: /goal gate ${tests[0]}"))}\n") }
+    }
+    let next = if again { "Go on with the goal: ${a.goal}" } else { "[/goal] ${a.goal}\n\nWork on this until it's reached. Take the next concrete steps now. Before you say it's done, check that it is and show how you know." }
+    let failures: u64 = 0
+    let tried: Vec<str> = []
+    let idle: u64 = 0
     for n in 1..GOAL_TURNS + 1 {
         let used = a.msgs.len()
         if !a.turn(next, watch) { a.ui.tell("${a.ui.dim("the goal is paused. /goal resume goes on")}\n"); return }
         let from = std.num.min(used, a.msgs.len())
+        let new = false
+        for i in from..a.msgs.len() { for c in a.msgs[i].tool_calls {
+            let call = "${c.function.name}\n${c.function.arguments}"
+            if !tried.contains(call) { tried.push(call); new = true }
+        } }
+        idle = if new { 0 } else { idle + 1 }
         let done = squeeze(transcript([a.msgs[i].clone() for i in from..a.msgs.len()]), 12000)
         let answer = a.ask_once("You judge whether a goal has been reached, from what an assistant did. Claims without evidence don't count. Answer with one line of JSON only: {\"verdict\":\"done\",\"reason\":\"...\"}, or \"continue\" when work is left that the assistant can do, or \"blocked\" when it needs the user.", "Goal:\n${a.goal}\n\nWhat the assistant just did and said:\n$done", watch)?
         let (verdict, why) = read_verdict(answer)
         a.ui.tell("${a.ui.dim(clean("goal, turn $n of $GOAL_TURNS: ${if verdict.is_empty() { "couldn't tell if it's reached" } else { "$verdict. ${one_line(why, 300)}" }}"))}\n")
-        if verdict == "done" { a.goal = ""; return }
+        if verdict == "done" {
+            if a.gate.is_empty() { a.goal = ""; a.keep_goal(); return }
+            a.stop = false
+            let out = a.run_gate(watch)
+            if a.stop { a.ui.tell("${a.ui.dim("the goal is paused. /goal resume goes on")}\n"); return }
+            if ended_well(out) is .Some(true) { a.ui.tell("${a.ui.dim(clean("goal reached, and its check passed: ${a.gate}"))}\n"); a.goal = ""; a.gate = ""; a.keep_goal(); return }
+            failures += 1
+            a.ui.tell("${a.ui.dim(clean("the check failed (${failures} of $GATE_FAILURES): ${a.gate}"))}\n")
+            if failures == GATE_FAILURES { a.ui.tell("${a.ui.dim("the goal is paused, since other approaches didn't help either. Look at it, then /goal resume")}\n"); return }
+            next = "${gate_failed(a.gate, out, failures)}\nGoal: ${a.goal}"
+            continue
+        }
         if verdict != "continue" { a.ui.tell("${a.ui.dim("the goal is paused. Answer first if it asked something, then /goal resume")}\n"); return }
+        if idle == IDLE_TURNS { a.ui.tell("${a.ui.dim("the goal is paused: $IDLE_TURNS turns brought nothing new. Say what to try, then /goal resume")}\n"); return }
         next = "The goal isn't reached yet: $why\nGoal: ${a.goal}\n\nTake the next concrete step. If you're stuck or need the user, say so and stop."
     }
     a.ui.tell("${a.ui.dim("$GOAL_TURNS turns are used up. /goal resume goes on")}\n")
@@ -154,7 +231,7 @@ pub fn Agent.repeat(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
 fn duration_text(s: u64) -> str { if s % 3600 == 0 { "${s / 3600} h" } else if s % 60 == 0 { "${s / 60} min" } else { "$s s" } }
 
 /// /bg: a task of its own beside the chat. Its answer is shown when it's there and stays out of the chat.
-pub fn Agent.start_bg(mut a: Agent, task: str) needs { std.sys.Random, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Failed } {
+pub fn Agent.start_bg(mut a: Agent, task: str) needs { std.sys.Clock, std.sys.Random, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Failed } {
     if task.is_empty() { fail Failed { msg: "use /bg TASK. /agents lists what runs, /stop ends it" } }
     let mark = new_mark()?
     let cmd = std.sys.command(own_exe()?)
@@ -200,10 +277,12 @@ pub fn Agent.personality(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.St
     a.ui.tell("${a.ui.dim(if name.is_empty() { "back to normal" } else { clean("personality: $name") })}\n")
 }
 
+const EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
 /// /reasoning: how long the model may think.
 pub fn Agent.reasoning(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     if !rest.is_empty() {
-        if !["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"].any({ x => x == rest }) { fail Failed { msg: "use /reasoning default, none, minimal, low, medium, high, xhigh or max. Not every model knows them all" } }
+        if rest != "default" && !EFFORTS.any({ e => e == rest }) { fail Failed { msg: "use /reasoning default, none, minimal, low, medium, high, xhigh or max. Not every model knows them all" } }
         let level = if rest == "default" { "" } else { rest.clone() }
         change_config(a.home) { mut c => c.reasoning = level.clone() }?
         a.cfg.reasoning = level
@@ -259,7 +338,7 @@ pub fn Agent.show_status(a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
     let list = [
         ("session", "${a.id}, ${title_of(a.home, a.id, a.msgs)}"), ("model", "${a.cfg.model} at ${a.cfg.provider}"),
         ("context", "${thousands(used)} of ${thousands(a.cfg.context_tokens)} tokens, ${a.msgs.len()} messages"), ("folder", a.cwd.clone()), ("data", a.home.clone()),
-        ("reasoning", a.cfg.reasoning.clone()), ("personality", a.cfg.personality.clone()), ("goal", one_line(a.goal, 200)), ("tools off", std.text.join(a.cfg.disabled_tools, ", ")),
+        ("reasoning", a.cfg.reasoning.clone()), ("personality", a.cfg.personality.clone()), ("goal", one_line("${a.goal}${if a.gate.is_empty() { "" } else { " (check: ${a.gate})" }}", 200)), ("tools off", std.text.join(a.cfg.disabled_tools, ", ")),
         ("approvals", if a.yolo { "yolo: only the dangerous ones ask" } else { a.cfg.approvals.clone() }), ("typing meanwhile", a.cfg.busy.clone()), ("profile", if profile_name(a.home) == "default" { "" } else { profile_name(a.home) })
     ]
     for (k, v) in list { if !v.is_empty() { a.ui.tell("${a.ui.dim(k)}  ${clean(v)}\n") } }
@@ -295,7 +374,16 @@ fn own_script(script: str, env: Vec<str>) -> std.sys.Command needs { std.sys.Env
 pub fn Agent.show_diff(a: Agent, rest: str, watch: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if !rest.is_empty() && rest != "staged" { fail Failed { msg: "use /diff or /diff staged" } }
     let text = git_text(a.cwd, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", if rest == "staged" { "--cached" } else { "HEAD" }], watch)?
-    if text.is_empty() { a.ui.tell("${a.ui.dim("no changes to files git knows")}\n") }
+    if text.is_empty() { a.ui.tell("${a.ui.dim(if rest == "staged" { "nothing is staged" } else { "no changes to files git knows" })}\n"); return }
+    if a.ui.color {
+        a.ui.tell("${a.ui.dim(if rest == "staged" { "what is staged" } else { "all changes since the last commit" })}\n")
+        for (name, note, lines) in git_files(squeeze(text, 100_000)) {
+            let (came, gone) = ([1u8 for l in lines if l.0 == '+'].len(), [1u8 for l in lines if l.0 == '-'].len())
+            a.ui.tell("\n${a.ui.bold(clean(name))}  ${a.ui.dim(clean("${if note.is_empty() { "" } else { "$note  " }}+$came -$gone"))}\n")
+            for r in diff_rows(a.ui, lines, std.num.max(a.ui.width, 24) - 4) { a.ui.tell("$r\n") }
+        }
+        return
+    }
     for l in squeeze(text, 100_000).split("\n") {
         let s = clean(l)
         a.ui.tell("${if l.starts_with("+") { a.ui.white(s) } else if l.starts_with("-") { a.ui.red(s) } else { a.ui.dim(s) }}\n")

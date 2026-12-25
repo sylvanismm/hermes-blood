@@ -290,9 +290,14 @@ fn job_answer(home: str, cfg: Config, j: CronJob, watch: std.sys.SignalWatcher, 
     out[at + mark.len() + 2..].trim()
 }
 
-/// This program's environment for another hermes-blood: with this data folder, and none of a board's variables but `more`.
+/// This program's environment for another hermes-blood: with this data folder, and no lane or board variables but `more`.
 pub fn child_env(home: str, more: Vec<str>) -> Vec<str> needs { std.sys.Env } {
-    let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if std.text.ascii_upper_str(k) != "HERMES_BLOOD_HOME" && !std.text.ascii_upper_str(k).starts_with("HERMES_KANBAN_")]
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        let name = std.text.ascii_upper_str(k)
+        if name == "HERMES_BLOOD_HOME" || name == "HERMES_BLOOD_LANE" || name.starts_with("HERMES_KANBAN_") || more.any({ m => m.starts_with("$name=") }) { continue }
+        env.push("$k=$v")
+    }
     env.push("HERMES_BLOOD_HOME=$home")
     for m in more { env.push(m.clone()) }
     env

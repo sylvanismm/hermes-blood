@@ -92,6 +92,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     a.live.finish()
     a.live.pet_beat(if a.live.pet.sad || !ok && !a.live.stopped { "failed" } else if !a.todos.is_empty() && a.todos.all({ t => t.status == "completed" || t.status == "cancelled" }) { "jump" } else { "wave" })
     a.live.full_rest()
+    if a.live.on && a.cfg.alerts && !a.live.stopped && std.sys.Clock.now() - start >= RING_AFTER * 1_000_000_000 { a.live.send_code("\u{7}") }
     if a.ui.color && !a.live.full.on {
         a.live.pay()
         say("  ${a.ui.ink(BAR_DIM, turn_footer(a.done, (a.came, a.gone), (std.sys.Clock.now() - start) / 1_000_000, day_clock(show_time(unix_now()))))}\n")
@@ -102,6 +103,7 @@ pub fn Agent.turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
 /// Brings the status line up to date.
 pub fn Agent.refresh_live(mut a: Agent) needs { std.sys.Clock, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Process } {
     a.live.mode = a.cfg.busy.clone()
+    a.live.alerts = a.cfg.alerts
     if !a.live.on { return }
     a.hear_asides()
     a.ui.width = screen_size().0
@@ -141,7 +143,9 @@ fn Agent.turn_around(mut a: Agent) -> bool needs { ConsoleInput, std.sys.Fs, std
 fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     a.stop = false
+    a.guard = Guard {}
     a.use_main()
+    a.skip_busy()
     a.unsent = ""
     a.ready_servers(watch)
     let extra = if a.cfg.hooks.is_empty() { "" } else { a.run_hooks("pre_llm_call", "", "\"extra\":{\"user_message\":${std.json.encode(text)}}", watch).1 }
@@ -154,6 +158,8 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
     let compress_ok = true
     let shrunk = false
     for step in 0..MAX_STEPS {
+        a.size_near(watch)
+        if a.stop && !a.turn_around() { a.tell_stop(0); return false }
         if compress_ok && a.used_tokens() > a.cfg.context_tokens / 2 {
             compress_ok = a.compress(watch)
             if a.stop && !a.turn_around() { a.tell_stop(0); return false }
@@ -161,7 +167,7 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
         let r = Reply.new()
         let asked = std.sys.Clock.now()
         let body = ask_body(a.cfg, a.system, a.msgs, a.tool_list())
-        let end = ask_model(a.cfg, a.key, body, watch, mut a.live, true, mut r)
+        let end = ask_model(a.cfg, a.key, body, watch, mut a.live, true, if repairs_calls(a.cfg) { a.tool_list() } else { "" }, mut r)
         if end is .Broken { msg } && r.content.is_empty() {
             if refuses_reasoning(msg) && a.drop_reasoning() { continue }
             if is_overflow(msg) && !shrunk {
@@ -171,7 +177,7 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
                 if a.compress(watch) { continue }
                 if a.stop && !a.turn_around() { a.tell_stop(0); return false }
             }
-            if a.fall_back(msg) { shrunk = false; continue }
+            if a.fall_back(msg, r.busy) { shrunk = false; continue }
         }
         if !a.ui.color && !r.content.is_empty() && !r.content.ends_with("\n") { say("\n") }
         let calls = if end is .Done { r.calls.clone() } else { [] }
@@ -192,6 +198,7 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             a.live.full_unasked()
         }
         if end is .Done && r.tokens > 0 { a.cached = r.cached; a.tokens = r.tokens; a.tokens_at = a.msgs.len(); a.refresh_live() }
+        if end is .Done && a.main is .None { a.rest = .None }
         match end {
             .Interrupted => { if a.turn_around() { continue }; a.save(); a.tell_stop(std.num.max(std.sys.Clock.now() - asked, 1)); return false }
             .Broken { msg } => { a.save(); a.live.pay(); log_error(a.home, msg); say_error(a.ui, msg); a.live.owed = a.ui.color; return false }
@@ -202,6 +209,13 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             if r.finish == "length" || r.content.is_empty() { a.live.pay() }
             if r.finish == "length" { say_error(a.ui, "the reply was cut off at the model's length limit") }
             if r.content.is_empty() { say_error(a.ui, "the model sent an empty reply") }
+            if a.cfg.guards && r.finish != "length" && a.guard.doubts(r.content) {
+                a.guard.told = true
+                a.live.tell("${a.ui.dim("the last test run failed, so the model is asked to look again")}\n")
+                a.msgs.push(Msg.text("user", "[hermes-blood] Your reply says the work is done, but the last test run in this turn failed. Run the tests again, or say plainly what still fails and why."))
+                a.save()
+                continue
+            }
             if !a.cfg.hooks.is_empty() { let _ = a.run_hooks("post_llm_call", "", "\"extra\":{\"assistant_response\":${std.json.encode(r.content)}}", watch) }
             return r.finish != "length" && !r.content.is_empty()
         }
@@ -209,7 +223,9 @@ fn Agent.work(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> bool
             // The call, and the results so far, are on disk before a tool runs: `repair` marks what a crash cut off.
             a.save()
             // Every call needs an answer, or the server refuses the next request.
-            let out = if a.stop { "interrupted by the user. Not run." } else { a.run_tool(c.function.name, c.function.arguments, watch) }
+            let refused = if a.cfg.guards { a.guard.refuses(c.function.name, c.function.arguments) } else { "" }
+            let out = if a.stop { "interrupted by the user. Not run." } else if !refused.is_empty() { refused } else { a.run_tool(c.function.name, c.function.arguments, watch) }
+            if a.cfg.guards && !a.stop { out.push(a.guard.saw(c.function.name, c.function.arguments, out)) }
             a.msgs.push(Msg.tool(c.id, out))
         }
         a.add_job_news()
@@ -268,6 +284,8 @@ pub fn Agent.compress(mut a: Agent, watch: std.sys.SignalWatcher) -> bool
     let old_id = a.id.clone()
     a.id = fresh_id(a.home)
     move_jobs(a.home, old_id, a.id)
+    std.sys.Fs.remove(goal_path(a.home, old_id)) ?? ()
+    a.keep_goal()
     // Otherwise the new session would be named after the summary.
     set_title(a.home, a.id, title) ?? ()
     a.saved = 0

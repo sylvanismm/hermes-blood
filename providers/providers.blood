@@ -3,7 +3,7 @@ namespace hermes
 
 /// Base URLs from the original Hermes, for the services that take an API key. The first ones are on
 /// setup's short list.
-const PROVIDERS: [(str, str); 37] = [
+const PROVIDERS: [(str, str); 39] = [
     ("openrouter", "https://openrouter.ai/api/v1"),
     ("anthropic", "https://api.anthropic.com"),
     ("openai", "https://api.openai.com/v1"),
@@ -27,6 +27,7 @@ const PROVIDERS: [(str, str); 37] = [
     ("huggingface", "https://router.huggingface.co/v1"),
     ("kilocode", "https://api.kilo.ai/api/gateway"),
     ("kimi-cn", "https://api.moonshot.cn/v1"),
+    ("llamacpp", "http://127.0.0.1:8080/v1"),
     ("meta-ai", "https://api.meta.ai/v1"),
     ("minimax-cn", "https://api.minimaxi.com/anthropic"),
     ("nebius", "https://api.tokenfactory.nebius.com/v1"),
@@ -40,6 +41,7 @@ const PROVIDERS: [(str, str); 37] = [
     ("tencent-tokenhub", "https://tokenhub.tencentmaas.com/v1"),
     ("tencent-tokenplan", "https://api.lkeap.cloud.tencent.com/plan/anthropic"),
     ("upstage", "https://api.upstage.ai/v1"),
+    ("vllm", "http://127.0.0.1:8000/v1"),
     ("xiaomi", "https://api.xiaomimimo.com/v1"),
 ]
 const SHORT_LIST: u64 = 9
@@ -58,7 +60,12 @@ pub struct Provider {
 }
 
 @derive(std.Json, Eq)
-pub struct Fallback { pub provider: str, pub model: str }
+pub struct Fallback {
+    pub provider: str
+    pub model: str
+    /// How long it may think, or "" for the usual.
+    @std.Json(omit_empty: true) pub effort: str = ""
+}
 
 /// The name starts with "api_key", which the file tools treat as secret.
 pub fn keys_path(home: str) -> str { path_join(home, "api_keys.json") }
@@ -154,6 +161,8 @@ pub fn Agent.switch_model(mut a: Agent, what: str) needs { std.sys.Fs, std.sys.E
     let p = pick_model(a.home, std.text.split_whitespace(what))?
     a.providers = with_provider(a.providers, p)
     a.use_provider(p)
+    // Whoever picks a model wants it tried.
+    a.rest = .None
     // The size was counted by another model.
     a.tokens = 0
 }
@@ -166,8 +175,28 @@ fn Agent.use_provider(mut a: Agent, p: Provider) needs { std.sys.Env } {
     a.key = p.active_key()
 }
 
+/// How long a model that said "too many requests" is left alone: what it asked for, else longer each time, up to 4 hours.
+pub fn rest_seconds(asked: u64, times: u64) -> u64 {
+    if asked > 0 { return std.num.min(asked, 86400) }
+    let s: u64 = 60
+    for _ in 0..std.num.min(times, 8) { s *= 2 }
+    std.num.min(s, 14400)
+}
+
+/// Goes to the first fallback right away while the chosen model still wants to be left alone.
+pub fn Agent.skip_busy(mut a: Agent) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let .Some(r) = a.rest else { return }
+    let left = r.1 - unix_now()
+    if a.main is .None && r.0 == writer_id(a.cfg) && left > 0 { let _ = a.fall_back("too many requests; tried again in ${(left + 59) / 60} min", .None) }
+}
+
 /// Moves on to the next model on the `fallbacks` list for the rest of this turn. False when there's none left.
-pub fn Agent.fall_back(mut a: Agent, why: str) -> bool needs { std.sys.Stdio, std.sys.Env } {
+/// `busy` is for a model that had too many requests: the seconds it asked for, or 0.
+pub fn Agent.fall_back(mut a: Agent, why: str, busy: Option<u64>) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if a.main is .None && busy is .Some(asked) {
+        let times = if a.rest is .Some(r) && r.0 == writer_id(a.cfg) { r.2 + 1 } else { 0 }
+        a.rest = .Some((writer_id(a.cfg), unix_now() + rest_seconds(asked, times).to_i64(), times))
+    }
     while a.fell < a.cfg.fallbacks.len() {
         let next = a.cfg.fallbacks[a.fell].clone()
         a.fell += 1
@@ -180,8 +209,11 @@ pub fn Agent.fall_back(mut a: Agent, why: str) -> bool needs { std.sys.Stdio, st
         if next.model != p.model { p.context_tokens = a.cfg.context_tokens }
         p.model = next.model.clone()
         a.use_provider(p)
+        if a.main is .Some(m) { a.cfg.reasoning = if next.effort.is_empty() { m.0.reasoning.clone() } else { next.effort.clone() } }
         return true
     }
+    // Nothing else works, so the chosen model is worth a try next time.
+    a.rest = .None
     false
 }
 
@@ -194,6 +226,30 @@ pub fn Agent.use_main(mut a: Agent) {
         a.cfg = m.0.clone()
         a.key = m.1.clone()
     }
+}
+
+/// The settings with the models of a lane: the first for the work, the others for when it fails.
+pub fn on_lane(cfg: Config, name: str, saved: Vec<Provider>) -> Config fails { Failed } {
+    let chain = cfg.lanes.get(name) ?? []
+    let i = chain.find_index({ f => find_provider(saved, f.provider) is .Some(_) }) ?? fail Failed { msg: "the lane '$name' has no model at a saved provider. See: hermes-blood lanes" }
+    let .Some(p) = find_provider(saved, chain[i].provider) else { return cfg.clone() }
+    let c = cfg.clone()
+    c.provider = p.name.clone()
+    c.base_url = p.base_url.clone()
+    c.model = chain[i].model.clone()
+    if p.model == c.model { c.context_tokens = p.context_tokens }
+    if !chain[i].effort.is_empty() { c.reasoning = chain[i].effort.clone() }
+    c.fallbacks = [chain[k].clone() for k in i + 1..chain.len()]
+    c
+}
+
+/// Adds the choice of a lane to a tool that starts another model. `last` is the end of its parameters.
+pub fn with_lanes(cfg: Config, tool: str, last: str) -> str {
+    let names = [k.clone() for k in cfg.lanes.keys()]
+    if names.is_empty() { return tool.clone() }
+    names.sort()
+    let models = std.text.join(["$n (${std.text.join([f.model.clone() for f in cfg.lanes.get(n) ?? []], ", then ")})" for n in names], ", ")
+    tool.replace("}},$last", "},\"lane\":{\"type\":\"string\",\"enum\":${std.json.encode(names)},\"description\":${std.json.encode("Which model does it: $models. Pick by how hard the work is; leave it out for the usual model.")}}},$last")
 }
 
 /// Who wrote a message's reasoning, as a hash: an address can hold things that don't belong in a session file.
@@ -236,10 +292,11 @@ pub fn ask_body(cfg: Config, system: str, msgs: Vec<Msg>, tools: str) -> str {
 /// A one-off question outside the chat, with an image if `mime` isn't empty.
 pub fn Agent.ask_aside(mut a: Agent, system: str, text: str, mime: str, image: str, watch: std.sys.SignalWatcher, mut r: Reply) -> Outcome
     needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    a.skip_busy()
     while true {
         let body = if mime.is_empty() { ask_body(a.cfg, system, [Msg.text("user", text)], "") } else { image_body(a.cfg, text, mime, image) }
-        let end = ask_model(a.cfg, a.key, body, watch, mut a.live, false, mut r)
-        if end is .Broken { msg } && a.fall_back(msg) { continue }
+        let end = ask_model(a.cfg, a.key, body, watch, mut a.live, false, "", mut r)
+        if end is .Broken { msg } && a.fall_back(msg, r.busy) { continue }
         return end
     }
     .Interrupted

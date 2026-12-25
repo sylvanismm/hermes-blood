@@ -4,6 +4,8 @@ namespace hermes
 
 /// Rows the typed text may take before it scrolls.
 const TYPE_ROWS: u64 = 8
+/// In place of the marks when they don't fit.
+const SEE_ABOVE: str = "▲ does something dangerous: read it above"
 /// Seconds a question for a yes waits before it counts as a no.
 const ASK_SECONDS: u64 = 300
 const SPIN: str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -43,6 +45,10 @@ pub struct Live {
     past: Vec<str> = []
     back: u64 = 0
     draft: str = ""
+    /// The line before each change, for Ctrl+Z, and whether the last one was typing. Long pastes by the sign that stands for them.
+    undo: Vec<(str, u64)> = []
+    run: bool = false
+    pastes: Vec<(str, str)> = []
     menu: Vec<(str, str, str)> = []
     /// The row of the menu that is picked, from 1, and what follows the part it replaces.
     pick: u64 = 0
@@ -64,7 +70,21 @@ pub struct Live {
     pub out: u64 = 0
     /// Rows above the line: jobs, or a question.
     pub above: Vec<str> = []
-    /// What asks: "⚠" for a yes, "?" and "✎" for an answer.
+    /// The plan of the work, and whether only its current step shows.
+    pub plan: Vec<Todo> = []
+    folded: bool = false
+    /// Agents and programs beside the chat, the one looked at from 1, and whether its last lines show.
+    pub crew: Vec<Mate> = []
+    pub crew_at: u64 = 0
+    crew_open: bool = false
+    /// The one that ends with another x, and those that are to end.
+    doomed: str = ""
+    pub ends: Vec<str> = []
+    /// Ring when the user is needed. `taskbar`: this terminal shows progress there. `told` is what it was told last.
+    pub alerts: bool = true
+    pub taskbar: bool = false
+    told: str = "0;0"
+    /// What asks: "⚠" for a yes, "?" and "✎" for an answer, FILTER for a list.
     asks: str = ""
     /// The palette is open: what is typed to narrow it, and the entry that is picked, from 0.
     finding: bool = false
@@ -102,7 +122,7 @@ pub struct Live {
 @derive(Copy)
 pub struct Key { pub vk: u32, pub char: u32, pub ctrl: bool = false, pub alt: bool = false, pub shift: bool = false }
 
-pub enum Act { None, Send { s: str }, Later { s: str }, Back, Leave }
+pub enum Act { None, Send { s: str }, Later { s: str }, Back, Leave, Find }
 
 /// Takes the keys pressed since the last look.
 fn keys_now() -> Vec<Key> needs { ConsoleInput } {
@@ -178,6 +198,7 @@ fn Live.find_menu(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
 }
 
 fn Live.put(mut l: Live, s: str) needs { std.sys.Env, std.sys.Fs } {
+    l.remember(s != " " && s != "\n")
     l.text = "${l.text[0..l.at]}$s${l.text[l.at..]}"
     l.at += s.len()
     l.back = 0
@@ -191,6 +212,7 @@ fn Live.set(mut l: Live, s: str) needs { std.sys.Env, std.sys.Fs } {
 }
 
 fn Live.cut_out(mut l: Live, from: u64, to: u64) needs { std.sys.Env, std.sys.Fs } {
+    l.remember(false)
     l.text = "${l.text[0..from]}${l.text[to..]}"
     l.at = from
     l.changed()
@@ -251,8 +273,16 @@ fn Live.take_guess(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
 pub fn Live.press(mut l: Live, k: Key, follows: bool) -> Act needs { std.sys.Env, std.sys.Fs } {
     // AltGr shows as Ctrl and Alt together, with the character it makes.
     let ctrl = k.ctrl && !k.alt
+    if l.shows_diff() && !ctrl && (k.char == 's' || k.char == 'r') {
+        // The same again, or the other of the two.
+        let staged = l.last_slash() == "/diff staged"
+        l.full.page = []
+        return .Send { s: if staged == (k.char == 'r') { "/diff staged" } else { "/diff" } }
+    }
     if l.full.on && l.full_key(k) { return .None }
     if l.finding { l.palette_key(k); return .None }
+    if l.crew_key(k) { return .None }
+    if k.vk >= 33 && k.vk <= 40 && k.char == 0 { l.run = false }
     let escaped = std.mem.replace(mut l.escaped, k.vk == 27)
     let end = l.text.len()
     if k.vk == 13 || k.char == 10 || k.char == 13 {
@@ -263,22 +293,18 @@ pub fn Live.press(mut l: Live, k: Key, follows: bool) -> Act needs { std.sys.Env
             l.slashed = true
             return .None
         }
-        let s = join_lines(l.text.split("\n"))
-        l.keep_past(s)
-        l.back = 0
         l.full.up = 0
-        l.set("")
-        return .Send { s }
+        return .Send { s: l.take_line() }
     }
     match k.vk {
-        8 => { let from = if ctrl || k.alt { word_left(l.text, l.at) } else { before(l.text, l.at) }; let to = l.at; l.cut_out(from, to); return .None }
-        46 => { let (from, to) = (l.at, if ctrl { word_right(l.text, l.at) } else { after(l.text, l.at) }); l.cut_out(from, to); return .None }
+        8 => { let from = if ctrl || k.alt { word_left(l.text, l.at) } else { l.left() }; let to = l.at; l.cut_out(from, to); return .None }
+        46 => { let (from, to) = (l.at, if ctrl { word_right(l.text, l.at) } else { l.right() }); l.cut_out(from, to); return .None }
         9 => {
             if follows { l.put("    "); return .None }
             if l.offers() { l.take_guess(); return .None }
             if !l.menu.is_empty() { l.take_pick(std.num.max(l.pick, 1)); l.changed(); return .None }
             let s = l.text.trim()
-            if l.busy && !s.is_empty() && !s.starts_with("/") && !s.starts_with("!") { l.keep_past(s); l.set(""); return .Later { s } }
+            if l.busy && !s.is_empty() && !s.starts_with("/") && !s.starts_with("!") { return .Later { s: l.take_line() } }
             return .None
         }
         27 => {
@@ -290,15 +316,13 @@ pub fn Live.press(mut l: Live, k: Key, follows: bool) -> Act needs { std.sys.Env
             l.escaped = false
             if l.text.is_empty() { return if l.busy { .None } else { .Back } }
             // Twice drops what is typed; the arrow up brings it back.
-            let s = join_lines(l.text.split("\n"))
-            l.keep_past(s)
-            l.set("")
+            let _ = l.take_line()
             return if l.editing > 0 { .Back } else { .None }
         }
-        37 => { l.at = if ctrl { word_left(l.text, l.at) } else { before(l.text, l.at) }; l.changed(); return .None }
+        37 => { l.at = if ctrl { word_left(l.text, l.at) } else { l.left() }; l.changed(); return .None }
         39 => {
             if l.offers() { l.take_guess(); return .None }
-            if l.at == end { let g = ghost_for(l.text, l.past, l.more); if !g.is_empty() { l.put(g) } } else { l.at = if ctrl { word_right(l.text, l.at) } else { after(l.text, l.at) }; l.changed() }
+            if l.at == end { let g = ghost_for(l.text, l.past, l.more); if !g.is_empty() { l.put(g) } } else { l.at = if ctrl { word_right(l.text, l.at) } else { l.right() }; l.changed() }
             return .None
         }
         36 => { l.at = line_start(l.text, l.at); l.changed(); return .None }
@@ -312,7 +336,7 @@ pub fn Live.press(mut l: Live, k: Key, follows: bool) -> Act needs { std.sys.Env
             // The same place in the line above or below.
             let col = l.at - from
             let start = if up { line_start(l.text, from - 1) } else { to + 1 }
-            l.at = l.text.floor_char_boundary(std.num.min(start + col, line_end(l.text, start)))
+            l.at = l.outside(l.text.floor_char_boundary(std.num.min(start + col, line_end(l.text, start))))
             return .None
         }
         _ => {}
@@ -325,16 +349,19 @@ pub fn Live.press(mut l: Live, k: Key, follows: bool) -> Act needs { std.sys.Env
             11 => { let (from, to) = (l.at, line_end(l.text, l.at)); l.cut_out(from, to) }
             23 => { let (from, to) = (word_left(l.text, l.at), l.at); l.cut_out(from, to) }
             // The next message in an editor, begun with what is typed.
-            7 => { let s = "/prompt ${l.text}".trim(); l.set(""); return .Send { s } }
+            7 => { let s = "/prompt ${l.whole()}".trim(); l.pastes = []; l.set(""); return .Send { s } }
             12 => l.seen = ""
             16 => l.open_palette()
-            4 | 26 => if l.text.is_empty() { return .Leave }
+            18 => if l.asks.is_empty() { return .Find }
+            20 => l.folded = !l.folded
+            26 => if !l.undo_typing() && l.text.is_empty() { return .Leave }
+            4 => if l.text.is_empty() { return .Leave }
             _ => {}
         }
         return .None
     }
     // Alt+V asks about the picture in the clipboard.
-    if k.alt && !k.ctrl { if k.vk == 86 { let s = "/paste ${l.text}".trim(); l.set(""); return .Send { s } }; return .None }
+    if k.alt && !k.ctrl { if k.vk == 86 { let s = "/paste ${l.whole()}".trim(); l.pastes = []; l.set(""); return .Send { s } }; return .None }
     if k.char >= 0xD800 && k.char < 0xDC00 { l.high = k.char; return .None }
     let c = if k.char >= 0xDC00 && k.char < 0xE000 { if l.high == 0 { return .None }; 0x10000 + ((l.high - 0xD800) << 10) + (k.char - 0xDC00) } else { k.char }
     l.high = 0
@@ -349,6 +376,10 @@ pub fn Live.press(mut l: Live, k: Key, follows: bool) -> Act needs { std.sys.Env
 fn Live.listen(mut l: Live) -> Vec<Act> needs { std.sys.Fs, std.sys.Clock, ConsoleInput, std.sys.Env } {
     let out: Vec<Act> = []
     let keys = keys_now()
+    // So much at once is a paste, and the rest of it may still be on its way.
+    let paste = keys.len() > 60
+    while paste { std.sys.Clock.sleep(std.time.millis(30)); let more = keys_now(); if more.is_empty() { break }; for k in more { keys.push(k) } }
+    let from = l.at
     let i: u64 = 0
     while i < keys.len() {
         // A paste may pause between two lines.
@@ -363,6 +394,7 @@ fn Live.listen(mut l: Live) -> Vec<Act> needs { std.sys.Fs, std.sys.Clock, Conso
         match l.press(keys[i], follows) { .None => {}, act => out.push(act) }
         i += 1
     }
+    if paste && out.is_empty() && l.asks.is_empty() && !l.finding { l.fold_paste(from) }
     out
 }
 
@@ -514,6 +546,7 @@ fn Live.status(l: Live, now: u64, w: u64) -> str {
 
 /// The sign before the typed text, and what stands there while it's empty.
 fn Live.sign(l: Live) -> (str, str) {
+    if l.asks == FILTER { return ("filter $CARET ", "") }
     if !l.asks.is_empty() { return ("${if l.asks == "⚠" { "" } else { "${l.asks} " }}$CARET ", if l.asks == "⚠" { "" } else if l.asks == "✎" { "type your answer here and press Enter" } else { "type 1/2/3, or use ↑/↓ then Enter" }) }
     if l.busy { return ("$CARET ", if l.mode == "queue" { "type to queue a message for after this turn" } else { "type to ${if l.mode == "steer" { "steer" } else { "redirect" }} this turn · Tab queues it for after" }) }
     // The key behind it matters more than the end of it.
@@ -538,7 +571,9 @@ fn Live.frame(l: Live, now: u64, high: u64) -> (Vec<str>, u64, u64) {
     let room = if high > fixed { high - fixed } else { 0 }
     if menu.len() > room { menu = [menu[i].clone() for i in 0..room] }
     room -= menu.len()
-    let above = if l.finding { l.palette_rows(w, room) } else { l.above.clone() }
+    let above = if l.finding { l.palette_rows(w, room) } else { l.side_rows(w, room - std.num.min(l.above.len(), room)) }
+    if !l.finding && !above.is_empty() && above.len() < room { let _ = above.insert(0, "") ?? () }
+    if !l.finding { for r in l.above { above.push(r.clone()) } }
     let note = if l.finding || !l.asks.is_empty() { "" } else if l.editing > 0 { "  ↺ Editing prompt ${l.editing} — Enter rewinds here and sends · Esc Esc cancels" } else if l.escaped && l.has_past && !l.busy && l.text.is_empty() { "  esc again to edit previous message" } else { "" }
     if !note.is_empty() { above.push(ui.paint("$ITALIC${color_code(ui.hue(BANNER_DIM), 38)}", note)) }
     let skip = above.len() - std.num.min(above.len(), room)
@@ -572,6 +607,7 @@ fn Live.go_up(l: Live) -> str {
 
 /// Draws what has changed, all in one piece so it doesn't flicker.
 pub fn Live.draw(mut l: Live) needs { std.sys.Stdio, std.sys.Clock, ConsoleInput } {
+    l.signal()
     if l.full.on { l.draw_full(); return }
     let (w, h) = screen_size()
     l.ui.width = w
@@ -636,6 +672,7 @@ fn Live.hear(mut l: Live, s: str, queue: bool) needs { std.sys.Stdio } {
     let queue = queue || !l.busy
     let to_queue = s.starts_with("/queue ") && !["list", "clear"].any({ w => s[7..].trim() == w }) && !s[7..].trim().starts_with("rm ")
     if s == "/stop" { l.stopped = true; return }
+    if s == "/agents" && !l.crew.is_empty() { l.crew_at = 1; return }
     if to_queue || queue || l.mode == "queue" && !s.starts_with("/steer ") || s.starts_with("/") && !s.starts_with("/steer ") || s.starts_with("!") {
         let text = if to_queue { s[7..].trim() } else { s.clone() }
         l.later.push(text.clone())
@@ -715,11 +752,12 @@ pub fn card_rows(text: str, width: u64, lead: str) -> Vec<str> {
 }
 
 /// Asks for a yes with a box above the line: `what` in full, then the choices as (letter, words). The number of the
-/// one taken, or none after Ctrl+C. `about` explains the longer ones.
-pub fn Live.approve(mut l: Live, what: str, about: str, choices: Vec<(u32, str)>, watch: std.sys.SignalWatcher) -> Option<u64>
+/// one taken, or none after Ctrl+C. `about` explains the longer ones, and `marks` names what is dangerous about it.
+pub fn Live.approve(mut l: Live, what: str, about: str, marks: Vec<str>, choices: Vec<(u32, str)>, watch: std.sys.SignalWatcher) -> Option<u64>
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput } {
     let start = std.sys.Clock.now()
-    let last = choices.len() - 1
+    // What counts as a no.
+    let last = choices.find_index({ c => c.0 == 'n' }) ?? choices.len() - 1
     let (at, told) = (0u64, false)
     l.asks = "⚠"
     l.menu = []
@@ -733,7 +771,7 @@ pub fn Live.approve(mut l: Live, what: str, about: str, choices: Vec<(u32, str)>
         for i in 0..keys.len() {
             let k = keys[i]
             if l.full.on && l.full_key(k) { continue }
-            if k.vk == 38 { at = if at == 0 { 0 } else { at - 1 } } else if k.vk == 40 { at = std.num.min(at + 1, last) } else if k.vk == 13 { l.wipe(); return .Some(at) } else if k.vk == 27 { l.wipe(); return .Some(last) }
+            if k.vk == 38 { at = if at == 0 { 0 } else { at - 1 } } else if k.vk == 40 { at = std.num.min(at + 1, choices.len() - 1) } else if k.vk == 13 { l.wipe(); return .Some(at) } else if k.vk == 27 { l.wipe(); return .Some(last) }
             for n in 0..choices.len() { if k.char != 0 && (k.char == choices[n].0 || k.char == '1' + n.to_u32()) { l.wipe(); return .Some(n) } }
             // A letter that's no choice here, such as an "a" out of habit: an Enter after it mustn't be a yes.
             if k.char >= 32 { at = last }
@@ -742,8 +780,8 @@ pub fn Live.approve(mut l: Live, what: str, about: str, choices: Vec<(u32, str)>
         if gone >= ASK_SECONDS { l.wipe(); return .Some(last) }
         if l.full.on {
             let (w, h) = screen_size()
-            let (rows, long) = l.full_ask(what, about, [c.1.clone() for c in choices], at, std.num.max(w, 24) - 2, h)
-            if long && !told { l.tell("\n$what\n"); told = true }
+            let (rows, long) = l.full_ask(what, about, marks, [c.1.clone() for c in choices], at, std.num.max(w, 24) - 2, h)
+            if long && !told { l.tell("\n${"$what\n${std.text.join(marks, "\n")}\n$about".trim_end()}\n"); told = true }
             l.above = rows
             l.draw()
             std.sys.Clock.sleep(std.time.millis(30))
@@ -754,24 +792,28 @@ pub fn Live.approve(mut l: Live, what: str, about: str, choices: Vec<(u32, str)>
         let ui = l.ui
         let (quiet, picked) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(ACCENT), 38)}")
         let longest: u64 = 0
-        for r in card_rows("$what\n$about\n${std.text.join([c.1.clone() for c in choices], "\n")}", 60, "    ") { longest = std.num.max(longest, std.text.str_width(r)) }
+        for r in card_rows("$what\n${std.text.join(marks, "\n")}\n$about\n${std.text.join([c.1.clone() for c in choices], "\n")}", 60, "    ") { longest = std.num.max(longest, std.text.str_width(r)) }
         let inner = panel_width(longest, w)
         let body = card_rows(what, inner - 2, "")
         let notes = card_rows(about, inner - 2, "")
+        let signs: Vec<(str, str)> = []
+        for m in marks { for r in card_rows(m, inner - 2, "  ") { signs.push((if m.starts_with("▲") { "$BOLD${color_code(ui.hue(WARN), 38)}" } else { quiet.clone() }, r.clone())) } }
+        if !signs.is_empty() { signs.push(("", "")) }
         // The box's edges and blanks, the hint and the line itself take 15 rows.
-        let used = 15 + choices.len() + notes.len()
+        let used = 15 + choices.len() + notes.len() + signs.len()
         let room = if h > used { h - used } else { 1 }
         if body.len() > room || h <= used {
             // All of it has to be seen before a yes, so it's printed above once.
-            if !told { l.tell("\n${ui.dim("$what\n$about".trim_end())}\n") }
+            if !told { l.tell("\n${ui.dim("$what\n${std.text.join(marks, "\n")}\n$about".trim_end())}\n") }
             told = true
             // The choices matter more than the notes, which are printed above now too.
-            if h <= used { notes = [] }
+            if h <= used { notes = []; signs = if marks.is_empty() { [] } else { [("$BOLD${color_code(ui.hue(WARN), 38)}", SEE_ABOVE)] } }
             body = [if i + 1 == room { "… all of it is printed above" } else { body[i].clone() } for i in 0..std.num.min(room, body.len())]
         }
         let rows: Vec<(str, str)> = [("$BOLD${color_code(ui.hue(WARN), 38)}", "Approval needed"), ("", "")]
         for b in body { rows.push((color_code(ui.hue(BANNER_TEXT), 38), b.clone())) }
         rows.push(("", ""))
+        for s in signs { rows.push(s.clone()) }
         for n in 0..choices.len() { for r in card_rows("${if n == at { "❯" } else { " " }} ${n + 1}. ${choices[n].1}", inner - 2, "    ") { rows.push((if n == at { picked.clone() } else { quiet.clone() }, r.clone())) } }
         if !notes.is_empty() && !about.is_empty() { rows.push(("", "")); for r in notes { rows.push((quiet.clone(), r.clone())) } }
         l.above = panel_rows(ui, "", rows, inner)
@@ -792,7 +834,7 @@ pub fn Live.question(mut l: Live, list: Vec<Question>, watch: std.sys.SignalWatc
     let draft = std.mem.replace(mut l.text, "")
     l.at = 0
     l.menu = []
-    defer { l.above = []; l.asks = ""; l.set(draft) }
+    defer { l.above = []; l.asks = ""; l.undo = []; l.set(draft) }
     while true {
         if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { l.wipe(); return .None }
         let q = list[at]

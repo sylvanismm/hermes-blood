@@ -2,7 +2,7 @@
 namespace hermes
 
 @derive(std.Json)
-struct SubTask { goal: str, context: str = "" }
+struct SubTask { goal: str, context: str = "", lane: str = "" }
 @derive(std.Json)
 pub struct DelegateArgs { tasks: Vec<SubTask> }
 
@@ -22,7 +22,19 @@ struct Worker {
     last: str = ""
     has_answer: bool = false
     answer: str = ""
+    /// What it did last, and its last lines.
+    doing: str = ""
+    log: Vec<str> = []
+    took: u64 = 0
 }
+
+fn Worker.row(w: Worker, goal: str) -> Mate {
+    let runs = w.job.is_running()
+    let good = w.job.ok && w.has_answer
+    Mate { id: "${w.n}", title: goal.clone(), mark: if runs { "●" } else if good { "✓" } else { "✗" }, took: w.took, doing: if runs { w.doing.clone() } else if good { "" } else { clean(one_line(if w.last.is_empty() { w.job.end } else { w.last }, 200)) }, log: w.log.clone() }
+}
+
+fn task_title(t: SubTask) -> str { if t.lane.is_empty() { t.goal.clone() } else { "${t.lane}: ${t.goal}" } }
 
 /// Sorts new output into progress and the answer, which is everything after the mark.
 fn Worker.read(mut w: Worker, mark: str, of: u64, mut live: Live) needs { std.sys.Process, std.sys.Stdio } {
@@ -35,9 +47,12 @@ fn Worker.read(mut w: Worker, mark: str, of: u64, mut live: Live) needs { std.sy
         if w.has_answer { w.answer.push("$l\n") }
         else if l == mark { w.has_answer = true }
         else if !l.starts_with(mark) {
+            if !l.trim().is_empty() { w.log.push(clean(l)); if w.log.len() > LOG_ROWS { let _ = w.log.try_remove(0) } }
             if l.starts_with("• ") {
                 let step = std.text.splitn(clean(one_line(l, 200)), " ", 3)
-                if live.ui.color { live.tell("   ${if of > 1 { "[${w.n}/$of] " } else { "" }}• ${tool_word(step[1])}${if step.len() > 2 && !step[2].is_empty() { " ${clip(step[2], 60)}" } else { "" }}\n") } else { say("  ${one_line("${w.n} ${clean(l)}", 110)}\n") }
+                w.doing = "${tool_word(step[1])}${if step.len() > 2 { " ${clip(step[2], 100)}" } else { "" }}"
+                // Its row above the line says so.
+                if live.on {} else if live.ui.color { live.tell("   ${if of > 1 { "[${w.n}/$of] " } else { "" }}• ${tool_word(step[1])}${if step.len() > 2 && !step[2].is_empty() { " ${clip(step[2], 60)}" } else { "" }}\n") } else { say("  ${one_line("${w.n} ${clean(l)}", 110)}\n") }
             }
             if !l.trim().is_empty() { w.last = l }
         }
@@ -50,19 +65,24 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
     let goals = std.text.join([one_line(t.goal, 60) for t in x.tasks], " | ")
     a.marks("delegate_task", "$all task${if all == 1 { "" } else { "s" }}", if all == 1 { goals } else { "${all}x: $goals" })
     if x.tasks.is_empty() { fail Failed { msg: "tasks is empty" } }
-    for t in x.tasks { if t.goal.trim().is_empty() { fail Failed { msg: "every task needs a goal" } } }
+    for t in x.tasks { if t.goal.trim().is_empty() { fail Failed { msg: "every task needs a goal" } }; if !t.lane.is_empty() && !a.cfg.lanes.contains(t.lane) { fail Failed { msg: "there's no lane '${t.lane}'" } } }
     let mark = new_mark()?
     let exe = own_exe()?
     let results: Vec<str> = ["" for _ in x.tasks]
     let workers = Vec.new_linear<Worker>()
     let next: u64 = 0
+    a.live.ends = []
+    defer { a.live.leave_crew(); a.live.crew = [] }
     while true {
         let running: u64 = 0
+        let ends = std.mem.replace(mut a.live.ends, [])
         for i in 0..workers.len() {
             if !workers[i].job.is_running() { continue }
             workers[i].read(mark, all, mut a.live)
             let took = (std.sys.Clock.now() - workers[i].start) / 1_000_000_000
+            workers[i].took = took
             if took >= a.cfg.subagent_seconds { workers[i].job.stop("stopped after ${a.cfg.subagent_seconds} seconds") }
+            if ends.contains("${workers[i].n}") { workers[i].job.stop("stopped by the user") }
             if workers[i].job.is_running() { running += 1; continue }
             let w = workers[i]
             let good = w.job.ok && w.has_answer
@@ -76,7 +96,7 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
             let cmd = std.sys.command(exe)
             cmd.args = ["--task"]
             cmd.cwd = a.cwd.clone()
-            cmd.env = .Some(child_env(a.home, []))
+            cmd.env = .Some(child_env(a.home, if t.lane.is_empty() { [] } else { ["HERMES_BLOOD_LANE=${t.lane}", "HERMES_BLOOD_MODEL="] }))
             match try start_job("$next", t.goal, cmd) {
                 .Ok(j) => {
                     let w = Worker { n: next, job: j, start: std.sys.Clock.now(), line: std.bytes.Bytes.new() }
@@ -90,6 +110,8 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
             continue
         }
         if running == 0 { break }
+        a.live.crew = [workers[i].row(task_title(x.tasks[workers[i].n - 1])) for i in 0..workers.len()]
+        for n in next..x.tasks.len() { a.live.crew.push(Mate { id: "${n + 1}", title: task_title(x.tasks[n]), mark: "○" }) }
         if !a.pause(watch) { break }
     }
     a.live.wipe()

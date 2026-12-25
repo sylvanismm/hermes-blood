@@ -441,10 +441,10 @@ pub fn Agent.reload(mut a: Agent, watch: std.sys.SignalWatcher)
 }
 
 pub fn Agent.switch_setting(mut a: Agent, command: str, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
-    let now = match command { "/timestamps" => a.cfg.timestamps, "/fast" => a.cfg.fast, _ => a.cfg.statusbar }
+    let now = match command { "/timestamps" => a.cfg.timestamps, "/fast" => a.cfg.fast, "/alerts" => a.cfg.alerts, _ => a.cfg.statusbar }
     let on = match rest { "" => !now, "on" | "fast" => true, "off" | "normal" => false, "status" => now, _ => fail Failed { msg: "use $command on or $command off" } }
-    change_config(a.home) { mut c => match command { "/timestamps" => c.timestamps = on, "/fast" => c.fast = on, _ => c.statusbar = on } }?
-    match command { "/timestamps" => a.cfg.timestamps = on, "/fast" => a.cfg.fast = on, _ => a.cfg.statusbar = on }
+    change_config(a.home) { mut c => match command { "/timestamps" => c.timestamps = on, "/fast" => c.fast = on, "/alerts" => c.alerts = on, _ => c.statusbar = on } }?
+    match command { "/timestamps" => a.cfg.timestamps = on, "/fast" => a.cfg.fast = on, "/alerts" => a.cfg.alerts = on, _ => a.cfg.statusbar = on }
     let note = if command == "/fast" && on { if is_claude_api(a.cfg.base_url) { ", but this provider has no such service" } else { ": replies come sooner and cost more, where the provider offers it" } } else { "" }
     a.ui.tell("${a.ui.dim("${command[1..]}: ${if on { "on" } else { "off" }}$note")}\n")
 }
