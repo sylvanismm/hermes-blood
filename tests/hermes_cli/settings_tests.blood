@@ -1,0 +1,9 @@
+namespace hermes
+
+test "one value of the settings changes and the rest stays" {
+    let v = std.json.Value.parse("{\"a\":{\"b\":1,\"c\":2},\"d\":[1]}")?
+    assert with_value(v, ["a", "b"], .Some(std.json.Value.Str { value: "x" })).encode() == "{\"a\":{\"b\":\"x\",\"c\":2},\"d\":[1]}" && with_value(v, ["a", "b"], .None).encode() == "{\"a\":{\"c\":2},\"d\":[1]}"
+    assert with_value(v, ["n", "m"], .Some(.Null)).encode() == "{\"a\":{\"b\":1,\"c\":2},\"d\":[1],\"n\":{\"m\":null}}"
+    let shown = shown_config(std.json.Value.parse("{\"mcpServers\":{\"x\":{\"env\":{\"KEY\":\"secret1\"},\"headers\":{\"Auth\":\"secret2\"},\"command\":\"npx\"}}}")?).encode()
+    assert !shown.contains("secret") && shown.contains("KEY") && shown.contains("npx")
+}

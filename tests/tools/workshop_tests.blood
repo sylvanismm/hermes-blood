@@ -1,0 +1,8 @@
+namespace hermes
+
+test "how a project is tested, and what its lock files name" {
+    assert recipe(["package.json", "node_modules"], "{\"scripts\":{\"build\":\"x\",\"test\":\"echo no test specified\"}}") == [("build", "npm run build")]
+    assert recipe(["pyproject.toml", "tests"], "")[0].1 == "python -m pytest -q" && recipe(["x"], "").is_empty() && recipe(["Cargo.toml"], "").len() == 2
+    assert locked_packages("package-lock.json", "{\"packages\":{\"\":{\"version\":\"1\"},\"node_modules/a/node_modules/@b/c\":{\"version\":\"2.0\"}}}") == [("@b/c", "2.0", "npm")]
+    assert locked_packages("requirements.txt", "a[x]==1.2 ; python_version > '3' # hi\nb>=2") == [("a", "1.2", "PyPI")] && locked_packages("Cargo.lock", "[[package]]\nname = \"s\"\nversion = \"0.1\"\n") == [("s", "0.1", "crates.io")]
+}

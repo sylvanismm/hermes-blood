@@ -1,0 +1,621 @@
+/// How a chat looks once it's printed: blocks between bars, a row for each tool, and what opens and ends a chat.
+/// All of it is the original's and needs a color terminal. Piped output stays plain, so scripts can read it.
+namespace hermes
+
+/// A bar never breaks when the window changes, so it's no wider than this.
+const BAR_WIDTH: u64 = 40
+
+/// The sign and the word for a tool. Others go by their own name.
+fn tool_word(name: str) -> (str, str) {
+    for (n, sign, word) in [("read_file", "📖", "Read"), ("write_file", "✍️", "Write"), ("patch", "🔧", "Patch"), ("search_files", "🔎", "Grep"), ("terminal", "💻", "$$"), ("process_manage", "⚙️", "Proc"), ("web_search", "🔍", "Search"), ("web_extract", "📄", "Fetch"),
+        ("browser", "🌐", "Browser"), ("execute_code", "🐍", "Exec"), ("delegate_task", "🔀", "Delegate"), ("cronjob", "⏰", "Cron"), ("cronjob_manage", "⏰", "Cron"), ("todo_list", "📋", "Plan"), ("memory", "🧠", "Memory"), ("session_search", "🔍", "Recall"),
+        ("skills_list", "📚", "Skills"), ("skill_view", "📚", "Skill"), ("skill_manage", "📝", "Skill_manage"), ("vision_analyze", "👁️", "Vision"), ("image_generate", "🎨", "Create"), ("text_to_speech", "🔊", "Speak"), ("clarify", "❓", "Clarify"), ("video_generate", "🎬", "Video_generate"),
+        ("video_analyze", "🎬", "Video_analyze"), ("computer_use", "🖱️", "Computer_use"), ("x_search", "🐦", "X_search"), ("browser_vault", "🔑", "Browser_vault")] {
+        if n == name { return (sign.clone(), word.clone()) }
+    }
+    ("⚡", if name.is_empty() { "" } else { "${std.text.ascii_upper_str(name[0..after(name, 0)].clone())}${name[after(name, 0)..].clone()}" })
+}
+
+/// The row of a tool in plain output, before it runs. delegate_task finds a subagent's steps by this form.
+pub fn tool_row(name: str, detail: str) -> str { "• $name $detail\n" }
+
+/// The row of a tool that is done: `📖 Read a.txt  0.2s`, or `✗ $$ make  0.4s [exit 1]`. `why` is empty for one that worked.
+pub fn done_row(ui: Ui, name: str, detail: str, ms: u64, failed: bool, why: str) -> str {
+    let (sign, word) = tool_word(name)
+    let shown = clean(one_line(detail, 400))
+    let end = "${if ms >= 100 { "  ${ui.dim("${ms / 1000}.${ms / 100 % 10}s")}" } else { "" }}${if why.is_empty() { "" } else { ui.ink(BAD, " [${clean(why)}]") }}"
+    let room = std.num.max(ui.width, 40) - 6 - std.text.str_width(word) - std.num.min(seen_width(end), 20)
+    if std.text.str_width(shown) > room { shown = fit(shown, room) }
+    "${if failed { ui.ink(BAD, "✗") } else { sign }} ${ui.bold(clean(word))}${if shown.is_empty() { "" } else { " $shown" }}$end\n"
+}
+
+/// An error short enough for a row.
+fn short_error(msg: str) -> str {
+    let t = one_line(msg, 400)
+    if std.text.str_width(t) <= 48 { t } else { "${fit(t, 46).trim_end().trim_matches("…")}..." }
+}
+
+/// Columns `s` takes, without its color codes and other escapes.
+pub fn seen_width(s: str) -> u64 {
+    let n: u64 = 0
+    let code = false
+    for c in s.chars() {
+        if c == 27 { code = true } else if code { if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { code = false } } else { n += std.text.char_width(c) }
+    }
+    n
+}
+
+/// `s` two columns in, its long lines broken at spaces: what commands say.
+pub fn Ui.margin(u: Ui, s: str) -> str {
+    if !u.color { return s.clone() }
+    let lines = s.split("\n")
+    let out: Vec<str> = []
+    for l in lines { if seen_width(l) == 0 { out.push(l.clone()) } else { for row in wrap_row(l, std.num.max(u.width, 24) - 3) { out.push("  $row") } } }
+    std.text.join(out, "\n")
+}
+
+pub fn Ui.tell(u: Ui, s: str) needs { std.sys.Stdio } { say(u.margin(s)) }
+
+/// Takes pairs of a Markdown sign away. A `**` in a path or a sum isn't one.
+fn unmark(s: str, sign: str) -> str {
+    let out: str = ""
+    let rest = s.clone()
+    while true {
+        let at = std.text.find(rest, sign) ?? rest.len()
+        if at == rest.len() { break }
+        let after = rest[at + sign.len()..].clone()
+        let end = std.text.find(after, sign) ?? 0
+        let before_ok = at == 0 || " ([\"'>*_:-".contains(rest[rest.floor_char_boundary(at - 1)..at])
+        if end > 0 && before_ok && !after.starts_with(" ") && !after.starts_with("/") && after[0..end].trim_end().len() == end {
+            out.push("${rest[0..at]}${after[0..end]}")
+            rest = after[end + sign.len()..].clone()
+        } else {
+            out.push("${rest[0..at]}$sign")
+            rest = after
+        }
+    }
+    "$out$rest"
+}
+
+/// A line of an answer without the Markdown signs a terminal can't show. Code keeps all of its own.
+pub fn plain_line(line: str) -> str {
+    let t = line.trim()
+    if t.len() >= 3 && (t.replace("-", "").is_empty() || t.replace("_", "").is_empty() || t == "***") { return "" }
+    let hashes = std.text.skip_bytes(t, 0) { b => b == '#' }
+    let text = if hashes >= 1 && hashes <= 6 && t[hashes..].starts_with(" ") { t[hashes..].trim() } else { line.clone() }
+    let parts = text.split("`")
+    let whole = parts.len() % 2 == 1
+    let out: str = ""
+    for i in 0..parts.len() {
+        let code = whole && i % 2 == 1
+        out.push(if code { parts[i].clone() } else { unmark(unmark(parts[i], "**"), "~~") })
+        if !whole && i + 1 < parts.len() { out.push("`") }
+    }
+    out
+}
+
+/// Breaks prose at spaces to fit `width` columns. Later rows line up under the first one's text.
+pub fn wrap_row(line: str, width: u64) -> Vec<str> {
+    if seen_width(line) <= width || line.trim().starts_with("|") || line.contains(" | ") || line.starts_with("    ") { return [line.clone()] }
+    let lead = line.len() - line.trim_start().len()
+    let words = line[lead..].clone().split(" ")
+    let first = words[0].clone()
+    let is_item = first == "-" || first == "•" || first == "*" || first == "+" || first == ">" || (first.len() <= 4 && first.ends_with(".") && (std.text.parse_u64(first[0..first.len() - 1]) ?? 1000) < 1000)
+    let indent = " ".repeat(lead + (if is_item { std.text.str_width(first) + 1 } else { 0 }))
+    let out: Vec<str> = []
+    let row = line[0..lead].clone()
+    let used = lead
+    let any = false
+    for w in words {
+        let n = seen_width(w)
+        if any && used + 1 + n > width {
+            out.push(row.clone())
+            row = indent.clone()
+            used = indent.len()
+            any = false
+        }
+        if any { row.push(" "); used += 1 }
+        row.push(w)
+        used += n
+        any = true
+    }
+    out.push(row)
+    out
+}
+
+fn Ui.bar(u: Ui) -> str { u.ink(ACCENT, "─".repeat(BAR_WIDTH)) }
+
+/// What the user sent, as it stands in the chat.
+pub fn Live.show_message(mut l: Live, text: str) needs { ConsoleInput, std.sys.Stdio } {
+    if l.full.on { l.add_block(Part { kind: if text.starts_with("!") { "slash" } else { "user" }, text: clean(text).trim() }); return }
+    let ui = l.ui
+    let lines = clean(text).trim().split("\n")
+    let rows: Vec<str> = []
+    for i in 0..lines.len() {
+        // Only both ends of a long one.
+        if lines.len() > 5 && i >= 2 && i + 2 < lines.len() {
+            if i == 2 { rows.push(ui.dim("(… ${lines.len() - 4} more line${if lines.len() == 5 { "" } else { "s" }})")) }
+            continue
+        }
+        for r in wrap_row(lines[i], std.num.max(ui.width, 24) - 3) { rows.push(ui.bold(r)) }
+    }
+    rows[0] = "${ui.strong(ACCENT, l.symbol)} ${rows[0]}"
+    l.wipe()
+    l.owed = false
+    say("\n\n${ui.bar()}\n${std.text.join(rows, "\n")}\n${ui.bar()}\n")
+    l.owed = true
+}
+
+/// What is on screen of an answer that comes in: the thinking, then the lines that are complete.
+pub struct Screen {
+    /// False for answers that aren't shown.
+    show: bool
+    open: bool = false
+    code: bool = false
+    blank: u64 = 0
+    rest: str = ""
+    /// Rows of a table wait for its end, so they can line up.
+    table: Vec<str> = []
+    /// Bytes of the thinking seen, what is left of its last line, and since when it goes on. 0: it's not open.
+    thought: u64 = 0
+    idea: str = ""
+    since: u64 = 0
+}
+
+pub fn Screen.new(show: bool) -> Screen { Screen { show } }
+
+/// Takes the thinking there is so far and prints what's new.
+pub fn Screen.think(mut s: Screen, mut l: Live, all: str) needs { ConsoleInput, std.sys.Stdio, std.sys.Clock } {
+    if !s.show || !l.ui.color || all.len() <= s.thought || s.open { return }
+    l.pet.musing = true
+    if l.full.on { l.full_think(all[s.thought..].clone()); s.thought = all.len(); return }
+    if s.since == 0 { s.since = std.sys.Clock.now(); l.wipe(); l.owed = false; say("\n${l.ui.dim("─".repeat(BAR_WIDTH))}\n") }
+    s.idea.push(all[s.thought..])
+    s.thought = all.len()
+    while s.idea.contains("\n") {
+        let parts = std.text.splitn(s.idea, "\n", 2)
+        s.idea = parts[1].clone()
+        s.think_line(mut l, parts[0])
+    }
+}
+
+fn Screen.think_line(s: Screen, mut l: Live, line: str) needs { std.sys.Stdio } {
+    if line.trim().is_empty() { return }
+    l.wipe()
+    for r in wrap_row(clean(line).trim_end(), std.num.max(l.ui.width, 24) - 1) { say("${l.ui.dim(r)}\n") }
+}
+
+fn Screen.end_thought(mut s: Screen, mut l: Live) needs { std.sys.Stdio, std.sys.Clock } {
+    if s.since == 0 { return }
+    l.pet.musing = false
+    s.think_line(mut l, s.idea)
+    let took = (std.sys.Clock.now() - s.since + 500_000_000) / 1_000_000_000
+    s.idea = ""
+    s.since = 0
+    l.wipe()
+    say("${l.ui.paint("\u{1b}[2;3m", if took == 0 { "∴ Thought" } else { "∴ Thought for ${took}s" })}\n${l.ui.dim("─".repeat(BAR_WIDTH))}\n")
+    l.owed = true
+}
+
+pub fn Screen.text(mut s: Screen, mut l: Live, added: str) needs { ConsoleInput, std.sys.Stdio, std.sys.Clock } {
+    if !s.show || added.is_empty() { return }
+    if !l.ui.color { say(clean(added)); return }
+    if !added.trim().is_empty() { s.end_thought(mut l); l.doing = "" }
+    if l.full.on {
+        if !s.open && added.trim().is_empty() { return }
+        // A new answer doesn't go on in the one before.
+        if !s.open { l.add_block(Part { kind: "answer" }) }
+        s.open = true
+        l.full_text(added)
+        l.pet.musing = false
+        return
+    }
+    s.rest.push(added)
+    while s.rest.contains("\n") {
+        let parts = std.text.splitn(s.rest, "\n", 2)
+        s.rest = parts[1].clone()
+        s.line(mut l, parts[0])
+    }
+}
+
+fn Screen.line(mut s: Screen, mut l: Live, raw: str) needs { std.sys.Stdio } {
+    let line = clean(raw).trim_end()
+    if !s.code && line.trim_start().starts_with("|") { s.table.push(line); return }
+    s.end_table(mut l)
+    // Blank lines wait for the next one with text, so none stands at either end of the answer.
+    if line.is_empty() { s.blank += 1; return }
+    if line.trim().starts_with("```") {
+        s.code = !s.code
+        // As the original shows a fence: the language, and a blank row for the end.
+        if s.code { let lang = line.trim().trim_matches("`"); if !lang.is_empty() { s.row(mut l, lang) } } else { s.blank += 1 }
+        return
+    }
+    if s.code { s.row(mut l, line.replace("\t", "    ")); return }
+    for r in wrap_row(plain_line(line), std.num.max(l.ui.width, 24) - 1) { s.row(mut l, r) }
+}
+
+fn Screen.row(mut s: Screen, mut l: Live, text: str) needs { std.sys.Stdio } {
+    l.wipe()
+    if !s.open {
+        l.owed = false
+        say("\n${l.ui.bar()}\n${l.ui.strong(ACCENT, skin_at(l.ui.skin).brand)}\n")
+        s.blank = 0
+    }
+    s.open = true
+    say("${"\n".repeat(s.blank)}${l.ui.white(text)}\n")
+    s.blank = 0
+}
+
+fn Screen.end_table(mut s: Screen, mut l: Live) needs { std.sys.Stdio } {
+    if s.table.is_empty() { return }
+    let rows = std.mem.replace(mut s.table, [])
+    for r in table_rows(rows) { s.row(mut l, r) }
+}
+
+/// Shows what is left and closes the answer.
+pub fn Screen.finish(mut s: Screen, mut l: Live) needs { std.sys.Stdio, std.sys.Clock } {
+    if l.full.on { l.pet.musing = false; s.open = false; return }
+    if s.show && l.ui.color {
+        if !s.rest.is_empty() { let last = std.mem.replace(mut s.rest, ""); s.line(mut l, last) }
+        s.end_table(mut l)
+        s.end_thought(mut l)
+    }
+    l.wipe()
+    if s.open { say("${l.ui.bar()}\n"); l.owed = true }
+    s.open = false
+}
+
+/// A whole answer at once, such as a note of hermes's own.
+pub fn Live.show_answer(mut l: Live, text: str) needs { ConsoleInput, std.sys.Stdio, std.sys.Clock } {
+    let s = Screen.new(true)
+    s.text(mut l, text)
+    s.finish(mut l)
+}
+
+/// The rows of a Markdown table with their columns in line.
+pub fn table_rows(rows: Vec<str>) -> Vec<str> {
+    let cells = [[plain_line(c).trim() for c in r.trim().trim_matches("|").split("|")] for r in rows]
+    let wide: Vec<u64> = []
+    // plain_line drops a row of dashes, so the raw ones tell which row that is.
+    let rule = [r.contains("-") && r.replace("-", "").replace(":", "").replace("|", "").trim().is_empty() for r in rows]
+    for i in 0..cells.len() { for k in 0..cells[i].len() {
+        if k == wide.len() { wide.push(3) }
+        if !rule[i] { wide[k] = std.num.max(wide[k], std.text.str_width(cells[i][k])) }
+    } }
+    [if rule[i] { "|${std.text.join(["-".repeat(w + 2) for w in wide], "|")}|" } else { "| ${std.text.join([fit(if k < cells[i].len() { cells[i][k] } else { "" }, wide[k]) for k in 0..wide.len()], " | ")} |" } for i in 0..rows.len()]
+}
+
+/// The line that ends a turn: how long it took and what was done. `lines` are those added and removed.
+pub fn turn_footer(done: Vec<str>, lines: (u64, u64), ms: u64, clock: str) -> str {
+    let kinds: Vec<(str, str, u64)> = []
+    let other: u64 = 0
+    for name in done {
+        let known = false
+        for (tool, verb, many) in [("write_file", "edited", "files"), ("patch", "edited", "files"), ("read_file", "read", "files"), ("web_extract", "read", "pages"), ("skill_view", "read", "skills"), ("terminal", "ran", "commands"), ("execute_code", "ran", "scripts"), ("search_files", "searched", "paths"),
+            ("web_search", "searched the web", "times"), ("session_search", "searched sessions", "times"), ("browser", "browsed", "pages"), ("skill_manage", "updated", "skills"), ("skills_list", "listed skills", "times"), ("todo_list", "updated", "task lists"), ("delegate_task", "delegated", "tasks"), ("memory", "updated", "memories")] {
+            if tool != name { continue }
+            known = true
+            let at = kinds.find_index({ k => k.0 == verb && k.1 == many }) ?? kinds.len()
+            if at < kinds.len() { kinds[at].2 += 1 } else { kinds.push((verb.clone(), many.clone(), 1u64)) }
+        }
+        if !known { other += 1 }
+    }
+    let verbs: Vec<str> = []
+    for first in ["edited", "read", "ran"] { if kinds.any({ k => k.0 == first }) { verbs.push(first.clone()) } }
+    for k in kinds { if !verbs.contains(k.0) { verbs.push(k.0.clone()) } }
+    let parts: Vec<str> = []
+    for v in verbs {
+        let what = [if k.2 != 1 { "${k.2} ${k.1}" } else if k.1.ends_with("ies") { "1 ${k.1[0..k.1.len() - 3]}y" } else { "1 ${k.1[0..k.1.len() - 1]}" } for k in kinds if k.0 == v]
+        parts.push("$v ${std.text.join(what, ", ")}${if v == "edited" && lines.0 + lines.1 > 0 { " +${lines.0} -${lines.1}" } else { "" }}")
+    }
+    if other > 0 { parts.push("called $other tool${if other == 1 { "" } else { "s" }}") }
+    if parts.is_empty() && ms < 2000 { return "─ $clock" }
+    if parts.len() > 4 { let n = parts.len() - 4; parts.truncate(4); parts.push("+$n more") }
+    let s = (ms + 500) / 1000
+    let sec = "${s % 60}"
+    "─ ${if ms < 60000 { "${ms / 1000}.${ms / 100 % 10}s" } else { "${s / 60}m${if sec.len() < 2 { "0" } else { "" }}${sec}s" }}${std.text.join([" · $p" for p in parts], "")} · $clock"
+}
+
+/// `2026-12-24 21:54` as `09:54 PM`.
+pub fn day_clock(time: str) -> str {
+    if time.len() < 16 { return time.clone() }
+    let h = std.text.parse_u64(time[11..13]) ?? 0
+    let twelve = "${if h % 12 == 0 { 12 } else { h % 12 }}"
+    "${if twelve.len() < 2 { "0" } else { "" }}$twelve${time[13..16]} ${if h < 12 { "AM" } else { "PM" }}"
+}
+
+fn git_branch(cwd: str) -> str needs { std.sys.Fs } {
+    let root = git_root(cwd)
+    if root.is_empty() { return "" }
+    let head = (read_if_exists(path_join(path_join(root, ".git"), "HEAD")) ?? "").trim()
+    if head.starts_with("ref: refs/heads/") { head[16..].clone() } else { "" }
+}
+
+/// `C:\Users\me\x` as `~\x`.
+fn short_path(p: str) -> str needs { std.sys.Env } {
+    let user = std.sys.Env.var_non_empty("USERPROFILE") ?? return p.clone()
+    if p == user || p.starts_with("$user\\") { "~${p[user.len()..]}" } else { p.clone() }
+}
+
+/// The names that fit `width` columns, and how many are left.
+fn names_within(names: Vec<str>, width: u64) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        let next = "${if i == 0 { "" } else { ", " }}${names[i]}"
+        let more = if i + 1 == names.len() { 0 } else { std.text.str_width(", +${names.len() - i - 1} more") }
+        if i > 0 && std.text.str_width(out) + std.text.str_width(next) + more > width { return "$out, +${names.len() - i} more" }
+        out.push(next)
+    }
+    out
+}
+
+fn Ui.art(u: Ui, rows: Vec<(u64, u64, str)>) -> Vec<str> { [u.paint("${if r.0 == 1 { BOLD } else if r.0 == 2 { DIM } else { "" }}${color_code(if u.light { darker(r.1) } else { r.1 }, 38)}", r.2) for r in rows] }
+
+/// A row such as `web: web_search`. What stands before the colon is faint.
+fn Ui.entry(u: Ui, mut rows: Vec<str>, width: u64, head: str, text: str) {
+    for r in card_rows("$head $text", width, "") { rows.push(if r.starts_with(head) { "${u.ink(BANNER_DIM, head)}${u.ink(BANNER_TEXT, r[head.len()..].clone())}" } else { u.ink(BANNER_TEXT, r) }) }
+}
+
+/// The sets the tools belong to, with their names in a row each.
+fn tool_sets(tools: Vec<str>) -> Vec<(str, str)> {
+    let sets: Vec<(str, Vec<str>)> = []
+    for t in tools {
+        let set = "mcp"
+        for s in TOOLSETS { if std.text.split_whitespace(s.1).any({ n => n == t }) { set = s.0.clone() } }
+        if t.starts_with("plugin_") { set = "plugins" }
+        let at = sets.find_index({ s => s.0 == set }) ?? sets.len()
+        if at == sets.len() { sets.push((set, [])) }
+        sets[at].1.push(t.clone())
+    }
+    sets.sort_by({ x, y => x.0.cmp(y.0) })
+    for i in 0..sets.len() { sets[i].1.sort() }
+    [(s.0.clone(), std.text.join(s.1, ", ")) for s in sets]
+}
+
+pub fn Agent.show_banner(mut a: Agent) needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let ui = a.ui
+    let skin = skin_at(ui.skin)
+    let model = clean(a.cfg.model)
+    let cwd = clean(a.cwd)
+    let title = "${if ui.skin == 0 { "Hermes Agent" } else { std.text.splitn(skin.brand, " ", 2)[1].clone() }} v$VERSION"
+    if a.live.full.on {
+        let front = a.front_facts(title)
+        a.live.full.front = front
+        if !a.live.full.blocks.any({ b => b.kind == "front" }) { a.live.add_block(Part { kind: "front" }) }
+        return
+    }
+    if !ui.color { let branch = git_branch(a.cwd); say("hermes  $model  ${clean(short_path(a.cwd))}${if branch.is_empty() { "" } else { " ($branch)" }}\n/help for commands\n"); return }
+    if ui.width < 80 {
+        // The panel needs room; this one is the original's for narrow windows.
+        let w = std.num.min(std.num.max(ui.width, 12) - 2, 88)
+        let name = if ui.skin == 0 { "☤ NOUS HERMES" } else { skin.brand.clone() }
+        if w < 30 { say("\n${ui.ink(BANNER_TITLE, name)} ${ui.ink(BANNER_DIM, "- Nous Research")}\n\n") } else {
+            let side = ui.strong(BANNER_BORDER, "║")
+            say("\n${ui.strong(BANNER_BORDER, "╔${"═".repeat(w - 2)}╗")}\n$side ${ui.ink(BANNER_TITLE, fit("$name - AI Agent Framework", w - 4))} $side\n$side ${ui.ink(BANNER_DIM, fit(title, w - 4))} $side\n${ui.strong(BANNER_BORDER, "╚${"═".repeat(w - 2)}╝")}\n\n")
+        }
+    } else {
+        let half = (ui.width - 6) / 2 - 2
+        let left: Vec<str> = [""]
+        for r in ui.art(skin.hero) { left.push(r.clone()) }
+        left.push("")
+        left.push("${ui.ink(BANNER_ACCENT, fit(model, std.num.min(std.text.str_width(model), 28)))} ${ui.ink(BANNER_DIM, "· ${short_tokens(a.cfg.context_tokens)} context · Nous Research")}")
+        if a.yolo { left.push("${ui.strong(BAD, "⚠ YOLO mode")} ${ui.ink(BANNER_DIM, "— all approval prompts bypassed")}") }
+        left.push(ui.ink(BANNER_DIM, fit(cwd, std.num.min(std.text.str_width(cwd), half))))
+        left.push(ui.ink(RULE, "Session: ${a.id}"))
+        let lead: u64 = 0
+        for r in left { lead = std.num.max(lead, seen_width(r)) }
+        lead = std.num.min(lead, half)
+        let wide = ui.width - 6 - lead - 2
+        let right: Vec<str> = [ui.strong(BANNER_ACCENT, "Available Tools")]
+        let tools = tool_names(a.tool_list())
+        let sets = tool_sets(tools)
+        for i in 0..std.num.min(sets.len(), 8) {
+            let list = sets[i].1.clone()
+            ui.entry(mut right, wide, "${sets[i].0}:", if list.len() <= 42 { list } else { fit_dots(list, 42) })
+        }
+        if sets.len() > 8 { right.push(ui.ink(BANNER_DIM, "(and ${sets.len() - 8} more toolsets...)")) }
+        if a.mcp.len_linear() > 0 { right.push(""); right.push(ui.strong(BANNER_ACCENT, "MCP Servers")) }
+        for i in 0..a.mcp.len_linear() {
+            let s = a.mcp[i]
+            ui.entry(mut right, wide, clean(s.name), clean(match s.state { .Off => "— disabled", .Waiting => "— connecting", .Failed { why } => "— failed: ${one_line(why, 80)}", .Ready => "— ${s.tools.len()} tool(s)" }))
+        }
+        right.push("")
+        right.push(ui.strong(BANNER_ACCENT, "Available Skills"))
+        let skills = find_skills(a.home)
+        let kinds: Vec<str> = []
+        for s in skills { if !kinds.contains(s.category) { kinds.push(s.category.clone()) } }
+        kinds.sort()
+        for k in kinds {
+            let names = [clean(s.name) for s in skills if s.category == k]
+            names.sort()
+            let word = if k.is_empty() { "general" } else { clean(k) }
+            ui.entry(mut right, wide, "$word:", names_within(names, std.num.max(std.num.max(ui.width * 6 / 10 - 10, 30) - std.num.min(word.len() + 2, 28), 20)))
+        }
+        if kinds.is_empty() { right.push(ui.ink(BANNER_DIM, "No skills installed")) }
+        right.push("")
+        let profile = profile_name(a.home)
+        if profile != "default" { right.push("${ui.strong(BANNER_ACCENT, "Profile:")} ${ui.ink(BANNER_TEXT, clean(profile))}") }
+        right.push(ui.ink(BANNER_DIM, "${tools.len()} tools · ${skills.len()} skills · /help for commands"))
+
+        if ui.width >= 95 { say("\n${std.text.join(ui.art(skin.logo), "\n")}\n") }
+        let room = ui.width - 2 - std.text.str_width(title) - 2
+        say("\n${ui.ink(BANNER_BORDER, "╭${"─".repeat(room / 2)}")} ${ui.strong(BANNER_TITLE, title)} ${ui.ink(BANNER_BORDER, "${"─".repeat(room - room / 2)}╮")}\n")
+        for i in 0..std.num.max(left.len(), right.len()) {
+            let (l, r) = (if i < left.len() { left[i].clone() } else { "" }, if i < right.len() { right[i].clone() } else { "" })
+            say("${ui.ink(BANNER_BORDER, "│")}  $l${" ".repeat(lead + 2 - std.num.min(seen_width(l), lead + 2))}$r${" ".repeat(wide - std.num.min(seen_width(r), wide))}  ${ui.ink(BANNER_BORDER, "│")}\n")
+        }
+        say("${ui.ink(BANNER_BORDER, "╰${"─".repeat(ui.width - 2)}╯")}\n\n")
+    }
+    let tip = TIPS[std.sys.Clock.now() / 1_000_000 % TIPS.len].clone()
+    for r in wrap_row("Welcome to Hermes Agent! Type your message or /help for commands.", std.num.max(ui.width, 24) - 1) { say("${ui.ink(BANNER_TEXT, r)}\n") }
+    for r in wrap_row("✦ Tip: $tip", std.num.max(ui.width, 24) - 1) { say("${ui.ink(BANNER_DIM, r)}\n") }
+    say("\n")
+}
+
+const TIPS: [str; 14] = [
+    "/btw asks something aside without adding it to the chat.", "Tab while Hermes works queues your message for after the reply.", "@file:PATH puts a file into your message. Type @ to see what else there is.",
+    "A line that starts with ! runs as a command of your own, and the model sees the result.", "/rollback undoes the newest file edits, one by one.", "/goal keeps Hermes working turn after turn until something is reached.",
+    "/bg runs a task beside this chat. /agents lists them.", "/skin changes the colors. /skin ares is red.", "Ctrl+J starts a new line without sending.", "hermes -c goes on with the last chat, hermes --resume ID with any other.",
+    "/busy steer lets a message typed during a reply flow into it instead of stopping it.", "/compress TEXT summarizes older messages and keeps what TEXT is about.", "The up arrow brings back what you typed before, also in other chats.", "/moa asks your other models first and answers with their advice."
+]
+
+fn has_word(word: str, s: str) -> bool { word.is_empty() || std.text.ascii_lower_str(s).contains(std.text.ascii_lower_str(word)) }
+
+fn Ui.help_row(u: Ui, mut o: str, name: str, what: str) {
+    let rows = wrap_row("- $what", std.num.max(u.width, 40) - 21)
+    o.push("    ${u.strong(ACCENT, "/$name${" ".repeat(14 - std.num.min(name.len() + 1, 14))}")} ${std.text.join(rows, "\n${" ".repeat(19)}")}\n")
+}
+
+/// /help, or the lines of it that hold `word`.
+pub fn show_help(ui: Ui, home: str, word: str) needs { std.sys.Stdio, std.sys.Fs } {
+    if !ui.color { for line in HELP.trim().split("\n") { if has_word(word, line) { say("$line\n") } }; return }
+    let title = skin_at(ui.skin).help
+    let gap = 55 - std.num.min(std.text.str_width(title), 55)
+    let edge = "+${"-".repeat(55)}+"
+    let out: str = "\n${ui.bold(edge)}\n${ui.bold("|${" ".repeat(gap / 2)}$title${" ".repeat(gap - gap / 2)}|")}\n${ui.bold(edge)}\n"
+    let group = ""
+    let any = false
+    for c in COMMANDS {
+        let lines: Vec<(str, str)> = [(c.1.clone(), about(c))]
+        for x in aliases_of(c.1) { lines.push((x.clone(), "${c.2} (alias for /${c.1})")) }
+        for l in lines {
+            if !has_word(word, "/${l.0} ${l.1}") { continue }
+            any = true
+            if group != c.0 { group = c.0.clone(); out.push("\n  ${ui.bold("── $group ──")}\n") }
+            ui.help_row(mut out, l.0, l.1)
+        }
+    }
+    if word == "skills" {
+        out.push("\n  ⚡ ${ui.bold("Skill Commands")}\n")
+        for s in find_skills(home) { ui.help_row(mut out, clean(s.name), clean(one_line(s.description, 200))) }
+        any = true
+    }
+    if !any { say("${ui.margin(ui.dim("no command has '${clean(word)}' in it"))}\n"); return }
+    if word.is_empty() {
+        out.push("\n  ⚡ ${ui.bold("Skill Commands")}: ${find_skills(home).len()} installed — ${ui.paint(ITALIC, "/help skills")} to list them\n\n")
+        for t in ["Tip: /help skills lists skill commands · /help <text> filters", "Multi-line: Ctrl+J, Alt+Enter, or \\+Enter for a new line", "Draft editor: Ctrl+G", "Paste image: Alt+V (or /paste)"] { out.push("  ${ui.paint(ITALIC, t)}\n") }
+    }
+    say(out)
+}
+
+/// What ends a chat: how to go on with it.
+pub fn Agent.goodbye(a: Agent, was_full: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if !a.ui.color { if a.saved > 0 { say("continue later with  hermes --resume ${a.id}\n") }; return }
+    if a.saved == 0 { say("\n${skin_at(a.ui.skin).goodbye}\n"); return }
+    let title = clean(title_of(a.home, a.id, a.msgs))
+    let s = (std.sys.Clock.now() - a.live.born) / 1_000_000_000
+    let asked = [1u8 for m in a.msgs if m.role == "user"].len()
+    let calls = [1u8 for m in a.msgs if m.role == "tool" || !m.tool_calls.is_empty()].len()
+    // -c takes no title here, so only the id is offered.
+    say("\nResume this session with:\n  hermes ${if was_full { "--tui " } else { "" }}--resume ${a.id}\n\nSession:        ${a.id}\n${if title.is_empty() { "" } else { "Title:          $title\n" }}Duration:       ${full_time(s)}\nMessages:       ${a.msgs.len()} ($asked user, $calls tool calls)\n")
+}
+
+/// The end of a chat that is taken up again, so the user sees where it stopped.
+pub fn Agent.show_recap(a: Agent) needs { std.sys.Stdio } {
+    let ui = a.ui
+    let told: Vec<(bool, str)> = []
+    for m in a.msgs { if (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty() { told.push((m.role == "user", clean(m.content).trim())) } }
+    if told.is_empty() { return }
+    let skip = told.len() - std.num.min(told.len(), 20)
+    let w = std.num.max(ui.width, 30)
+    let rows: Vec<str> = []
+    if skip > 0 { rows.push(ui.paint("\u{1b}[2;3m", "  ... $skip earlier messages ...")); rows.push("") }
+    for i in skip..told.len() {
+        let (mine, text) = (told[i].0, told[i].1.clone())
+        let last = !mine && ![told[k].0 for k in i + 1..told.len()].any({ x => !x })
+        if !last {
+            let lines = text.split("\n")
+            if !mine && lines.len() > 3 { text = "${lines[0]}\n${lines[1]}\n${lines[2]} ..." }
+            let most: u64 = if mine { 300 } else { 200 }
+            if text.len() > most { text = "${text[0..text.floor_char_boundary(most)]}..." }
+        }
+        let label = if mine { "  ● You: " } else { "  ◆ Hermes: " }
+        let parts: Vec<str> = []
+        for line in text.split("\n") { for r in wrap_row(line, w - 5 - std.text.str_width(label)) { parts.push(r.clone()) } }
+        let code = "${if last { BOLD } else { "\u{1b}[2;1m" }}${color_code(ui.hue(if mine { SESSION_LABEL } else { GOOD }), 38)}"
+        for k in 0..parts.len() { rows.push("${if k == 0 { ui.paint(code, label) } else { " ".repeat(std.text.str_width(label)) }}${if last { parts[k].clone() } else { ui.dim(parts[k]) }}") }
+    }
+    let faint = "$DIM${color_code(ui.hue(RULE), 38)}"
+    let title = "Previous Conversation"
+    let room = w - 4 - title.len()
+    let out: str = "${ui.paint(faint, "╭${"─".repeat(room / 2)}")} ${ui.paint("$DIM${color_code(ui.hue(SESSION_LABEL), 38)}", title)} ${ui.paint(faint, "${"─".repeat(room - room / 2)}╮")}\n"
+    for r in rows { out.push("${ui.paint(faint, "│")} $r${" ".repeat(w - 4 - std.num.min(seen_width(r), w - 4))} ${ui.paint(faint, "│")}\n") }
+    say("$out${ui.paint(faint, "╰${"─".repeat(w - 2)}╯")}\n")
+}
+
+// ---- what an edit changed
+
+/// Lines shown of one edit.
+const DIFF_ROWS: u64 = 80
+
+/// The edit as (sign, line): "@" opens a part, then " ", "-" and "+" as `diff -u` has them, with 3 lines around.
+pub fn diff_lines(old: str, new: str) -> Vec<(u32, str)> {
+    let (a, b) = (if old.is_empty() { [] } else { lines_of(old) }, if new.is_empty() { [] } else { lines_of(new) })
+    let top: u64 = 0
+    while top < a.len() && top < b.len() && a[top] == b[top] { top += 1 }
+    let end: u64 = 0
+    while end < a.len() - top && end < b.len() - top && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+    let (n, m) = (a.len() - top - end, b.len() - top - end)
+    // What both have in the middle, by its longest common run of lines.
+    // shortcut: past 4 million pairs the whole middle counts as changed; use Myers' way if big rewrites should look finer.
+    let fine = n * m <= 4_000_000
+    let len = [0u32 for _ in 0..if fine { (n + 1) * (m + 1) } else { 1 }]
+    if fine { for i in 0..n { for k in 0..m {
+        let (x, y) = (n - 1 - i, m - 1 - k)
+        len[x * (m + 1) + y] = if a[top + x] == b[top + y] { len[(x + 1) * (m + 1) + y + 1] + 1 } else { std.num.max(len[(x + 1) * (m + 1) + y], len[x * (m + 1) + y + 1]) }
+    } } }
+    let all: Vec<(u32, u64, u64)> = [(' ', i, i) for i in 0..top]
+    let (x, y) = (0u64, 0u64)
+    while x < n || y < m {
+        if x < n && y < m && fine && a[top + x] == b[top + y] { all.push((' ', top + x, top + y)); x += 1; y += 1 }
+        else if x < n && (y == m || !fine || len[(x + 1) * (m + 1) + y] >= len[x * (m + 1) + y + 1]) { all.push(('-', top + x, top + y)); x += 1 }
+        else { all.push(('+', top + x, top + y)); y += 1 }
+    }
+    for i in 0..end { all.push((' ', a.len() - end + i, b.len() - end + i)) }
+    let out: Vec<(u32, str)> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].0 == ' ' { i += 1; continue }
+        let from = i - std.num.min(i, 3)
+        // Changes with no more than 6 equal lines between them share a part.
+        let (to, k) = (i, i)
+        while k < all.len() && k <= to + 6 { if all[k].0 != ' ' { to = k }; k += 1 }
+        let stop = std.num.min(to + 4, all.len())
+        let (gone, came) = (0u64, 0u64)
+        for j in from..stop { if all[j].0 != '+' { gone += 1 }; if all[j].0 != '-' { came += 1 } }
+        out.push(('@', "@@ -${hunk_part(all[from].1, gone)} +${hunk_part(all[from].2, came)} @@"))
+        for j in from..stop { out.push((all[j].0, if all[j].0 == '+' { b[all[j].2].clone() } else { a[all[j].1].clone() })) }
+        i = stop
+    }
+    out
+}
+
+fn hunk_part(at: u64, count: u64) -> str { "${if count == 0 { at } else { at + 1 }}${if count == 1 { "" } else { ",$count" }}" }
+
+fn lines_of(s: str) -> Vec<str> { [l.trim_matches("\r") for l in (if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }).split("\n")] }
+
+/// The edit under its row, behind a faint line. Those that count are in the line that ends the turn.
+fn Agent.show_edit(mut a: Agent, e: FileEdit, counts: bool) needs { std.sys.Stdio } {
+    let ui = a.ui
+    let old = if e.before is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    let lines = diff_lines(old, e.after)
+    if counts { for (sign, _) in lines { if sign == '+' { a.came += 1 } else if sign == '-' { a.gone += 1 } } }
+    if a.cfg.verbose == "off" || lines.is_empty() { return }
+    let side = ui.dim("│")
+    let name = if e.path.starts_with("${a.cwd}\\") { e.path[a.cwd.len() + 1..].clone() } else { e.path.clone() }
+    let out: str = "$side ${ui.bold(clean(name))}\n"
+    let w = std.num.max(ui.width, 24) - 4
+    for i in 0..std.num.min(lines.len(), DIFF_ROWS) {
+        let (sign, text) = (lines[i].0, clean(lines[i].1.replace("\t", "    ")))
+        for r in card_rows(text, w, "") {
+            out.push("$side ${match sign {
+                '@' => ui.ink(RULE, r)
+                '+' => ui.paint("${color_code(0xffffff, 38)}${color_code(0x135714, 48)}", "+$r")
+                '-' => ui.paint("${color_code(0xffffff, 38)}${color_code(0x771414, 48)}", "-$r")
+                _ => ui.ink(BANNER_DIM, " $r")
+            }}\n")
+        }
+    }
+    if lines.len() > DIFF_ROWS { out.push("$side ${ui.dim("… ${lines.len() - DIFF_ROWS} more lines")}\n") }
+    say(out)
+}

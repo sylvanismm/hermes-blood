@@ -1,0 +1,6 @@
+namespace hermes
+
+test "an editor's prompt and the kinds of tools" {
+    assert prompt_text(std.json.Value.parse("[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"text\":\"body\"}},{\"type\":\"image\"}]")?) == "look\n\n[file: file:///a]\nbody"
+    assert tool_kind("patch") == "edit" && tool_kind("terminal") == "execute" && tool_kind("whatever") == "other"
+}

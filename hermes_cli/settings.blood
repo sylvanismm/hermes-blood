@@ -1,0 +1,631 @@
+/// The commands that manage hermes itself. They work alike as `hermes NAME ...` and as /NAME in a chat.
+namespace hermes
+
+const MANAGE_USAGE: str = """
+hermes config [show|get KEY|set KEY VALUE|unset KEY|edit|path|check]
+hermes sessions [list [N]|search WORDS|show ID|rename ID TITLE|export ID FILE|delete ID|pin ID|unpin ID|prune DAYS|stats]
+hermes profile [list|create NAME [--clone]|use NAME|show|delete NAME|export NAME FILE|import FILE NAME]
+hermes -p NAME ...     any command with another profile
+hermes backup [FILE|snapshot|snapshots|restore ID|prune N]      hermes import FILE
+hermes model [PROVIDER MODEL]      hermes models [WORD]      hermes auth [list|remove NAME]
+hermes fallback [list|add PROVIDER MODEL|remove N|clear|check]      hermes moa [the same]
+hermes tools [list|enable NAME|disable NAME]      hermes toolsets
+hermes mcp [list|add NAME COMMAND-OR-URL ...|remove NAME|enable NAME|disable NAME]
+hermes plugins [list|install FOLDER-or-OWNER/REPO/FOLDER|remove NAME|enable NAME|disable NAME]
+hermes hooks [list|test EVENT [TOOL]]      hermes approvals [list|add COMMAND|remove N|test COMMAND|manual|smart|off]
+hermes memory [show|pending|approve N|reject N|approval on|off|reset]
+hermes bundles [list|show NAME|create NAME SKILL...|delete NAME]
+hermes curator [status|run|pause|resume|pin NAME|unpin NAME|archive NAME|restore NAME|list-archived]
+hermes journey [delete ID]      hermes blueprint [NAME SLOT=VALUE...]      hermes suggestions [accept N|dismiss N]
+hermes worktree [list|new NAME|prune [--dry-run]]      hermes checkpoints [status|clear]
+hermes status      hermes usage      hermes insights [DAYS]      hermes prompt-size      hermes dump      hermes logs [N]
+hermes pause [REASON]      hermes resume      hermes verify [--run]      hermes security
+hermes send TEXT       to your chat app      hermes webhook      hermes serve      hermes acp      hermes kanban
+hermes vault [list|add HOST|remove N]      hermes gateway [set APP|run|off]
+hermes skin [NAME]      hermes pets [list|install NAME|select|show|off|scale N|remove NAME|doctor]
+hermes completion      hermes update      hermes uninstall
+"""
+
+/// Runs one of them. False when `w` names none.
+pub fn manage(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let rest = [w[i].clone() for i in 1..w.len()]
+    match w[0] {
+        "config" => config_command(ui, home, rest, watch)?
+        "sessions" => sessions_command(ui, home, cwd, rest, watch)?
+        "profile" => profile_command(ui, home, cwd, rest, watch)?
+        "backup" => backup_command(ui, home, cwd, rest, watch)?
+        "import" => import_command(ui, home, cwd, rest, watch)?
+        "auth" => auth_command(ui, home, rest)?
+        "models" => models_command(ui, home, rest, watch)?
+        "fallback" => chain_command(ui, home, rest, false, watch)?
+        "moa" => chain_command(ui, home, rest, true, watch)?
+        "toolsets" => show_toolsets(ui, home)?
+        "approvals" => approvals_command(ui, home, cwd, rest)?
+        "bundles" => bundles_command(ui, home, rest)?
+        "curator" => curator_command(ui, home, rest)?
+        "journey" => journey_command(ui, home, rest)?
+        "blueprint" => blueprint_command(ui, home, cwd, rest)?
+        "suggestions" => suggestions_command(ui, home, cwd, rest)?
+        "worktree" => worktree_command(ui, cwd, rest, watch)?
+        "pause" => pause_command(ui, home, std.text.join(rest, " "))?
+        "verify" => verify_command(ui, cwd, rest, watch)?
+        "security" => security_command(ui, home, cwd, watch)?
+        "send" => send_command(ui, home, std.text.join(rest, " "), watch)?
+        "logs" => logs_command(ui, home, rest)?
+        "skin" => skin_command(ui, home, rest)?
+        "pets" => pets_command(ui, home, rest, watch)?
+        "kanban" => kanban_command(ui, home, cwd, rest, watch)?
+        "webhook" => webhook_command(ui, home, cwd, rest)?
+        "checkpoints" => checkpoints_command(ui, home, rest)?
+        "tools" => tools_command(ui, home, rest)?
+        "model" => model_command(ui, home, rest)?
+        "mcp" => mcp_command(ui, home, rest)?
+        "hooks" => hooks_command(ui, home, cwd, rest, watch)?
+        "memory" => memory_command(ui, home, rest, watch)?
+        "plugins" => plugins_command(ui, home, cwd, rest, watch)?
+        "status" => status_command(ui, home, watch)?
+        "insights" | "usage" => show_insights(ui, home, if rest.is_empty() { 0 } else { std.text.parse_u64(rest[0]) ?? 0 })
+        "prompt-size" => { let p = system_prompt(home, cwd)?; ui.tell("about ${thousands(p.len() / 4)} tokens: memory ${thousands(((memory_block(home, "memory")?).len() + (memory_block(home, "user")?).len()) / 4)}, skills ${thousands(skills_index(home).len() / 4)}\n") }
+        "dump" => dump_command(ui, home, watch)?
+        "update" => update_command(ui, watch)?
+        "uninstall" => uninstall_command(ui, home, rest, watch)?
+        "resume" => pause_command(ui, home, "off")?
+        "completion" => ui.tell("${COMPLETION.trim()}\n")
+        _ => return false
+    }
+    true
+}
+
+/// `v` with `new` at `path`, or without what is there when `new` is None. What isn't an object on the way becomes one.
+pub fn with_value(v: std.json.Value, path: Vec<str>, new: Option<std.json.Value>) -> std.json.Value {
+    if path.is_empty() { return new.clone() ?? .Null }
+    let rest = [path[i].clone() for i in 1..path.len()]
+    let k: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    let hit = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != path[0] { k.push(keys[i].clone()); out.push(values[i].clone()); continue }
+            hit = true
+            if rest.is_empty() && new is .None { continue }
+            k.push(keys[i].clone())
+            out.push(with_value(values[i], rest, new))
+        }
+    }
+    if !hit && new is .Some(_) { k.push(path[0].clone()); out.push(with_value(.Null, rest, new)) }
+    .Object { keys: k.items, values: out.items }
+}
+
+fn config_path(home: str) -> str { path_join(home, "config.json") }
+
+fn config_value(home: str) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let text = read_if_exists(config_path(home))?
+    if text.is_empty() { return with_value(.Null, ["model"], .None) }
+    std.json.Value.parse(text) ?? fail Failed { msg: "${config_path(home)} isn't valid JSON. Fix it with: hermes config edit" }
+}
+
+/// Saves a changed config.json, but only one hermes can read again.
+fn save_config_value(home: str, v: std.json.Value) needs { std.sys.Fs } fails { Failed } {
+    let text = try { std.json.format_pretty(v.encode())? } catch { b => fail Failed { msg: "$b" } }
+    try { let _ = std.json.decode<Config>(text)? } catch { b => fail Failed { msg: "that doesn't fit the setting: $b. Nothing saved." } }
+    save(config_path(home), text)?
+}
+
+/// Settings as text, without what may be a secret: the values under env and headers.
+pub fn shown_config(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if keys[i] == "env" || keys[i] == "headers" {
+                    let hidden = with_value(.Null, ["x"], .None)
+                    if values[i] is .Object { keys: names, .. } { for n in 0..names.len() { hidden = with_value(hidden, [names[n].clone()], .Some(std.json.Value.Str { value: "(hidden)" })) } }
+                    out.push(hidden)
+                } else { out.push(shown_config(values[i])) }
+            }
+            .Object { keys: keys.clone(), values: out.items }
+        }
+        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { out.push(shown_config(items[i])) }; .List { items: out.items } }
+        _ => v.clone()
+    }
+}
+
+fn config_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let what = if w.is_empty() { "show" } else { w[0].clone() }
+    if what == "path" { ui.tell("${config_path(home)}\n"); return }
+    if what == "edit" {
+        if !(std.sys.Fs.exists(config_path(home)) ?? false) { save_config(home, Config {})? }
+        open_editor(config_path(home), watch)?
+        let _ = load_config(home)?
+        ui.tell("${ui.dim("the settings are fine")}\n")
+        return
+    }
+    let v = config_value(home)?
+    match what {
+        "show" => ui.tell("${clean(std.json.format_pretty(shown_config(v).encode()) ?? "")}\n")
+        "check" => { let _ = load_config(home)?; ui.tell("${ui.dim("${config_path(home)} is fine")}\n") }
+        "get" => {
+            if w.len() != 2 { fail Failed { msg: "use hermes config get KEY, such as model or mcpServers.files.command" } }
+            let at = shown_config(v)
+            for k in w[1].split(".") { at = at.get(k) ?? fail Failed { msg: "${w[1]} isn't set" } }
+            ui.tell("${clean(at.as_str() ?? at.encode())}\n")
+        }
+        "set" => {
+            if w.len() < 3 { fail Failed { msg: "use hermes config set KEY VALUE" } }
+            let text = std.text.join([w[i].clone() for i in 2..w.len()], " ")
+            // "5", "true" and lists mean themselves; anything else is text.
+            let new = std.json.Value.parse(text) ?? std.json.Value.Str { value: text.clone() }
+            let known = std.json.Value.parse(std.json.encode(full_config())) ?? .Null
+            if known.get_view(w[1].split(".")[0]) is .None { fail Failed { msg: "there's no setting '${w[1].split(".")[0]}'. README.md lists them" } }
+            try { save_config_value(home, with_value(v, w[1].split("."), .Some(new)))? } catch { e => {
+                // A model called 4 is text all the same.
+                save_config_value(home, with_value(v, w[1].split("."), .Some(std.json.Value.Str { value: text }))) ?? fail e
+            } }
+            ui.tell("${ui.dim("saved ${clean(w[1])}")}\n")
+        }
+        "unset" => {
+            if w.len() != 2 { fail Failed { msg: "use hermes config unset KEY" } }
+            save_config_value(home, with_value(v, w[1].split("."), .None))?
+            ui.tell("${ui.dim("${clean(w[1])} is back to normal")}\n")
+        }
+        _ => fail Failed { msg: "use hermes config show, get, set, unset, edit, path or check" }
+    }
+}
+
+/// Every setting with something in it, so that none is left out when the names are looked up.
+fn full_config() -> Config {
+    let f = Fallback { provider: "x", model: "x" }
+    let words: Map<str, str> = Map.new()
+    words.insert("x", "x")
+    let hooks: Map<str, Vec<Hook>> = Map.new()
+    hooks.insert("x", [])
+    Config {
+        base_url: "x", model: "x", allow_commands: ["x"], web_hosts: ["x"], provider: "x", fallbacks: [f.clone()], personality: "x", personalities: words, reasoning: "x", hooks, advisors: [f.clone()],
+        image_model: .Some(f.clone()), voice_model: .Some(f.clone()), video_model: .Some(f.clone()), speech_model: .Some(f.clone()), disabled_tools: ["x"], enabled_tools: ["x"], mcp_servers: "{\"x\":1}",
+        search: "x", approvals: "x", busy: "x", skin: "x", verbose: "x"
+    }
+}
+
+/// Opens a file in the user's editor and waits until it's closed.
+pub fn open_editor(file: str, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let editor = std.sys.Env.var_non_empty("EDITOR") ?? system32("notepad.exe")
+    // Many editors are .cmd files, which only a shell can start. The pipe makes PowerShell wait for a window.
+    let _ = powershell("$$w = @(if (Test-Path -LiteralPath $$env:HERMES_EDITOR) { $$env:HERMES_EDITOR } else { $$env:HERMES_EDITOR -split ' ' }); $$a = @($$w | Select-Object -Skip 1) + $$env:HERMES_FILE; & $$w[0] @a | Out-Host", ["HERMES_EDITOR=$editor", "HERMES_FILE=$file"], "", 86400, watch)?
+}
+
+/// The one session whose id starts with `part`.
+fn session_of(home: str, part: str) -> str needs { std.sys.Fs } fails { Failed } {
+    if !valid_id(part) { fail Failed { msg: "'$part' isn't a session id" } }
+    let hits = [id.clone() for id in list_sessions(home) if id == part || id.starts_with(part)]
+    if hits.len() == 1 || (!hits.is_empty() && hits.contains(part)) { return if hits.contains(part) { part.clone() } else { hits[0].clone() } }
+    fail Failed { msg: if hits.is_empty() { "there's no session '$part'" } else { "${hits.len()} sessions start with '$part'. Give more of the id" } }
+}
+
+fn pin_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.pin") }
+
+fn drop_session(home: str, id: str) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.remove(session_path(home, id))? } catch { e => fail Failed { msg: io_text(e) } }
+    for p in [title_path(home, id), pin_path(home, id), checkpoint_path(home, id)] { std.sys.Fs.remove(p) ?? () }
+}
+
+/// The sessions nobody wrote in for `days` days, but not the pinned ones.
+fn old_sessions(home: str, days: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let before = unix_now() - days.to_i64() * 86400
+    let out: Vec<str> = []
+    for id in list_sessions(home) {
+        if (std.sys.Fs.exists(pin_path(home, id)) ?? true) { continue }
+        if (try std.sys.Fs.stat(session_path(home, id))) is .Ok(s) && s.modified.ns / 1_000_000_000 < before { out.push(id.clone()) }
+    }
+    out
+}
+
+/// At the start of a chat, when `prune_days` in config.json says so.
+pub fn auto_prune(home: str, cfg: Config) needs { std.sys.Fs, std.sys.Clock } {
+    if cfg.prune_days == 0 { return }
+    for id in old_sessions(home, cfg.prune_days) { drop_session(home, id) ?? () }
+}
+
+pub fn sessions_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let what = if w.is_empty() { "list" } else { w[0].clone() }
+    if what == "list" {
+        let ids = list_sessions(home)
+        let n = if w.len() > 1 { std.text.parse_u64(w[1]) ?? 20 } else { 20 }
+        for i in 0..std.num.min(n, ids.len()) {
+            let pin = if std.sys.Fs.exists(pin_path(home, ids[i])) ?? false { ui.red(" pinned") } else { "" }
+            ui.tell("${ids[i]}$pin  ${ui.dim(clean(title_of(home, ids[i], load_session(home, ids[i]) ?? [])))}\n")
+        }
+        ui.tell("${ui.dim("${ids.len()} sessions. Go on in one with: hermes --resume ID")}\n")
+        return
+    }
+    if what == "search" { ui.tell("${clean(search_sessions(home, std.text.join([w[i].clone() for i in 1..w.len()], " "), "", 20)?)}\n"); return }
+    if what == "stats" {
+        let bytes: u64 = 0
+        for e in std.sys.Fs.list(sessions_dir(home)) ?? [] { if (try std.sys.Fs.stat(path_join(sessions_dir(home), e.name))) is .Ok(s) { bytes += s.len } }
+        ui.tell("${list_sessions(home).len()} sessions, ${thousands(bytes / 1000)} KB in ${sessions_dir(home)}\n")
+        return
+    }
+    if w.len() < 2 { fail Failed { msg: "use hermes sessions list, search, show, rename, export, delete, pin, unpin, prune or stats" } }
+    let more = std.text.join([w[i].clone() for i in 2..w.len() if w[i] != "--yes"], " ")
+    if what == "prune" {
+        let days = std.text.parse_u64(w[1]) ?? 0
+        if days == 0 { fail Failed { msg: "use hermes sessions prune DAYS" } }
+        let old = old_sessions(home, days)
+        if old.is_empty() { ui.tell("${ui.dim("no session is that old")}\n"); return }
+        if !w.contains("--yes") { yes_or_fail(ui, "delete ${old.len()} sessions nobody wrote in for $days days?", watch)? }
+        for id in old { drop_session(home, id)? }
+        ui.tell("${ui.dim("deleted ${old.len()} sessions")}\n")
+        return
+    }
+    let id = session_of(home, w[1])?
+    let msgs = load_session(home, id)?
+    match what {
+        "show" => ui.tell("${clean(export_chat(title_of(home, id, msgs), msgs, false).trim())}\n")
+        "rename" => { if more.is_empty() { fail Failed { msg: "use hermes sessions rename ID TITLE" } }; set_title(home, id, more)?; ui.tell("${ui.dim(clean(more))}\n") }
+        "export" => {
+            if more.is_empty() { fail Failed { msg: "use hermes sessions export ID FILE, ending in .md, .txt, .html or .json" } }
+            let path = full_path(more, cwd)
+            if std.sys.Fs.exists(path) ?? true { fail Failed { msg: "$path exists already. Give another name." } }
+            save(path, exported(path, title_of(home, id, msgs), msgs))?
+            ui.tell("${ui.dim(clean("saved to $path"))}\n")
+        }
+        "delete" => {
+            if !w.contains("--yes") { yes_or_fail(ui, "delete \"${one_line(title_of(home, id, msgs), 80)}\" for good?", watch)? }
+            drop_session(home, id)?
+            ui.tell("${ui.dim("deleted $id")}\n")
+        }
+        "pin" => { save(pin_path(home, id), "")?; ui.tell("${ui.dim("$id is never pruned now")}\n") }
+        "unpin" => { std.sys.Fs.remove(pin_path(home, id)) ?? (); ui.tell("${ui.dim("$id may be pruned again")}\n") }
+        _ => fail Failed { msg: "use hermes sessions list, search, show, rename, export, delete, pin, unpin, prune or stats" }
+    }
+}
+
+/// A chat in the format the file's name asks for.
+pub fn exported(path: str, title: str, msgs: Vec<Msg>) -> str {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".json") {
+        let list = std.text.join([std.json.encode(m) for m in msgs], ",")
+        return std.json.format_pretty("{\"title\":${std.json.encode(title)},\"messages\":[$list]}") ?? "[$list]"
+    }
+    if low.ends_with(".html") {
+        let rows = ""
+        for m in msgs {
+            if m.content.is_empty() { continue }
+            let who = match m.role { "user" => "You", "assistant" => "Hermes", _ => "Tool" }
+            rows.push("<section class=\"${xml_text(m.role)}\"><b>$who</b><pre>${xml_text(if m.role == "tool" { squeeze(m.content, 4000) } else { m.content })}</pre></section>\n")
+        }
+        return "<!doctype html><meta charset=\"utf-8\"><title>${xml_text(title)}</title><style>body{max-width:50rem;margin:2rem auto;padding:0 1rem;font:16px/1.5 system-ui;color:#222}pre{white-space:pre-wrap;font:inherit;margin:.3rem 0 1.5rem}.tool pre{font:13px/1.4 monospace;color:#666}b{color:#d0564b}</style><h1>${xml_text(title)}</h1>\n$rows"
+    }
+    export_chat(title, msgs, !low.ends_with(".txt"))
+}
+
+/// The folder all profiles share: the data folder itself, or the one a profile lies in.
+pub fn root_dir(home: str) -> str {
+    let up = path_parent(home)
+    if path_relative(path_parent(up), up) == "profiles" { path_parent(up) } else { home.clone() }
+}
+
+pub fn profile_name(home: str) -> str { if root_dir(home) == home { "default" } else { path_relative(path_parent(home), home) } }
+
+pub fn profile_home(root: str, name: str) -> str { if name == "default" || name.is_empty() { root.clone() } else { path_join(path_join(root, "profiles"), name) } }
+
+pub fn profile_names(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["default"]
+    for e in std.sys.Fs.list(path_join(root, "profiles")) ?? [] { if e.kind is .Dir && valid_skill_name(e.name) { out.push(e.name.clone()) } }
+    out
+}
+
+/// What a copy of a profile takes along. Never keys, which are asked for again.
+const PROFILE_PARTS: [str; 4] = ["config.json", "memories", "skills", "bundles"]
+
+fn profile_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let root = root_dir(home)
+    let names = profile_names(root)
+    let what = if w.is_empty() { "list" } else { w[0].clone() }
+    if what == "list" {
+        for n in names {
+            let c = load_config(profile_home(root, n)) ?? Config {}
+            ui.tell("${if n == profile_name(home) { ui.red("● ") } else { "  " }}$n  ${ui.dim(clean(if c.model.is_empty() { "not set up" } else { "${c.model} at ${c.provider}" }))}\n")
+        }
+        ui.tell("${ui.dim("another one for a command: hermes -p NAME. For good: hermes profile use NAME")}\n")
+        return
+    }
+    if what == "show" { ui.tell("${profile_name(home)}  ${ui.dim(home)}\n"); return }
+    if w.len() < 2 { fail Failed { msg: "use hermes profile list, create, use, show, delete, export or import" } }
+    if what == "import" {
+        if w.len() != 3 || !valid_skill_name(w[2]) { fail Failed { msg: "use hermes profile import FILE NAME" } }
+        let to = profile_home(root, w[2])
+        if names.contains(w[2]) { fail Failed { msg: "there's a profile '${w[2]}' already" } }
+        unpack(full_path(w[1], cwd), to, watch)?
+        ui.tell("${ui.dim("made ${w[2]}. It has no keys: hermes -p ${w[2]} setup")}\n")
+        return
+    }
+    let name = w[1].clone()
+    if what == "create" {
+        if !valid_skill_name(name) || name == "default" { fail Failed { msg: "a profile's name has lowercase letters, digits, - and _" } }
+        if names.contains(name) { fail Failed { msg: "there's a profile '$name' already" } }
+        let to = profile_home(root, name)
+        try { std.sys.Fs.make_dir_all(to)? } catch { e => fail Failed { msg: io_text(e) } }
+        if w.contains("--clone") {
+            for p in PROFILE_PARTS { if std.sys.Fs.exists(path_join(home, p)) ?? false { copy_tree(path_join(home, p), path_join(to, p))? } }
+            // The user has these on this PC already, under the same account.
+            for p in ["api_keys.json"] { if std.sys.Fs.exists(path_join(home, p)) ?? false { copy_tree(path_join(home, p), path_join(to, p))? } }
+        }
+        ui.tell("${ui.dim("made $name in $to. Start it with: hermes -p $name${if w.contains("--clone") { "" } else { " setup" }}")}\n")
+        return
+    }
+    if !names.contains(name) { fail Failed { msg: "there's no profile '$name'. hermes profile lists them" } }
+    match what {
+        "use" => { save(path_join(root, "active_profile"), if name == "default" { "" } else { name })?; ui.tell("${ui.dim("hermes starts with $name from now on")}\n") }
+        "delete" => {
+            if name == "default" { fail Failed { msg: "the default profile can't be deleted" } }
+            if !w.contains("--yes") { yes_or_fail(ui, "delete ${profile_home(root, name)} with its chats, memory, skills and keys?", watch)? }
+            try { std.sys.Fs.remove_tree(profile_home(root, name))? } catch { e => fail Failed { msg: io_text(e) } }
+            if (read_if_exists(path_join(root, "active_profile")) ?? "").trim() == name { save(path_join(root, "active_profile"), "")? }
+            ui.tell("${ui.dim("deleted $name")}\n")
+        }
+        "export" => {
+            if w.len() < 3 { fail Failed { msg: "use hermes profile export NAME FILE.zip" } }
+            let from = profile_home(root, name)
+            pack(from, [p.clone() for p in PROFILE_PARTS if std.sys.Fs.exists(path_join(from, p)) ?? false], full_path(w[2], cwd), watch)?
+            ui.tell("${ui.dim("saved ${full_path(w[2], cwd)}, without keys and chats. Its config.json may name servers with secrets of yours, so look before you share it")}\n")
+        }
+        _ => fail Failed { msg: "use hermes profile list, create, use, show, delete, export or import" }
+    }
+}
+
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { Failed } {
+    try {
+        if std.sys.Fs.stat(from)?.kind is .Dir {
+            std.sys.Fs.make_dir_all(to)?
+            for e in std.sys.Fs.list(from)? { if e.kind is .Dir || e.kind is .File { copy_tree(path_join(from, e.name), path_join(to, e.name))? } }
+        } else { save_bytes(to, std.sys.Fs.read(from)?)? }
+    } catch { Failed { msg } => fail Failed { msg }, std.sys.IoError { kind, path } => fail Failed { msg: io_text(std.sys.IoError { kind, path }) } }
+}
+
+fn tar(args: Vec<str>, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cmd = std.sys.command(system32("tar.exe"))
+    cmd.args = args.clone()
+    let _ = output_of(cmd, "", 1800, watch)?
+}
+
+/// A .zip of `parts` of a folder.
+fn pack(dir: str, parts: Vec<str>, file: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if parts.is_empty() { fail Failed { msg: "there's nothing to save in $dir" } }
+    if !std.text.ascii_lower_str(file).ends_with(".zip") { fail Failed { msg: "the file's name must end in .zip" } }
+    if std.sys.Fs.exists(file) ?? true { fail Failed { msg: "$file exists already. Give another name." } }
+    try { std.sys.Fs.make_dir_all(path_parent(file))? } catch { e => fail Failed { msg: io_text(e) } }
+    let args: Vec<str> = ["-a", "-c", "-f", file.clone(), "-C", dir.clone(), "--"]
+    for p in parts { args.push(p.clone()) }
+    try { tar(args, watch)? } catch { e => { std.sys.Fs.remove(file) ?? (); fail e } }
+}
+
+/// Windows' tar leaves out names that would lead out of the folder.
+fn unpack(file: str, to: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if !(std.sys.Fs.exists(file) ?? false) { fail Failed { msg: "there's no file $file" } }
+    try { std.sys.Fs.make_dir_all(to)? } catch { e => fail Failed { msg: io_text(e) } }
+    tar(["-x", "-f", file.clone(), "-C", to.clone()], watch)?
+}
+
+const STATE_FILES: [str; 8] = ["config.json", "api_keys.json", "api_key.txt", "gateway.json", "memories", "cron", "kanban", "bundles"]
+
+fn snapshots_dir(home: str) -> str { path_join(home, "snapshots") }
+
+fn snapshot_names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = [e.name[0..e.name.len() - 4].clone() for e in std.sys.Fs.list(snapshots_dir(home)) ?? [] if e.name.ends_with(".zip")]
+    out.sort()
+    out.reverse()
+    out
+}
+
+fn backup_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let what = if w.is_empty() { "" } else { w[0].clone() }
+    match what {
+        "snapshot" => {
+            let id = new_session_id()
+            pack(home, [p.clone() for p in STATE_FILES if std.sys.Fs.exists(path_join(home, p)) ?? false], path_join(snapshots_dir(home), "$id.zip"), watch)?
+            ui.tell("${ui.dim("saved settings, keys, memory and jobs as $id. Back to it with: hermes backup restore $id")}\n")
+        }
+        "snapshots" => { for n in snapshot_names(home) { ui.tell("$n\n") }; ui.tell("${ui.dim("${snapshot_names(home).len()} snapshots in ${snapshots_dir(home)}")}\n") }
+        "restore" => {
+            if w.len() < 2 || !snapshot_names(home).contains(w[1]) { fail Failed { msg: "name one of: hermes backup snapshots" } }
+            if !w.contains("--yes") { yes_or_fail(ui, "put settings, keys, memory and jobs back to ${w[1]}?", watch)? }
+            unpack(path_join(snapshots_dir(home), "${w[1]}.zip"), home, watch)?
+            ui.tell("${ui.dim("restored ${w[1]}. Chats that are open keep what they had")}\n")
+        }
+        "prune" => {
+            let keep = if w.len() > 1 { std.text.parse_u64(w[1]) ?? 0 } else { 5 }
+            if keep == 0 { fail Failed { msg: "use hermes backup prune N, with how many to keep" } }
+            let all = snapshot_names(home)
+            for i in keep..std.num.max(all.len(), keep) { std.sys.Fs.remove(path_join(snapshots_dir(home), "${all[i]}.zip")) ?? () }
+            ui.tell("${ui.dim("kept the newest ${std.num.min(keep, all.len())}")}\n")
+        }
+        _ => {
+            let file = full_path(if what.is_empty() { "hermes-backup-${new_session_id()}.zip" } else { what }, cwd)
+            // The browser's folder is large, in use while it's open, and bound to this Windows account anyway.
+            let parts = [e.name.clone() for e in std.sys.Fs.list(home) ?? [] if e.name != "browser" && e.name != "snapshots" && !e.name.starts_with("voice-")]
+            pack(home, parts, file, watch)?
+            ui.tell("${ui.dim("saved everything but the browser's logins to $file. It holds your keys as plain text")}\n")
+        }
+    }
+}
+
+fn import_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if w.is_empty() { fail Failed { msg: "use hermes import FILE.zip, a file made by hermes backup" } }
+    if !w.contains("--yes") { yes_or_fail(ui, "put the backup's files into $home, over those with the same name?", watch)? }
+    unpack(full_path(w[0], cwd), home, watch)?
+    ui.tell("${ui.dim("restored into $home")}\n")
+}
+
+fn auth_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Failed } {
+    let cfg = load_config(home)?
+    let list = load_providers(home, mut cfg)?
+    if w.is_empty() || w[0] == "list" || w[0] == "status" {
+        for p in list { ui.tell("${if p.name == cfg.provider { ui.red("● ") } else { "  " }}${clean(p.name)}  ${ui.dim(clean("${host_of(p.base_url)}, ${if p.active_key().is_empty() { "no key" } else if p.env_key { "key from HERMES_API_KEY" } else { "key saved" }}"))}\n") }
+        ui.tell("${ui.dim("add or change one with: hermes setup")}\n")
+        return
+    }
+    if w.len() != 2 || w[0] != "remove" { fail Failed { msg: "use hermes auth list or hermes auth remove NAME. hermes setup adds one" } }
+    if find_provider(list, w[1]) is .None { fail Failed { msg: "'${w[1]}' isn't a saved provider" } }
+    if w[1] == cfg.provider { fail Failed { msg: "'${w[1]}' is in use. Switch first with: hermes model PROVIDER MODEL" } }
+    write_providers(home, [p.clone() for p in list if p.name != w[1]])?
+    ui.tell("${ui.dim("removed ${clean(w[1])} and its key")}\n")
+}
+
+fn models_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cfg = load_config(home)?
+    let .Some(p) = find_provider(load_providers(home, mut cfg)?, cfg.provider) else { fail Failed { msg: "not set up yet. Run: hermes setup" } }
+    let word = if w.is_empty() { "" } else { std.text.ascii_lower_str(w[0]) }
+    let n: u64 = 0
+    for m in list_models(p.base_url, p.active_key(), watch)? {
+        if !std.text.ascii_lower_str(m.0).contains(word) { continue }
+        n += 1
+        ui.tell("${clean(m.0)}${if m.1 > 0 { ui.dim("  ${thousands(m.1)} tokens") } else { "" }}\n")
+    }
+    ui.tell("${ui.dim("$n models at ${clean(p.name)}")}\n")
+}
+
+/// `hermes fallback` and `hermes moa`: the two lists of models in config.json.
+fn chain_command(ui: Ui, home: str, w: Vec<str>, advisors: bool, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cfg = load_config(home)?
+    let list = if advisors { cfg.advisors.clone() } else { cfg.fallbacks.clone() }
+    let saved = load_providers(home, mut cfg)?
+    let what = if w.is_empty() { "list" } else { w[0].clone() }
+    if what == "check" {
+        for f in list {
+            let said = match find_provider(saved, f.provider) {
+                .None => "isn't a saved provider"
+                .Some(p) => try { if list_models(p.base_url, p.active_key(), watch)?.any({ m => m.0 == f.model }) { "ok" } else { "answers, but doesn't list this model" } } catch { Failed { msg } => one_line(msg, 200) }
+            }
+            ui.tell("${clean(f.model)} at ${clean(f.provider)}  ${if said == "ok" { ui.dim(said) } else { ui.red(clean(said)) }}\n")
+        }
+        return
+    }
+    if what == "add" && w.len() == 3 {
+        if find_provider(saved, w[1]) is .None { fail Failed { msg: "'${w[1]}' isn't a saved provider. Add it with: hermes setup" } }
+        list.push(Fallback { provider: w[1].clone(), model: w[2].clone() })
+    } else if what == "remove" && w.len() == 2 {
+        let n = std.text.parse_u64(w[1]) ?? 0
+        if n == 0 || n > list.len() { fail Failed { msg: "give the number of one in the list" } }
+        let _ = list.try_remove(n - 1)
+    } else if what == "clear" { list = [] }
+    else if what != "list" { fail Failed { msg: "use list, add PROVIDER MODEL, remove N, clear or check" } }
+    if what != "list" { change_config(home) { mut c => if advisors { c.advisors = list.clone() } else { c.fallbacks = list.clone() } }? }
+    for i in 0..list.len() { ui.tell("${i + 1}. ${clean(list[i].model)} ${ui.dim("at ${clean(list[i].provider)}")}\n") }
+    if list.is_empty() { ui.tell("${ui.dim(if advisors { "no models to ask yet. Add with: hermes moa add PROVIDER MODEL" } else { "no fallbacks yet. Add with: hermes fallback add PROVIDER MODEL" })}\n") }
+}
+
+fn approvals_command(ui: Ui, home: str, cwd: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let cfg = load_config(home)?
+    let what = if w.is_empty() { "list" } else { w[0].clone() }
+    let more = std.text.join([w[i].clone() for i in 1..std.num.max(w.len(), 1)], " ")
+    match what {
+        "list" => {
+            ui.tell("mode: ${if cfg.approvals.is_empty() { "manual" } else { cfg.approvals }}\n")
+            for i in 0..cfg.allow_commands.len() { ui.tell("${i + 1}. ${clean(cfg.allow_commands[i])}\n") }
+            for h in cfg.web_hosts { ui.tell("${ui.dim("site")} ${clean(h)}\n") }
+        }
+        "manual" | "smart" | "off" => {
+            change_config(home) { mut c => c.approvals = if what == "manual" { "" } else { what.clone() } }?
+            ui.tell("${ui.dim(match what {
+                "manual" => "hermes asks before it changes anything outside the folder and before most commands"
+                "smart" => "the model judges each command first: harmless ones run, the rest ask. A model can be wrong, or talked into something"
+                _ => "nothing asks any more, except about secrets, hermes's own folder and commands that can wreck the PC"
+            })}\n")
+        }
+        "add" => {
+            if more.trim().is_empty() || is_ruinous(more) { fail Failed { msg: "name a command, such as: hermes approvals add \"npm test\". Ones that can wreck the PC always ask" } }
+            save_allowed(home, [Want { site: false, what: more.clone() }])?
+            ui.tell("${ui.dim("${clean(more)} runs without asking now, in every chat and job")}\n")
+        }
+        "remove" => {
+            let n = std.text.parse_u64(more) ?? 0
+            if n == 0 || n > cfg.allow_commands.len() { fail Failed { msg: "give the number of one in the list" } }
+            change_config(home) { mut c => let _ = c.allow_commands.try_remove(n - 1) }?
+            ui.tell("${ui.dim("${clean(cfg.allow_commands[n - 1])} asks again")}\n")
+        }
+        "test" => ui.tell("${if is_read_only(more) { "runs without asking: it only looks" } else if is_listed(cfg.allow_commands, more) { "runs without asking: it's on your list" } else if is_ruinous(more) { "always asks: it can wreck the PC" } else if cfg.approvals == "off" { "runs without asking: approvals are off" } else { "asks first" }}\n")
+        _ => fail Failed { msg: "use hermes approvals list, add, remove, test, manual, smart or off" }
+    }
+}
+
+fn pause_path(home: str) -> str { path_join(root_dir(home), "PAUSED") }
+
+/// Why everything that starts by itself is on hold, or "".
+pub fn paused_why(home: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(pause_path(home)) ?? false) { return "" }
+    let why = (read_if_exists(pause_path(home)) ?? "").trim()
+    if why.is_empty() { "paused by the user" } else { why }
+}
+
+fn pause_command(ui: Ui, home: str, why: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if why == "off" {
+        std.sys.Fs.remove(pause_path(home)) ?? ()
+        ui.tell("${ui.dim("jobs, the board and the chat apps go on")}\n")
+        return
+    }
+    if why == "status" { ui.tell("${if paused_why(home).is_empty() { "not paused" } else { clean("paused: ${paused_why(home)}") }}\n"); return }
+    save(pause_path(home), why)?
+    ui.tell("${ui.dim("paused: no scheduled job, board task or chat app message starts any work until: hermes pause off. What runs already goes on")}\n")
+}
+
+fn send_command(ui: Ui, home: str, text: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if text.trim().is_empty() { fail Failed { msg: "use hermes send TEXT" } }
+    let .Some(g) = load_gateway(home)? else { fail Failed { msg: "no chat app is set up yet. Run: hermes gateway" } }
+    g.send(text, watch)?
+    ui.tell("${ui.dim("sent to ${g.kind}")}\n")
+}
+
+fn log_path(home: str) -> str { path_join(home, "errors.log") }
+
+/// Keeps what went wrong, for `hermes logs`. Never what was said.
+pub fn log_error(home: str, what: str) needs { std.sys.Fs, std.sys.Clock } {
+    let old = (read_if_exists(log_path(home)) ?? "").lines()
+    let from = std.num.max(old.len(), 499) - 499
+    let kept = [old[i].clone() for i in from..old.len()]
+    kept.push("${show_time(unix_now())}  ${one_line(what, 400)}")
+    save(log_path(home), "${std.text.join(kept, "\n")}\n") ?? ()
+}
+
+fn logs_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let all = read_if_exists(log_path(home))?.lines()
+    let n = std.num.max(if w.is_empty() { 30 } else { std.text.parse_u64(w[0]) ?? 30 }, 1)
+    for i in std.num.max(all.len(), n) - n..all.len() { ui.tell("${clean(all[i])}\n") }
+    ui.tell("${ui.dim(if all.is_empty() { "nothing has gone wrong yet" } else { "from ${log_path(home)}" })}\n")
+}
+
+const COMPLETION: str = r#"
+# hermes completion | Out-String | Invoke-Expression     (add that line to $PROFILE)
+Register-ArgumentCompleter -Native -CommandName hermes -ScriptBlock {
+    param($word)
+    'setup','doctor','browser','cron','gateway','skills','config','sessions','profile','backup','import','model','models','auth','fallback','moa','tools','toolsets','mcp','hooks','approvals','memory','bundles','curator','journey','blueprint','suggestions','worktree','checkpoints','status','usage','insights','prompt-size','dump','logs','pause','resume','verify','security','send','webhook','serve','acp','vault','kanban','skin','completion','update','uninstall','version' | Where-Object { $_ -like "$word*" }
+}
+"#
+
+/// Words as typed after a command: quotes keep several together.
+pub fn shell_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = s.split("\"")
+    for i in 0..parts.len() { if i % 2 == 1 { out.push(parts[i].clone()) } else { for w in std.text.split_whitespace(parts[i]) { out.push(w.clone()) } } }
+    out
+}
+
+/// Takes over what a command changed in config.json, but not the model: /model does that.
+pub fn Agent.reload_settings(mut a: Agent) needs { std.sys.Fs } fails { Failed } {
+    let now = load_config(a.home)?
+    now.base_url = a.cfg.base_url.clone()
+    now.provider = a.cfg.provider.clone()
+    now.model = a.cfg.model.clone()
+    now.context_tokens = a.cfg.context_tokens
+    a.plugins = load_plugins(a.home)
+    a.cfg = with_plugin_hooks(now, a.home)
+    a.ui = skinned(a.ui, a.cfg.skin)
+    a.live.dress(a.ui)
+    a.tokens = 0
+}

@@ -1,0 +1,9 @@
+namespace hermes
+
+test "code that often opens a hole is noted once, and lookalikes aren't" {
+    let hit = security_notes("C:\\a\\x.py", "import os\nos.system(cmd)\nos.system(cmd)\nsubprocess.run(c, shell = True)\ny = yaml.load(f)")
+    assert hit.contains("line 2, os.system(cmd)") && !hit.contains("line 3") && hit.contains("line 5") && hit.contains("a shell runs")
+    let fine: Vec<(str, str)> = [("a.py", "model.eval()\nretrieval(x)\nyaml.load(f, Loader=SafeLoader)\ntorch.load(p, weights_only=True)\nsubprocess.run([a])"), ("a.md", "never use eval(x)"), ("a.html", "<script src=\"https://c/x.js\" integrity=\"s\">")]
+    for (path, text) in fine { assert security_notes(path, text) == "" }
+    assert security_notes("a.JS", "el.innerHTML = x").contains("textContent") && security_notes(".github/workflows/a.yml", "  run: echo $${{ github.event.issue.title }}").contains("env:")
+}

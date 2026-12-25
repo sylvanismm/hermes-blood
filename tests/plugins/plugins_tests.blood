@@ -1,0 +1,18 @@
+namespace hermes
+
+test "plugins bring tools and hooks, and a broken or switched off one brings nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plug")?
+        defer t.close()?
+        let home = t.path().clone()
+        let dir = path_join(plugins_dir(home), "demo")
+        std.sys.Fs.make_dir_all(dir)?
+        save(path_join(dir, "plugin.json"), "{\"name\":\"demo\",\"tools\":[{\"name\":\"hi\",\"description\":\"says hi\",\"command\":\"echo hi\"}],\"hooks\":{\"on_session_start\":[{\"command\":\"echo {plugin}\"}]},\"commands\":{\"greet\":\"Say hi\"}}")?
+        std.sys.Fs.make_dir_all(path_join(plugins_dir(home), "bad"))?
+        save(path_join(path_join(plugins_dir(home), "bad"), "plugin.json"), "{")?
+        let l = load_plugins(home)
+        assert l.len() == 1 && tool_names("[${std.text.join(plugin_tools(l), ",")}]") == ["plugin_demo_hi"] && with_plugin_hooks(Config {}, home).hooks.keys().len() == 1
+        save(path_join(dir, ".off"), "")?
+        assert load_plugins(home).is_empty()
+    }
+}

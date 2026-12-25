@@ -1,3 +1,7 @@
 This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
+
+Every `.blood` file is `namespace hermes`, whatever folder it's in: folders only sort the files, named after the original Hermes Agent's. The README lists them. A test goes in `tests/`, in the folder of the file it tests, as `NAME_tests.blood`.
+`skills/` and `optional-skills/` stay in the root: `hermes.exe` looks for them next to itself.
+`python tests/e2e/e2e.py [NAME...]` drives the built program; `HERMES_EXE` names another build than `hermes.exe`.

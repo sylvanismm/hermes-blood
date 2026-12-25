@@ -1,0 +1,11 @@
+namespace hermes
+
+test "every tool's definition is valid and no name comes twice" {
+    let all = std.text.join([CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL.clone(), BOARD_TOOLS.trim(), DELEGATE_TOOLS.trim(), CRON_TOOL.clone(), CODE_TOOL.clone(), BROWSER_TOOL.clone(), SPEECH_TOOL.clone(), IMAGE_TOOL.clone(), VIDEO_TOOLS.trim(), XAI_VIDEO_TOOLS.trim(), VAULT_TOOL.clone(), discord_tools(), DESK_TOOL.clone(), X_TOOL.clone()], ",")
+    let names = tool_names("[$all]")
+    assert names.len() > 40
+    for i in 0..names.len() { for k in 0..i { assert names[i] != names[k] } }
+    // Every group names tools that exist, and every tool is in a group.
+    for t in TOOLSETS { for n in std.text.split_whitespace(t.1) { assert names.contains(n) } }
+    for n in names { assert TOOLSETS.any({ t => std.text.split_whitespace(t.1).contains(n) }) }
+}

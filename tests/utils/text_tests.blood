@@ -1,0 +1,15 @@
+namespace hermes
+
+test "clean drops escapes, reveal marks them" {
+    assert clean("a\u{1b}[2Jb\r\n\tc é 你") == "a[2Jb\n\tc é 你"
+    assert reveal("rm\u{202e}x") == "rm\u{fffd}x"
+}
+
+test "text helpers" {
+    assert clip("héllo", 2) == "h..."
+    assert thousands(1475) == "1,475" && thousands(7) == "7" && thousands(1000005) == "1,000,005"
+    assert char_count("你好§") == 3
+    assert glob("*.PY", "a.py") && glob("a?c*", "abcd") && glob("*a*b", "xaxb") && !glob("*.py", "a.pyc") && glob("*", "")
+    let long = "startyyyyyyyyyyend"
+    assert squeeze(long, 9).starts_with("sta") && squeeze(long, 9).ends_with("end")
+}

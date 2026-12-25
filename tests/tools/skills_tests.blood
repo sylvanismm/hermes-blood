@@ -1,0 +1,31 @@
+namespace hermes
+
+const SKILL: str = "---\nname: demo\ndescription: >\n  Use when\n  testing.\n---\nDo it.\n"
+
+test "skill headers" {
+    assert front_field(SKILL, "description") == "Use when testing."
+    assert front_field("---\nname: \"a b\"\n---\nname: no", "name") == "a b"
+    assert front_field("name: x", "name") == ""
+    assert valid_skill_name("my-skill_2") && !valid_skill_name("../x") && !valid_skill_name("A") && !valid_skill_name("")
+}
+
+test "skills can be made, listed, patched and removed, all or nothing" {
+    provide { std.sys.MemFs } {
+        let _ = manage_skills("/h", [
+            SkillOp { action: "create", name: "demo", category: "dev", content: SKILL },
+            SkillOp { action: "patch", name: "demo", old_string: "Do it.", new_string: "Do it well." },
+            SkillOp { action: "write_file", name: "demo", file_path: "references/a.md", file_content: "ref" },
+        ])?
+        let list = find_skills("/h")
+        assert list.len() == 1 && list[0].name == "demo" && list[0].category == "dev" && list[0].description == "Use when testing."
+        assert view_skill("/h", "demo", "")?.contains("Do it well.") && view_skill("/h", "demo", "")?.contains("references/a.md")
+        assert view_skill("/h", "demo", "references/a.md")? == "ref"
+        for p in ["../../../x", "/etc/x", "C:/x", "a/../../x"] { assert (try view_skill("/h", "demo", p)) is .Err(_) }
+        let half = try manage_skills("/h", [
+            SkillOp { action: "write_file", name: "demo", file_path: "references/b.md", file_content: "b" }, SkillOp { action: "patch", name: "demo", old_string: "nope", new_string: "" },
+        ])
+        assert half is .Err(_) && !(std.sys.Fs.exists("/h/skills/dev/demo/references/b.md")?)
+        let _ = manage_skills("/h", [SkillOp { action: "delete", name: "demo" }])?
+        assert find_skills("/h").is_empty()
+    }
+}

@@ -1,0 +1,8 @@
+namespace hermes
+
+fn tool_def(name: str, about: str) -> str { "{\"type\":\"function\",\"function\":{\"name\":\"$name\",\"description\":\"$about\"}}" }
+
+test "tools are found by name first, then by what they do" {
+    let all: Vec<str> = [tool_def("mcp_a_mail_send", "Sends a letter."), tool_def("mcp_a_files", "Lists files, also mail."), tool_def("mcp_b_time", "The time.")]
+    assert find_tools(all, "send mail", 5) == ["mcp_a_mail_send: Sends a letter.", "mcp_a_files: Lists files, also mail."] && find_tools(all, "send-mail", 1).len() == 1 && find_tools(all, "zebra", 5).is_empty()
+}

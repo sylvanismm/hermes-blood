@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" role="img" aria-labelledby="t d"><title id="t">How hermes works</title><desc id="d">Five stacked layers: you, the agent loop, the safety check, the tools and the memory</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2030"/><stop offset="1" stop-color="#0b0e14"/></linearGradient>
+<radialGradient id="glow"><stop offset="0" stop-color="#ffbf00" stop-opacity=".34"/><stop offset="1" stop-color="#ffbf00" stop-opacity="0"/></radialGradient>
+<linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff"/></linearGradient><mask id="m"><rect width="1200" height="740" fill="url(#fade)"/></mask></defs>
+<style>text{font-family:"Segoe UI",system-ui,-apple-system,Helvetica,Arial,sans-serif}.c{font-family:Consolas,"Cascadia Mono",Menlo,monospace}</style>
+<rect width="1200" height="740" rx="22" fill="url(#bg)"/>
+<ellipse cx="330" cy="370" rx="330" ry="260" fill="url(#glow)"/>
+<path d="M153.34,602 330,704 330,673.4 153.34,571.4Z" fill="#595eb4"/>
+<path d="M506.66,602 330,704 330,673.4 506.66,571.4Z" fill="#3b3f77"/>
+<path d="M330,469.4 506.66,571.4 330,673.4 153.34,571.4Z" fill="#9297ff" stroke="#c4c7ff" stroke-width="1.2"/>
+<path d="M297.61,513.6 330,532.3 330,521.42 297.61,502.72Z" fill="#6368b4"/>
+<path d="M362.39,513.6 330,532.3 330,521.42 362.39,502.72Z" fill="#424577"/>
+<path d="M330,484.02 362.39,502.72 330,521.42 297.61,502.72Z" fill="#9fa3ff" stroke="#ccceff" stroke-width="1.2"/>
+<path d="M197.5,571.4 229.89,590.1 229.89,579.22 197.5,560.52Z" fill="#6368b4"/>
+<path d="M262.28,571.4 229.89,590.1 229.89,579.22 262.28,560.52Z" fill="#424577"/>
+<path d="M229.89,541.82 262.28,560.52 229.89,579.22 197.5,560.52Z" fill="#9fa3ff" stroke="#ccceff" stroke-width="1.2"/>
+<path d="M297.61,571.4 330,590.1 330,579.22 297.61,560.52Z" fill="#6368b4"/>
+<path d="M362.39,571.4 330,590.1 330,579.22 362.39,560.52Z" fill="#424577"/>
+<path d="M330,541.82 362.39,560.52 330,579.22 297.61,560.52Z" fill="#9fa3ff" stroke="#ccceff" stroke-width="1.2"/>
+<path d="M397.72,571.4 430.11,590.1 430.11,579.22 397.72,560.52Z" fill="#6368b4"/>
+<path d="M462.5,571.4 430.11,590.1 430.11,579.22 462.5,560.52Z" fill="#424577"/>
+<path d="M430.11,541.82 462.5,560.52 430.11,579.22 397.72,560.52Z" fill="#9fa3ff" stroke="#ccceff" stroke-width="1.2"/>
+<path d="M297.61,629.2 330,647.9 330,637.02 297.61,618.32Z" fill="#6368b4"/>
+<path d="M362.39,629.2 330,647.9 330,637.02 362.39,618.32Z" fill="#424577"/>
+<path d="M330,599.62 362.39,618.32 330,637.02 297.61,618.32Z" fill="#9fa3ff" stroke="#ccceff" stroke-width="1.2"/>
+<path d="M153.34,500 330,602 330,571.4 153.34,469.4Z" fill="#397c8d"/>
+<path d="M506.66,500 330,602 330,571.4 506.66,469.4Z" fill="#28525f"/>
+<path d="M330,367.4 506.66,469.4 330,571.4 153.34,469.4Z" fill="#6bbdcf" stroke="#b0dbe5" stroke-width="1.2"/>
+<path d="M247.56,440.5 279.95,459.2 279.95,448.32 247.56,429.62Z" fill="#488292"/>
+<path d="M312.33,440.5 279.95,459.2 279.95,448.32 312.33,429.62Z" fill="#305662"/>
+<path d="M279.95,410.92 312.33,429.62 279.95,448.32 247.56,429.62Z" fill="#7dc4d5" stroke="#b9e0e8" stroke-width="1.2"/>
+<path d="M347.67,440.5 380.05,459.2 380.05,448.32 347.67,429.62Z" fill="#488292"/>
+<path d="M412.44,440.5 380.05,459.2 380.05,448.32 412.44,429.62Z" fill="#305662"/>
+<path d="M380.05,410.92 412.44,429.62 380.05,448.32 347.67,429.62Z" fill="#7dc4d5" stroke="#b9e0e8" stroke-width="1.2"/>
+<path d="M247.56,498.3 279.95,517 279.95,506.12 247.56,487.42Z" fill="#488292"/>
+<path d="M312.33,498.3 279.95,517 279.95,506.12 312.33,487.42Z" fill="#305662"/>
+<path d="M279.95,468.72 312.33,487.42 279.95,506.12 247.56,487.42Z" fill="#7dc4d5" stroke="#b9e0e8" stroke-width="1.2"/>
+<path d="M347.67,498.3 380.05,517 380.05,506.12 347.67,487.42Z" fill="#488292"/>
+<path d="M412.44,498.3 380.05,517 380.05,506.12 412.44,487.42Z" fill="#305662"/>
+<path d="M380.05,468.72 412.44,487.42 380.05,506.12 347.67,487.42Z" fill="#7dc4d5" stroke="#b9e0e8" stroke-width="1.2"/>
+<path d="M153.34,398 330,500 330,469.4 153.34,367.4Z" fill="#9c4446"/>
+<path d="M506.66,398 330,500 330,469.4 506.66,367.4Z" fill="#642f33"/>
+<path d="M330,265.4 506.66,367.4 330,469.4 153.34,367.4Z" fill="#e57777" stroke="#f1b6b6" stroke-width="1.2"/>
+<path d="M297.61,309.6 330,328.3 330,317.42 297.61,298.72Z" fill="#9f5153"/>
+<path d="M362.39,309.6 330,328.3 330,317.42 362.39,298.72Z" fill="#66373b"/>
+<path d="M330,280.02 362.39,298.72 330,317.42 297.61,298.72Z" fill="#e88787" stroke="#f3bfbf" stroke-width="1.2"/>
+<path d="M197.5,367.4 229.89,386.1 229.89,375.22 197.5,356.52Z" fill="#9f5153"/>
+<path d="M262.28,367.4 229.89,386.1 229.89,375.22 262.28,356.52Z" fill="#66373b"/>
+<path d="M229.89,337.82 262.28,356.52 229.89,375.22 197.5,356.52Z" fill="#e88787" stroke="#f3bfbf" stroke-width="1.2"/>
+<path d="M297.61,367.4 330,386.1 330,375.22 297.61,356.52Z" fill="#9f5153"/>
+<path d="M362.39,367.4 330,386.1 330,375.22 362.39,356.52Z" fill="#66373b"/>
+<path d="M330,337.82 362.39,356.52 330,375.22 297.61,356.52Z" fill="#e88787" stroke="#f3bfbf" stroke-width="1.2"/>
+<path d="M397.72,367.4 430.11,386.1 430.11,375.22 397.72,356.52Z" fill="#9f5153"/>
+<path d="M462.5,367.4 430.11,386.1 430.11,375.22 462.5,356.52Z" fill="#66373b"/>
+<path d="M430.11,337.82 462.5,356.52 430.11,375.22 397.72,356.52Z" fill="#e88787" stroke="#f3bfbf" stroke-width="1.2"/>
+<path d="M297.61,425.2 330,443.9 330,433.02 297.61,414.32Z" fill="#9f5153"/>
+<path d="M362.39,425.2 330,443.9 330,433.02 362.39,414.32Z" fill="#66373b"/>
+<path d="M330,395.62 362.39,414.32 330,433.02 297.61,414.32Z" fill="#e88787" stroke="#f3bfbf" stroke-width="1.2"/>
+<path d="M153.34,296 330,398 330,367.4 153.34,265.4Z" fill="#b17134"/>
+<path d="M506.66,296 330,398 330,367.4 506.66,265.4Z" fill="#714b28"/>
+<path d="M330,163.4 506.66,265.4 330,367.4 153.34,265.4Z" fill="#ffae61" stroke="#ffd4aa" stroke-width="1.2"/>
+<path d="M247.56,236.5 279.95,255.2 279.95,244.32 247.56,225.62Z" fill="#b17944"/>
+<path d="M312.33,236.5 279.95,255.2 279.95,244.32 312.33,225.62Z" fill="#715031"/>
+<path d="M279.95,206.92 312.33,225.62 279.95,244.32 247.56,225.62Z" fill="#ffb874" stroke="#ffd9b5" stroke-width="1.2"/>
+<path d="M347.67,236.5 380.05,255.2 380.05,244.32 347.67,225.62Z" fill="#b17944"/>
+<path d="M412.44,236.5 380.05,255.2 380.05,244.32 412.44,225.62Z" fill="#715031"/>
+<path d="M380.05,206.92 412.44,225.62 380.05,244.32 347.67,225.62Z" fill="#ffb874" stroke="#ffd9b5" stroke-width="1.2"/>
+<path d="M247.56,294.3 279.95,313 279.95,302.12 247.56,283.42Z" fill="#b17944"/>
+<path d="M312.33,294.3 279.95,313 279.95,302.12 312.33,283.42Z" fill="#715031"/>
+<path d="M279.95,264.72 312.33,283.42 279.95,302.12 247.56,283.42Z" fill="#ffb874" stroke="#ffd9b5" stroke-width="1.2"/>
+<path d="M347.67,294.3 380.05,313 380.05,302.12 347.67,283.42Z" fill="#b17944"/>
+<path d="M412.44,294.3 380.05,313 380.05,302.12 412.44,283.42Z" fill="#715031"/>
+<path d="M380.05,264.72 412.44,283.42 380.05,302.12 347.67,283.42Z" fill="#ffb874" stroke="#ffd9b5" stroke-width="1.2"/>
+<path d="M153.34,194 330,296 330,265.4 153.34,163.4Z" fill="#b19706"/>
+<path d="M506.66,194 330,296 330,265.4 506.66,163.4Z" fill="#71620c"/>
+<path d="M330,61.4 506.66,163.4 330,265.4 153.34,163.4Z" fill="#ffdd29" stroke="#ffed8c" stroke-width="1.2"/>
+<path d="M297.61,105.6 330,124.3 330,113.42 297.61,94.72Z" fill="#b19a1b"/>
+<path d="M362.39,105.6 330,124.3 330,113.42 362.39,94.72Z" fill="#716519"/>
+<path d="M330,76.02 362.39,94.72 330,113.42 297.61,94.72Z" fill="#ffe243" stroke="#ffef9a" stroke-width="1.2"/>
+<path d="M197.5,163.4 229.89,182.1 229.89,171.22 197.5,152.52Z" fill="#b19a1b"/>
+<path d="M262.28,163.4 229.89,182.1 229.89,171.22 262.28,152.52Z" fill="#716519"/>
+<path d="M229.89,133.82 262.28,152.52 229.89,171.22 197.5,152.52Z" fill="#ffe243" stroke="#ffef9a" stroke-width="1.2"/>
+<path d="M297.61,163.4 330,182.1 330,171.22 297.61,152.52Z" fill="#b19a1b"/>
+<path d="M362.39,163.4 330,182.1 330,171.22 362.39,152.52Z" fill="#716519"/>
+<path d="M330,133.82 362.39,152.52 330,171.22 297.61,152.52Z" fill="#ffe243" stroke="#ffef9a" stroke-width="1.2"/>
+<path d="M397.72,163.4 430.11,182.1 430.11,171.22 397.72,152.52Z" fill="#b19a1b"/>
+<path d="M462.5,163.4 430.11,182.1 430.11,171.22 462.5,152.52Z" fill="#716519"/>
+<path d="M430.11,133.82 462.5,152.52 430.11,171.22 397.72,152.52Z" fill="#ffe243" stroke="#ffef9a" stroke-width="1.2"/>
+<path d="M297.61,221.2 330,239.9 330,229.02 297.61,210.32Z" fill="#b19a1b"/>
+<path d="M362.39,221.2 330,239.9 330,229.02 362.39,210.32Z" fill="#716519"/>
+<path d="M330,191.62 362.39,210.32 330,229.02 297.61,210.32Z" fill="#ffe243" stroke="#ffef9a" stroke-width="1.2"/>
+<path d="M512.66,178.7H590" stroke="#ffd700" stroke-width="2" stroke-dasharray="3 5"/><circle cx="596" cy="178.7" r="6" fill="#ffd700"/>
+<text x="620" y="176.7" font-size="27" font-weight="700" fill="#ffd700">You</text><text x="620" y="203.7" font-size="19" fill="#d9dce6">chat, full screen, Telegram, Discord, Zed, or the API</text>
+<path d="M512.66,280.7H590" stroke="#ff9f43" stroke-width="2" stroke-dasharray="3 5"/><circle cx="596" cy="280.7" r="6" fill="#ff9f43"/>
+<text x="620" y="278.7" font-size="27" font-weight="700" fill="#ff9f43">Agent loop</text><text x="620" y="305.7" font-size="19" fill="#d9dce6">asks the model, runs the tools it picks, repeats until done</text>
+<path d="M512.66,382.7H590" stroke="#e05d5d" stroke-width="2" stroke-dasharray="3 5"/><circle cx="596" cy="382.7" r="6" fill="#e05d5d"/>
+<text x="620" y="380.7" font-size="27" font-weight="700" fill="#e05d5d">Safety check</text><text x="620" y="407.7" font-size="19" fill="#d9dce6">anything risky waits for your yes</text>
+<path d="M512.66,484.7H590" stroke="#4fb0c6" stroke-width="2" stroke-dasharray="3 5"/><circle cx="596" cy="484.7" r="6" fill="#4fb0c6"/>
+<text x="620" y="482.7" font-size="27" font-weight="700" fill="#4fb0c6">Tools</text><text x="620" y="509.7" font-size="19" fill="#d9dce6">files, terminal, browser, web, pictures, MCP, plugins</text>
+<path d="M512.66,586.7H590" stroke="#7d83ff" stroke-width="2" stroke-dasharray="3 5"/><circle cx="596" cy="586.7" r="6" fill="#7d83ff"/>
+<text x="620" y="584.7" font-size="27" font-weight="700" fill="#7d83ff">Memory</text><text x="620" y="611.7" font-size="19" fill="#d9dce6">chats, notes, skills and settings, kept on your PC</text></svg>

@@ -1,0 +1,9 @@
+namespace hermes
+
+test "Discord paths take only ids" {
+    let x = DiscordArgs { action: "x", channel_id: "123456789", message_id: "987654321" }
+    assert x.fill("/channels/{channel_id}/pins/{message_id}")? == "/channels/123456789/pins/987654321"
+    for bad in ["", "../guilds", "12", "1234567890/x"] { assert (try DiscordArgs { action: "x", channel_id: bad.clone() }.fill("/channels/{channel_id}")) is .Err(_) }
+    let v = std.json.Value.parse("[{\"id\":\"2\",\"timestamp\":\"2026-01-01T10:00:00\",\"content\":\"b\",\"author\":{\"username\":\"kim\"}},{\"id\":\"1\",\"timestamp\":\"2026-01-01T09:00:00\",\"content\":\"a\",\"author\":{\"username\":\"kim\"}}]")?
+    assert discord_text("fetch_messages", v) == "1 2026-01-01T09:00 kim: a\n2 2026-01-01T10:00 kim: b"
+}

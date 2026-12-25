@@ -1,0 +1,11 @@
+namespace hermes
+
+test "sound, video and search answers" {
+    let head = std.bytes.of_str("RIFF\u{0}\u{0}\u{0}\u{0}WAVEfmt 1234567890123456789")
+    for b in std.bytes.of_str("data\u{0}\u{0}\u{0}\u{0}abcd") { head.push(b) }
+    let w = fix_wav(head)
+    assert w.len() == head.len() && w[4].to_u64() == head.len() - 8 && w[head.len() - 8].to_u64() == 4 && w[head.len() - 1] == 'd'
+    assert video_type(std.bytes.of_str("0000ftypisom")) == "video/mp4" && video_type(std.bytes.of_str("not a video!")) == "" && video_size("9:16", "720p") == "720x1280"
+    let v = std.json.Value.parse("{\"output\":[{\"type\":\"reasoning\"},{\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\",\"annotations\":[{\"url\":\"https://x.com/1\"}]}]}],\"citations\":[\"https://x.com/1\",\"https://x.com/2\"]}")?
+    assert response_text(v) == "Hi\n\nSources:\nhttps://x.com/1\nhttps://x.com/2"
+}

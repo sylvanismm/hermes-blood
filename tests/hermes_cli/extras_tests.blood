@@ -1,0 +1,8 @@
+namespace hermes
+
+test "references in a message" {
+    let r = references("see @file:a.txt, @file:\"b c.txt\":x and me@file:no.txt (@url:https://x.org/a) @diff @git:3 @nothing @folder:src")
+    assert r.len() == 6 && r[0] == ("file", "a.txt") && r[1].1 == "b c.txt" && r[2] == ("url", "https://x.org/a") && r[3] == ("diff", "") && r[4] == ("git", "3") && r[5] == ("folder", "src")
+    assert file_lines("a.txt:10-20") == ("a.txt", 10, 11) && file_lines("a.txt:7") == ("a.txt", 7, 1) && file_lines("C:\\a.txt").0 == "C:\\a.txt" && file_lines("a:9-3").0 == "a:9-3"
+    assert plain_name("/reset") == "/new" && plain_name("/model") == "/model" && shell_words("a \"b c\" d") == ["a", "b c", "d"]
+}

@@ -1,0 +1,35 @@
+namespace hermes
+
+test "each chat app gets its own kind of message, and a webhook's address is no login" {
+    let bot = Gateway { kind: "Discord bot", secret: "tok", chat: "5", user: "7" }
+    let (url, more) = app_post(bot, "hi @everyone", "m1")
+    assert url == "https://discord.com/api/v10/channels/5/messages" && more.contains("Authorization: Bot tok") && more.contains("\\\"parse\\\":[]")
+    let m = Gateway { kind: "Matrix", secret: "tok", url: "https://m.org/", chat: "!r:m.org", user: "@me:m.org" }
+    assert app_post(m, "hi", "m1").0 == "https://m.org/_matrix/client/v3/rooms/%21r%3Am.org/send/m.room.message/m1" && app_post(m, "hi", "m1").1.contains("PUT")
+    for k in ["Discord", "Slack", "Teams", "Google Chat"] { assert !app_post(Gateway { kind: k.clone(), secret: "https://hook" }, "hi", "m").1.contains("Authorization") && app_post(Gateway { kind: k.clone(), secret: "https://hook" }, "hi", "m").0 == "https://hook" }
+    assert bot.listens() && m.listens() && !Gateway { kind: "Discord bot", secret: "t", chat: "5" }.listens() && !Gateway { kind: "ntfy", secret: "", chat: "1", user: "2" }.listens() && !Gateway { kind: "Telegram", secret: "t", chat: "-5" }.listens()
+    assert gateway_kind("https://chat.googleapis.com/v1/spaces/A/messages?key=k&token=t") == "Google Chat" && gateway_kind("https://x.webhook.office.com/webhookb2/abc") == "Teams" && gateway_kind("https://webhook.office.com.evil.org/x") == ""
+}
+
+test "only the user's own new messages count" {
+    let d = std.json.Value.parse("[{\"id\":\"110\",\"content\":\"new\",\"author\":{\"id\":\"me\"}},{\"id\":\"99\",\"content\":\"older\",\"author\":{\"id\":\"me\"}},{\"id\":\"120\",\"content\":\"other\",\"author\":{\"id\":\"x\"}}]")?
+    let got = read_news(app("Discord bot"), d, "98")
+    assert got.0 == ["older", "new"] && got.1 == "120"
+    assert read_news(app("Discord bot"), d, "").0.is_empty() && read_news(app("Discord bot"), d, "").1 == "120" && read_news(app("Discord bot"), std.json.Value.parse("[]")?, "").1 == "0"
+    let s = std.json.Value.parse("{\"ok\":true,\"messages\":[{\"ts\":\"1700000002.000100\",\"user\":\"me\",\"text\":\"a &lt; b\"},{\"ts\":\"1700000001.000100\",\"user\":\"me\",\"text\":\"seen\"},{\"ts\":\"1700000003.000100\",\"user\":\"me\",\"bot_id\":\"B\",\"text\":\"bot\"}]}")?
+    assert read_news(app("Slack bot"), s, "1700000001.000100").0 == ["a < b"]
+    let m = std.json.Value.parse("{\"next_batch\":\"n2\",\"rooms\":{\"join\":{\"C\":{\"timeline\":{\"events\":[{\"type\":\"m.room.message\",\"sender\":\"me\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hi\"}},{\"type\":\"m.room.message\",\"sender\":\"you\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"no\"}}]}}}}}")?
+    assert read_news(app("Matrix"), m, "n1") == (["hi"], "n2") && read_news(app("Matrix"), m, "").0.is_empty()
+    let g = std.json.Value.parse("[{\"envelope\":{\"sourceNumber\":\"me\",\"dataMessage\":{\"message\":\"hi\"}}},{\"envelope\":{\"sourceNumber\":\"me\",\"dataMessage\":{\"message\":\"group\",\"groupInfo\":{\"groupId\":\"g\"}}}},{\"envelope\":{\"sourceNumber\":\"x\",\"dataMessage\":{\"message\":\"no\"}}}]")?
+    assert read_news(app("Signal"), g, "0").0 == ["hi"]
+    let p = std.json.Value.parse("{\"order\":[\"b\",\"a\"],\"posts\":{\"a\":{\"create_at\":10,\"user_id\":\"me\",\"message\":\"one\"},\"b\":{\"create_at\":11,\"user_id\":\"me\",\"message\":\"two\"}}}")?
+    assert read_news(app("Mattermost"), p, "9") == (["one", "two"], "11") && read_news(app("Mattermost"), p, "11").0.is_empty()
+    let i = std.json.Value.parse("{\"data\":[{\"text\":\"mine\",\"isFromMe\":true,\"dateCreated\":5},{\"text\":\"yours\",\"isFromMe\":false,\"dateCreated\":6}]}")?
+    assert read_news(app("iMessage"), i, "4") == (["yours"], "6")
+}
+
+fn app(kind: str) -> Gateway { Gateway { kind: kind.clone(), secret: "s", chat: "C", user: "me" } }
+
+test "a file's name from a chat can't leave its folder" {
+    assert kept_name("..\\..\\a b.txt") == "a_b.txt" && kept_name("/etc/passwd") == "passwd" && kept_name("...") == "file" && kept_name("x:y?.pdf") == "x_y_.pdf" && kept_name("") == "file"
+}

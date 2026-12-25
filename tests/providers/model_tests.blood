@@ -1,0 +1,66 @@
+namespace hermes
+
+test "a reply builds up from stream lines" {
+    let r = Reply.new()
+    assert r.feed(": keepalive") == "" && r.feed("event: message") == ""
+    assert r.feed("data: {\"choices\":[{\"delta\":{\"content\":\"hé\"}}]}") == "hé"
+    assert r.feed("data:{\"choices\":[{\"delta\":{\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"patch\",\"arguments\":\"{\\\"a\"}}]}}]}") == ""
+    let _ = r.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}")
+    let _ = r.feed("data: {\"choices\":[],\"usage\":{\"total_tokens\":42}}")
+    let _ = r.feed("data: [DONE]")
+    assert r.content == "hé" && r.finish == "tool_calls" && r.tokens == 42 && r.failure.is_empty()
+    assert r.calls.len() == 1 && r.calls[0].id == "c1" && r.calls[0].function.name == "patch" && r.calls[0].function.arguments == "{\"a\":1}"
+    let bad = Reply.new()
+    let _ = bad.feed("data: {\"error\":{\"message\":\"no credit\"}}")
+    assert bad.failure == "no credit"
+    assert bad.code == 0
+    let _ = bad.feed("data: {\"error\":{\"code\":502,\"message\":\"upstream\"}}")
+    assert bad.code == 502
+    let huge = Reply.new()
+    let _ = huge.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":4000000000,\"function\":{\"name\":\"x\"}}]}}]}")
+    assert huge.calls.len() == 1
+}
+
+test "the request body and the tool list are valid JSON" {
+    let doc = std.json.Doc.parse(request_body("m\"x", "sys", [Msg.text("user", "q")], "[${CORE_TOOLS.trim()}]"))?
+    let .Some(tools) = doc.root().get("tools") else { assert false; return }
+    assert tools.len() == 12
+}
+
+test "curl config can't be broken out of" {
+    let c = curl_config("https://h/v1/", "k\"\noutput = \"x", "{\"a\":\"b\\n\"}")
+    assert c.contains("url = \"https://h/v1/chat/completions\"")
+    assert c.contains("Bearer k\\\"\\noutput = \\\"x\"")
+    assert c.contains("data-raw = \"{\\\"a\\\":\\\"b\\\\n\\\"}\"")
+}
+
+test "only passing failures are tried again" {
+    for c in [408u64, 429, 500, 502, 503, 504, 529] { assert is_passing_status(c) }
+    for c in [0u64, 200, 400, 401, 402, 403, 404, 413, 422] { assert !is_passing_status(c) }
+}
+
+test "a key only goes to https or this computer" {
+    assert check_url("https://openrouter.ai/api/v1", "k") == ""
+    assert check_url("http://localhost:1234/v1", "k") == "" && check_url("http://127.0.0.1/v1", "k") == ""
+    assert check_url("http://example.com/v1", "") == ""
+    for u in ["http://example.com/v1", "http://localhost.evil.com/", "http://localhost:x@evil.com/", "http://127.0.0.1.evil.com", "file:///c:/x", ""] {
+        assert check_url(u, "k") != ""
+    }
+}
+
+test "a reply keeps reasoning, ignores a null error and splits calls sent under one index" {
+    let r = Reply.new()
+    for l in [
+        "{\"error\":null,\"choices\":[{\"delta\":{\"reasoning_content\":\"think\",\"reasoning_details\":[{\"type\":\"x\",\"n\":1}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"extra_content\":{\"g\":1},\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\"\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+    ] { let _ = r.feed("data: $l") }
+    assert r.failure.is_empty() && r.reasoning == "think" && r.details == ["{\"type\":\"x\",\"n\":1}"]
+    assert r.calls.len() == 2 && r.calls[0].function.arguments == "{}" && r.calls[1].id == "b" && r.calls[1].function.arguments == "{\"x\":1}"
+    assert r.calls[0].extra_content == "{\"g\":1}"
+}
+
+test "overflow errors are recognized" {
+    assert is_overflow("HTTP 400: This model's maximum context length is 8192 tokens") && !is_overflow("HTTP 400: bad request")
+}

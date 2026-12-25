@@ -1,0 +1,25 @@
+namespace hermes
+
+test "a request is read only when all of it is there" {
+    let whole = "POST /webhooks/x?y=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nX-Gitlab-Token: s3\r\n\r\nbody"
+    assert (read_request(std.bytes.of_str(whole[0..whole.len() - 1]))?) is .None && (read_request(std.bytes.of_str("POST / HT"))?) is .None
+    let .Some(r) = read_request(std.bytes.of_str(whole))? else { fail Failed { msg: "none" } }
+    assert r.method == "POST" && r.path == "/webhooks/x" && std.text.from_utf8_lossy(r.body) == "body" && is_signed(r, "s3", 0) && !is_signed(r, "s4", 0) && !is_signed(r, "", 0)
+    for bad in ["nonsense\r\n\r\n", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n"] { assert (try read_request(std.bytes.of_str(bad))) is .Err(_) }
+}
+
+fn signed(name: str, value: str, at: str, body: str) -> Request {
+    let h: Map<str, str> = Map.new()
+    h.insert(name.clone(), value.clone())
+    h.insert("x-webhook-timestamp", at.clone())
+    Request { method: "POST", path: "/", headers: h, body: std.bytes.of_str(body) }
+}
+
+test "webhook signatures" {
+    // GitHub's own example.
+    let hub = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert is_signed(signed("x-hub-signature-256", hub, "", "Hello, World!"), "It's a Secret to Everybody", 0) && !is_signed(signed("x-hub-signature-256", hub, "", "Hello, World?"), "It's a Secret to Everybody", 0)
+    let mine = mac_hex("k", std.bytes.of_str("1000.hi"))
+    assert is_signed(signed("x-webhook-signature-v2", mine, "1000", "hi"), "k", 1200) && !is_signed(signed("x-webhook-signature-v2", mine, "1000", "hi"), "k", 1400) && !is_signed(signed("x", "", "1000", "hi"), "k", 1000)
+    assert fill_prompt("Look at {pr.title} by {who}, {nope} and {", "{\"pr\":{\"title\":\"Fix\"},\"who\":3}") == "Look at Fix by 3, {nope} and {" && fill_prompt("{payload}", "{\"a\":1}") == "{\"a\":1}"
+}

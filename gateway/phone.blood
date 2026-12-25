@@ -1,0 +1,239 @@
+/// `hermes gateway run`: hermes answers in the private chat that `hermes gateway` was set up with.
+/// Whoever writes there commands this PC, so only the user's own messages in that chat count, never a group's.
+namespace hermes
+
+pub struct Phone {
+    g: Gateway
+    /// Everything up to here was seen. Empty before the first look.
+    mark: str = ""
+    queue: Vec<str>
+}
+
+const ANSWER_SECONDS: u64 = 600
+
+/// Stands before the path of a file or voice note that came in.
+const FILE_MARK: str = "\u{1}file\u{1}"
+
+/// Fetches new messages, waiting up to `seconds` for one.
+fn Phone.poll(mut p: Phone, home: str, seconds: u64, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if p.g.kind != "Telegram" {
+        let (list, mark) = p.g.news(p.mark, seconds, watch)?
+        p.mark = mark
+        for t in list { p.queue.push(t.clone()) }
+        // Matrix and Signal wait by themselves. The others are looked at every 3 seconds.
+        if list.is_empty() && seconds > 0 && p.g.kind != "Matrix" && p.g.kind != "Signal" && !wait_seconds(3, watch) { fail Failed { msg: "interrupted" } }
+        return
+    }
+    let next = if p.mark.is_empty() { "-1" } else { p.mark.clone() }
+    let text = p.g.call("https://api.telegram.org/bot${p.g.secret}/getUpdates?timeout=$seconds&offset=$next&allowed_updates=%5B%22message%22%5D", "", watch)?
+    let news = try { std.json.decode<TgUpdates>(text)? } catch { _ => fail Failed { msg: "Telegram sent something unexpected" } }
+    let top = std.text.parse_u64(p.mark) ?? 0
+    for u in news.result {
+        top = std.num.max(top, (u.update_id + 1).to_u64())
+        let .Some(m) = u.message.clone() else { continue }
+        let from = if m.sender is .Some(s) { s.id } else { 0 }
+        if "${m.chat.id}" != p.g.chat || from != m.chat.id { continue }
+        // What piled up before the first look is only counted.
+        let (id, name) = if p.mark.is_empty() { ("", "") } else { m.file() }
+        if !id.is_empty() { p.queue.push("$FILE_MARK${try { p.g.keep_file(home, id, name, watch)? } catch { Failed { msg } => { p.g.send("couldn't take that file: $msg", watch) ?? (); continue } }}\n${m.caption.trim()}") }
+        else if !m.text.trim().is_empty() { p.queue.push(m.text.trim()) }
+    }
+    p.mark = "$top"
+}
+
+/// The file in a message: its id, and a name that is safe on this PC.
+fn TgMessage.file(m: TgMessage) -> (str, str) {
+    if m.voice is .Some(f) { return (f.file_id.clone(), "voice.ogg") }
+    if m.audio is .Some(f) { return (f.file_id.clone(), "audio.mp3") }
+    if m.document is .Some(f) { return (f.file_id.clone(), kept_name(f.file_name)) }
+    // The last one is the largest.
+    if m.photo.len() > 0 { return (m.photo[m.photo.len() - 1].file_id.clone(), "photo.jpg") }
+    ("", "")
+}
+
+/// The last part of a path, with only signs that mean nothing to Windows.
+pub fn kept_name(name: str) -> str {
+    let parts = name.replace("\\", "/").split("/")
+    let last = parts[parts.len() - 1].clone()
+    let out: str = ""
+    for i in 0..std.num.min(last.len(), 80) {
+        let b = last.byte(i)
+        if b < 128 { out.push(if std.text.is_ascii_alnum(b) || b == '.' || b == '-' { last[i..i + 1].clone() } else { "_" }) }
+    }
+    let kept = out.trim_matches(".")
+    if kept.is_empty() { "file" } else { kept }
+}
+
+fn Gateway.keep_file(g: Gateway, home: str, id: str, name: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let v = std.json.Value.parse(g.call("https://api.telegram.org/bot${g.secret}/getFile?file_id=${coded(id)}", "", watch)?) ?? .Null
+    let at = field(dig(v, ["result"]), "file_path")
+    if at.is_empty() { fail Failed { msg: "Telegram gave no path for it (files over 20 MB can't be fetched)" } }
+    let path = path_join(path_join(home, "inbox"), "${show_time(unix_now()).replace(":", "").replace(" ", "-")}-${(std.sys.Clock.now() / 1000 % 100000)}-$name")
+    try { std.sys.Fs.make_dir_all(path_parent(path))? } catch { e => fail Failed { msg: io_text(e) } }
+    let base = if test_port() > 0 { "http://127.0.0.1:${test_port()}/api.telegram.org" } else { "https://api.telegram.org" }
+    let cmd = std.sys.command(system32("curl.exe"))
+    cmd.args = ["-q", "-sSf", "-K", "-"]
+    let _ = try { output_of(cmd, "url = \"$base/file/bot${g.secret}/${curl_quote(at)}\"\nmax-filesize = 20000000\noutput = \"${curl_quote(path)}\"\n", 120, watch)? } catch { Failed { msg } => fail Failed { msg: g.hide(msg) } }
+    path
+}
+
+/// Sends a file as it is. Only where the app takes files.
+fn Gateway.send_file(g: Gateway, path: str, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let part = curl_quote("=@\"${path.replace("\\", "/")}\"")
+    let (url, more) = match g.kind {
+        "Telegram" => ("https://api.telegram.org/bot${g.secret}/sendDocument", "form-string = \"chat_id=${g.chat}\"\nform = \"document$part\"\n")
+        "Discord bot" => ("https://discord.com/api/v10/channels/${g.chat}/messages", "${g.login()}form = \"files[0]$part\"\n")
+        _ => fail Failed { msg: "${g.kind} takes no files from here" }
+    }
+    let _ = g.call(url, more, watch)?
+}
+
+/// Asks in the chat and waits. What was written before the question isn't an answer to it.
+pub fn Agent.ask_phone(mut a: Agent, question: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let .Some(p) = a.phone.clone() else { fail Failed { msg: "no chat" } }
+    if question.len() > 15000 { fail Failed { msg: "this is too long to show in the chat, so it can't be approved there. Not done." } }
+    a.ui.tell("${a.ui.dim("asking in ${p.g.kind}...")}\n")
+    p.poll(a.home, 0, watch)?
+    let old = p.queue.clone()
+    p.queue = []
+    let answer: Option<str> = .None
+    let end = std.sys.Clock.now() + ANSWER_SECONDS * 1_000_000_000
+    let sent = try { p.g.send(question, watch)?; "" } catch { Failed { msg } => msg }
+    while sent.is_empty() && answer is .None && std.sys.Clock.now() < end {
+        try { p.poll(a.home, 20, watch)? } catch { Failed { msg } => {
+            if msg.starts_with("interrupted") { a.stop = true; break }
+            if !wait_seconds(5, watch) { a.stop = true; break }
+        } }
+        if !p.queue.is_empty() { answer = .Some(p.queue[0].clone()); p.queue = [p.queue[i].clone() for i in 1..p.queue.len()] }
+    }
+    for q in p.queue { old.push(q.clone()) }
+    p.queue = old
+    a.phone = .Some(p)
+    if !sent.is_empty() { fail Failed { msg: "couldn't ask in the chat: $sent. Not done." } }
+    if a.stop { fail Failed { msg: "interrupted by the user. Not done." } }
+    answer ?? fail Failed { msg: "nobody answered in the chat within 10 minutes. Not done." }
+}
+
+/// Between two steps of an answer: what the user wrote meanwhile. True when it should end.
+fn Agent.hear_phone(mut a: Agent, watch: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let .Some(p) = a.phone.clone() else { return false }
+    // A look costs a request, so not at every quick step.
+    if std.sys.Clock.now() < a.heard_at + 4_000_000_000 { return false }
+    a.heard_at = std.sys.Clock.now()
+    let old = p.queue.len()
+    p.poll(a.home, 0, watch) ?? ()
+    let stops = false
+    let left: Vec<str> = []
+    for i in 0..p.queue.len() {
+        let t = p.queue[i].clone()
+        if i >= old && t == "/stop" { stops = true }
+        else if i >= old && a.cfg.busy == "steer" && !t.starts_with("/") && !t.starts_with(FILE_MARK) { a.msgs.push(Msg.text("user", "[said while you worked; take it into account and go on] $t")) }
+        else { if i >= old && a.cfg.busy == "interrupt" { stops = true }; left.push(t) }
+    }
+    p.queue = left
+    a.phone = .Some(p)
+    stops
+}
+
+/// The commands that work in a chat app, and what they answer. "" means it isn't one.
+fn Agent.phone_command(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let parts = std.text.splitn(text, " ", 2)
+    let rest = if parts.len() > 1 { parts[1].trim() } else { "" }
+    match plain_name(parts[0]) {
+        "/new" => { let _ = a.command("/new", watch)?; "A new session." }
+        "/start" | "/help" => "Write what hermes should do, or send a file. While it works, /stop ends it.\n/new, /undo, /retry, /compress, /status, /model [NAME], /sessions, /resume ID, /footer, and /SKILL for a skill. The other commands only work on the PC."
+        "/stop" => "Nothing is running."
+        "/status" => "${a.cfg.model} at ${a.cfg.provider}\n${thousands(a.used_tokens())} of ${thousands(a.cfg.context_tokens)} tokens, ${a.msgs.len()} messages\nin ${a.cwd}\njobs: ${(load_cron(a.home) ?? []).len()}${if paused_why(a.home).is_empty() { "" } else { "\npaused: ${paused_why(a.home)}" }}"
+        "/model" => { if !rest.is_empty() { a.switch_model(rest)? }; "${a.cfg.model} at ${a.cfg.provider}" }
+        "/undo" => { let n = a.msgs.len(); a.undo(rest)?; if a.msgs.len() < n { "Taken back." } else { "There's nothing to take back." } }
+        "/retry" => { let t = a.retry_text()?; a.phone_turn(t, watch) }
+        "/compress" => if a.compress(watch) { "Summarized: about ${thousands(a.used_tokens())} tokens now." } else { "Nothing was summarized." }
+        "/sessions" => { let ids = list_sessions(a.home); std.text.join(["${ids[i]}  ${title_of(a.home, ids[i], load_session(a.home, ids[i]) ?? [])}" for i in 0..std.num.min(ids.len(), 10)], "\n") }
+        "/resume" if !rest.is_empty() => { a.resume(session_of(a.home, rest)?)?; "Going on with: ${title_of(a.home, a.id, a.msgs)}" }
+        "/footer" => { let on = !a.cfg.footer; change_config(a.home) { mut c => c.footer = on }?; a.cfg.footer = on; if on { "Answers end with the model and the size of the chat." } else { "No more line under the answers." } }
+        name => {
+            let skill = name[1..].clone()
+            if skill_dir(a.home, skill).is_empty() { return "Write what hermes should do. /help lists what works here; the other commands only work on the PC." }
+            note_skill(a.home, skill, false)
+            a.phone_turn("Use the skill '$skill' below.${if rest.is_empty() { "" } else { " Request: $rest" }}\n\n${view_skill(a.home, skill, "")?}", watch)
+        }
+    }
+}
+
+fn Agent.phone_turn(mut a: Agent, text: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    if a.turn(text, watch) { "${a.msgs[a.msgs.len() - 1].content}${if a.cfg.footer { "\n\n${a.cfg.model}, ${a.used_tokens() * 100 / std.num.max(a.cfg.context_tokens, 1)}% full" } else { "" }}" }
+    else if a.stop { "Stopped on the PC." }
+    else if a.msgs.len() > 0 && a.msgs[a.msgs.len() - 1].role != "user" { "Stopped." }
+    else { "That failed. The window on your PC says why." }
+}
+
+/// A file that came in, as a message for the model. A voice note is written down first.
+fn Agent.phone_file(mut a: Agent, item: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let parts = std.text.splitn(item[FILE_MARK.len()..].clone(), "\n", 2)
+    let path = parts[0].clone()
+    if path.ends_with("voice.ogg") && a.cfg.voice_model is .Some(_) { return a.listen(path, watch)? }
+    // The user handed it over, so reading it needs no question.
+    a.given.push(path.clone())
+    a.grants.reads.push(path_parent(path))
+    let bytes: Vec<u8> = try { std.sys.Fs.read_regular_bounded(path, MAX_IMAGE)?.view_of().to_vec() } catch { _ => [] }
+    "${if parts[1].is_empty() { "The user sent a file." } else { parts[1].clone() }}\n\n[sent along, saved as $path${if image_type(bytes).is_empty() { "" } else { "; it's a picture, so look at it with vision_analyze" }}]"
+}
+
+/// Sends an answer. A line `MEDIA:PATH` in it stands for a file.
+fn Agent.phone_send(mut a: Agent, g: Gateway, reply: str, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let (words, files): (Vec<str>, Vec<str>) = ([], [])
+    for l in reply.split("\n") { if l.trim().starts_with("MEDIA:") { files.push(l.trim()[6..].trim().trim_matches("\"`")) } else { words.push(l.clone()) } }
+    let text = std.text.join(words, "\n").trim()
+    if !text.is_empty() { g.send(text, watch)? }
+    for f in files {
+        let path = full_path(f, a.cwd)
+        try { a.check_read(path, watch)?; g.send_file(path, watch)? } catch { Failed { msg } => g.send("couldn't send $path: $msg", watch)? }
+    }
+}
+
+/// Answers messages until Ctrl+C.
+pub fn Agent.serve(mut a: Agent, g: Gateway, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    // What piled up while nobody listened is dropped: it may be long out of date.
+    let p = Phone { g: g.clone(), queue: [] }
+    p.poll(a.home, 0, watch)?
+    p.queue = []
+    a.phone = .Some(p)
+    if g.kind == "Telegram" || g.kind == "Discord bot" { a.system.push("\n\nThis chat is held in ${g.kind}. To send the user a file, write a line of its own: MEDIA: and the file's full path.") }
+    a.ui.tell("${a.ui.red("hermes")} ${a.ui.dim("answers in your ${clean(g.kind)} chat, in ${clean(a.cwd)}. Ctrl+C ends it")}\n")
+    g.send("hermes is listening. It works in ${a.cwd} on your PC. /help says what you can do here.", watch)?
+    let broken = false
+    while true {
+        let .Some(p) = a.phone.clone() else { return }
+        if p.queue.is_empty() {
+            try { p.poll(a.home, 25, watch)?; broken = false } catch { Failed { msg } => {
+                if msg.starts_with("interrupted") { say("\n"); return }
+                if !broken { say_error(a.ui, "$msg. Trying again until it works") }
+                broken = true
+                if !wait_seconds(10, watch) { return }
+            } }
+            a.phone = .Some(p)
+            continue
+        }
+        let text = p.queue[0].clone()
+        p.queue = [p.queue[i].clone() for i in 1..p.queue.len()]
+        a.phone = .Some(p)
+        a.heard_at = std.sys.Clock.now()
+        a.ui.tell("\n${a.ui.red("❯")} ${clean(text)}\n")
+        let why = paused_why(a.home)
+        let reply = try {
+            if !text.starts_with("/") && !why.is_empty() { "hermes is paused: $why. On the PC: hermes pause off" }
+            else if text.starts_with("/") { a.phone_command(text, watch)? }
+            else if text.starts_with(FILE_MARK) { a.phone_turn(a.phone_file(text, watch)?, watch) }
+            else { a.phone_turn(text, watch) }
+        } catch { Failed { msg } => { log_error(a.home, msg); say_error(a.ui, msg); "That didn't work: $msg" } }
+        try { a.phone_send(g, reply, watch)? } catch { Failed { msg } => say_error(a.ui, "couldn't send the reply: $msg") }
+    }
+}

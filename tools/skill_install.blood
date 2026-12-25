@@ -1,0 +1,176 @@
+/// `hermes skills`: adds skills from those that come with hermes, from a folder, or from GitHub.
+namespace hermes
+
+const MAX_SKILL_FILES: u64 = 500
+const MAX_SKILL_BYTES: u64 = 20_000_000
+
+/// The ones next to hermes.exe, in `skills` or `optional-skills`. They count only once installed, so the model isn't
+/// told of dozens nobody uses. Those made for other systems are left out.
+fn shipped_skills(folder: str) -> Vec<Skill> needs { ConsoleInput, std.sys.Fs } {
+    let out: Vec<Skill> = []
+    let exe = try { own_exe()? } catch { Failed { .. } => return out }
+    collect_skills(path_join(path_parent(exe), folder), "", 0, mut out)
+    [s.clone() for s in out if runs_here(read_if_exists(path_join(s.dir, "SKILL.md")) ?? "")]
+}
+
+/// Whether a skill's header leaves Windows out.
+pub fn runs_here(text: str) -> bool { let on = std.text.ascii_lower_str(front_field(text, "platforms")); on.is_empty() || on.contains("windows") }
+
+pub fn skills_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let have = find_skills(home)
+    if w.is_empty() || w.len() == 1 && w[0] == "list" {
+        for s in have { ui.tell("${clean(s.name)}  ${ui.dim(clean(s.description))}\n") }
+        let more = [s.clone() for s in shipped_skills("skills") if skill_dir(home, s.name).is_empty()]
+        if !more.is_empty() { ui.tell("${ui.red("not installed")} ${ui.dim("add with: hermes skills install NAME, or all")}\n") }
+        for s in more { ui.tell("${s.name}  ${ui.dim(s.description)}\n") }
+        ui.tell("${ui.dim("${shipped_skills("optional-skills").len()} more for special purposes: hermes skills browse [WORD]")}\n")
+        return
+    }
+    if w[0] == "browse" || w[0] == "search" {
+        let word = if w.len() > 1 { std.text.ascii_lower_str(w[1]) } else { "" }
+        for s in shipped_skills("optional-skills") { if std.text.ascii_lower_str("${s.category} ${s.name} ${s.description}").contains(word) { ui.tell("${s.name}  ${ui.dim("${s.category}: ${s.description}")}\n") } }
+        ui.tell("${ui.dim("add with: hermes skills install NAME")}\n")
+        return
+    }
+    if w.len() != 2 || (w[0] != "install" && w[0] != "remove") { fail Failed { msg: "use hermes skills, hermes skills browse [WORD], hermes skills install NAME, all, FOLDER or OWNER/REPO/FOLDER, or hermes skills remove NAME" } }
+    if w[0] == "remove" {
+        let dir = skill_dir(home, w[1])
+        if dir.is_empty() { fail Failed { msg: "there's no skill '${w[1]}'" } }
+        yes_or_fail(ui, "delete $dir and everything in it?", watch)?
+        try { std.sys.Fs.remove_tree(dir)? } catch { e => fail Failed { msg: io_text(e) } }
+        ui.tell("${ui.dim("removed ${w[1]}")}\n")
+        return
+    }
+    let done: u64 = 0
+    let all = shipped_skills("skills")
+    if w[1] != "all" { for s in shipped_skills("optional-skills") { all.push(s.clone()) } }
+    for s in all {
+        if (w[1] != "all" && w[1] != s.name) || !skill_dir(home, s.name).is_empty() { continue }
+        copy_skill(s.dir, path_join(path_join(skills_dir(home), s.category), s.name))?
+        ui.tell("${ui.dim("installed ${s.name}")}\n")
+        done += 1
+    }
+    if done > 0 { return }
+    if w[1] == "all" { ui.tell("${ui.dim("all of them are installed")}\n"); return }
+    if !skill_dir(home, w[1]).is_empty() { fail Failed { msg: "'${w[1]}' is installed already" } }
+    let local = full_path(w[1], cwd)
+    if std.sys.Fs.exists(path_join(local, "SKILL.md")) ?? false { add_skill(ui, home, local, "", watch)?; return }
+    let (url, branch, folder) = github_place(w[1])?
+    let temp = path_join(home, "skill-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}")
+    let r = try fetch_skill(ui, home, url, branch, folder, temp, watch)
+    drop_clone(temp, watch)
+    r?
+}
+
+/// Git's own files are read-only, which Windows won't delete as they are.
+fn drop_clone(temp: str, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let _ = powershell("if (Test-Path -LiteralPath $$env:HERMES_FILE) { Remove-Item -LiteralPath $$env:HERMES_FILE -Recurse -Force }", ["HERMES_FILE=$temp"], "", 60, watch) ?? ""
+}
+
+/// What `text` names on GitHub: the repository's address, a branch or "", and the folder in it.
+pub fn github_place(text: str) -> (str, str, str) fails { Failed } {
+    let parts = text.replace("https://github.com/", "").trim_matches("/").split("/")
+    let bad = parts.len() < 2 || text.contains("://") && !text.starts_with("https://github.com/")
+    for p in parts {
+        let plain = std.text.skip_bytes(p, 0) { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' }
+        if p.is_empty() || p.starts_with("-") || p.starts_with(".") || plain != p.len() { bad = true }
+    }
+    if bad { fail Failed { msg: "'$text' is no skill that comes with hermes, no folder with a SKILL.md and no place on GitHub such as OWNER/REPO/FOLDER" } }
+    let tree = parts.len() > 3 && (parts[2] == "tree" || parts[2] == "blob")
+    let from: u64 = if tree { 4 } else { 2 }
+    let folder = [parts[i].clone() for i in from..parts.len() if parts[i] != "SKILL.md"]
+    let repo = if parts[1].ends_with(".git") { parts[1][0..parts[1].len() - 4].clone() } else { parts[1].clone() }
+    ("https://github.com/${parts[0]}/$repo.git", if tree { parts[3].clone() } else { "" }, std.text.join(folder, "/"))
+}
+
+fn fetch_skill(ui: Ui, home: str, url: str, branch: str, folder: str, temp: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let dir = clone_folder(ui, url, branch, folder, temp, watch)?
+    if !(std.sys.Fs.exists(path_join(dir, "SKILL.md")) ?? false) { fail Failed { msg: "there's no SKILL.md in ${if folder.is_empty() { url } else { "$folder of $url" }}" } }
+    add_skill(ui, home, dir, "$url $folder", watch)?
+}
+
+/// Fetches one folder of a repository into `temp`. Returns its path there.
+fn clone_folder(ui: Ui, url: str, branch: str, folder: str, temp: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    ui.tell("${ui.dim("fetching $url")}\n")
+    let clone: Vec<str> = ["-c", "core.symlinks=false", "clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse"]
+    if !branch.is_empty() { clone.push("--branch"); clone.push(branch.clone()) }
+    for x in ["--", url.clone(), temp.clone()] { clone.push(x.clone()) }
+    run_git(clone, watch)?
+    if !folder.is_empty() { run_git(["-C", temp.clone(), "sparse-checkout", "set", "--", folder.clone()], watch)? }
+    else { run_git(["-C", temp.clone(), "sparse-checkout", "disable"], watch)? }
+    path_clean(path_join(temp, folder))
+}
+
+fn run_git(args: Vec<str>, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars()]
+    env.push("GIT_TERMINAL_PROMPT=0")
+    cmd.env = .Some(env)
+    let _ = output_of(cmd, "", 180, watch)?
+}
+
+/// Installs a stranger's skill, after showing what is in it.
+fn add_skill(ui: Ui, home: str, dir: str, origin: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let text = read_text_file(path_join(dir, "SKILL.md"))?
+    check_skill_text(text)?
+    let name = path_relative(path_parent(dir), dir)
+    if !valid_skill_name(name) || dir.contains("\\skill-") && name.starts_with("skill-") { name = front_field(text, "name") }
+    if !valid_skill_name(name) { fail Failed { msg: "'$name' isn't a skill name (lowercase letters, digits, - and _)" } }
+    if !skill_dir(home, name).is_empty() { fail Failed { msg: "a skill '$name' is installed already. Remove it first: hermes skills remove $name" } }
+    let files = skill_files(dir)?
+    ui.tell("${ui.white(name)}  ${reveal(one_line(front_field(text, "description"), 300))}\n${ui.dim("from ${reveal(if origin.is_empty() { dir } else { origin })}")}\n")
+    for f in files { ui.tell("  ${reveal(f)}\n") }
+    for f in files {
+        let t = read_if_exists(path_join(dir, f)) ?? ""
+        if is_threat(t) || looks_like_injection(t) { ui.tell("${ui.red("careful:")} ${reveal(f)} has hidden characters or text that tries to override hermes's instructions\n") }
+    }
+    yes_or_fail(ui, "A skill tells the model what to do, and may bring programs. Install it?", watch)?
+    copy_skill(dir, path_join(skills_dir(home), name))?
+    ui.tell("${ui.dim("installed $name")}\n")
+}
+
+fn yes_or_fail(ui: Ui, question: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if !std.sys.Stdio.is_tty(0) || !is_seen() { fail Failed { msg: "this needs a yes, and nobody can be asked here. Run it in a terminal" } }
+    let input = Input { buf: std.bytes.Bytes.new() }
+    let answer = read_answer(ui, mut input, ui.margin("${reveal(question)} ${ui.dim("[y/N]")} "), watch)? ?? "n"
+    if answer != "y" && answer != "yes" { fail Failed { msg: "nothing changed" } }
+}
+
+/// Every file of a skill, relative to its folder. Links and hidden files are left out.
+fn skill_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [""]
+    let bytes: u64 = 0
+    while todo.len() > 0 {
+        let at = todo[todo.len() - 1].clone()
+        todo.truncate(todo.len() - 1)
+        for e in try { std.sys.Fs.list(path_join(dir, at))? } catch { x => fail Failed { msg: io_text(x) } } {
+            if e.name.starts_with(".") { continue }
+            let rel = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+            if e.kind is .Dir { todo.push(rel); continue }
+            if !(e.kind is .File) { continue }
+            if (try std.sys.Fs.stat(path_join(dir, rel))) is .Ok(s) { bytes += s.len }
+            out.push(rel)
+            if out.len() > MAX_SKILL_FILES || bytes > MAX_SKILL_BYTES { fail Failed { msg: "that's no skill: over $MAX_SKILL_FILES files or 20 MB" } }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Copies into a hidden folder first, so a copy that breaks off never counts as a skill.
+fn copy_skill(from: str, to: str) needs { std.sys.Random, std.sys.Fs } fails { Failed } {
+    let part = path_join(path_parent(to), ".part-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}")
+    try {
+        for f in skill_files(from)? {
+            let bytes = try { std.sys.Fs.read_regular_bounded(path_join(from, f), MAX_SKILL_BYTES)? } catch { e => fail Failed { msg: io_text(e) } }
+            save_bytes(path_join(part, f), bytes.view_of().to_vec())?
+        }
+        try { std.sys.Fs.rename(part, to)? } catch { e => fail Failed { msg: io_text(e) } }
+    } catch { Failed { msg } => { std.sys.Fs.remove_tree(part) ?? (); fail Failed { msg } } }
+}

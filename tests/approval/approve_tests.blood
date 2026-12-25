@@ -1,0 +1,26 @@
+namespace hermes
+
+test "only commands that look run without asking" {
+    for c in ["pwd", "ls", "dir C:\\x", "git status", "git log --oneline -n 5", "git diff --stat HEAD~2", "git branch", "ls -Force src", "git diff main..dev src/a.txt"] { assert is_read_only(c) }
+    for c in ["", "rm x", "ls; rm x", "ls | rm", "ls\nrm x", "ls $(rm x)", "ls > x", "git diff --output=x", "git diff --outp x", "git -c a=b status", "git branch -D x",
+        "git log --ext-diff", "git push", "pwd x", "ls \\\\evil\\x", "ls //evil/x", "ls `rm`", "ls & rm", "git diff –output x", "cat x", "git", "ls env:", "ls HKCU:", "ls -Path:env:", "ls Microsoft.PowerShell.Core\\Environment::", "git diff C:\\a C:\\b", "git diff ../a b", "git diff /a b", "git show .env", "git diff x .ssh/id_rsa"] { assert !is_read_only(c) }
+}
+
+test "secret files are known by name" {
+    for n in [".env", "a/.env.local", "C:\\u\\.ssh\\id_rsa", "x.pem", ".aws/credentials", ".npmrc", "api_key.txt", ".ENV", ".env::$$DATA"] { assert is_secret_name(n) }
+    for n in ["env.md", ".env.example", "keys.blood", "readme", "monkey.txt"] { assert !is_secret_name(n) }
+}
+
+test "reads and writes outside the working folder need a yes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/u/me/proj/.git")?
+        std.sys.Fs.make_dir_all("/data/skills/a")?
+        std.sys.Env.Test.set("USERPROFILE", "/u/me")
+        assert !read_needs_ok("/u/me/proj/a.txt", "/u/me/proj", "/data") && !read_needs_ok("/u/me/proj", "/u/me/proj", "/data")
+        assert !read_needs_ok("/data/skills/a/SKILL.md", "/u/me/proj", "/data")
+        for p in ["/u/me/other", "/u/me/proj/.env", "/data/config.json", "/u/me/proj/../x", "//srv/x"] { assert read_needs_ok(p, "/u/me/proj", "/data") }
+        assert !write_needs_ok("/u/me/proj/a.txt", "/u/me/proj", "/data")
+        assert write_needs_ok("/u/me/proj/.git/config", "/u/me/proj", "/data")
+        for cwd in ["/u/me", "/u"] { assert write_needs_ok("/u/me/a.txt", cwd, "/data") && read_needs_ok("/u/me/a.txt", cwd, "/data") }
+    }
+}

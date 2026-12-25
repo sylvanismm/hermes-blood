@@ -1,0 +1,28 @@
+namespace hermes
+
+test "sessions append, load past a torn line, and search" {
+    provide { std.sys.MemFs } {
+        let msgs: Vec<Msg> = [Msg.text("user", "Fix the parser"), Msg.text("assistant", "Parser fixed")]
+        append_messages("/h", "s1", msgs, 0)?
+        append_messages("/h", "s1", [Msg.text("user", "a"), Msg.text("user", "b"), Msg.text("user", "thanks")], 2)?
+        let raw = std.sys.Fs.read_text(session_path("/h", "s1"))?
+        std.sys.write_text(session_path("/h", "s1"), "$raw{\"role\":\"us")?
+        let back = load_session("/h", "s1")?
+        assert back.len() == 3 && back[2].content == "thanks"
+        assert search_sessions("/h", "PARSER fix", "", 5)?.contains("[s1] Fix the parser")
+        assert search_sessions("/h", "absent", "", 5)? == "No matching sessions."
+        assert (try load_session("/h", "../config")) is .Err(_)
+    }
+}
+
+test "a torn or damaged session line costs only itself" {
+    provide { std.sys.MemFs } {
+        append_messages("/h", "t", [Msg.text("user", "one")], 0)?
+        let bytes = std.sys.Fs.read(session_path("/h", "t"))?
+        for b in b"{\"role\":\"user\",\"content\":\"\xe4\xbd" { bytes.push(b) }
+        std.sys.Fs.write(session_path("/h", "t"), bytes)?
+        append_messages("/h", "t", [Msg.text("user", "two")], 0)?
+        let back = load_session("/h", "t")?
+        assert back.len() == 2 && back[1].content == "two"
+    }
+}

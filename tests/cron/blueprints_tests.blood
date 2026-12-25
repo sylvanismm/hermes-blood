@@ -1,0 +1,13 @@
+namespace hermes
+
+test "ready-made jobs can all be filled in" {
+    provide { std.sys.Host } {
+        let all = blueprints()
+        assert all.len() == 16
+        for b in all {
+            let (when, task) = b.fill([])?
+            assert !when.contains("{") && !task.trim().is_empty() && (try parse_schedule(when, 1_700_000_000)) is .Ok(_)
+            assert (try b.fill(["nothing=1"])) is .Err(_)
+        }
+    }
+}

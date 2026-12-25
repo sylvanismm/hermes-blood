@@ -1,0 +1,11 @@
+namespace hermes
+
+test "windows are picked by name or number, never a console" {
+    let l: Vec<DeskWindow> = [DeskWindow { id: 1, app: "notepad", title: "a.txt - Notepad" }, DeskWindow { id: 2, app: "chrome", title: "Mail" }, DeskWindow { id: 3, app: "chrome", title: "News" }]
+    assert pick_window(l, 0, "Notepad")?.id == 1 && pick_window(l, 3, "")?.title == "News" && pick_window(l, 0, "news")?.id == 3
+    let bads: Vec<(str, i64)> = [("chrome", 0), ("", 0), ("nope", 0), ("", 9)]
+    for bad in bads { assert (try pick_window(l, bad.1, bad.0)) is .Err(_) }
+    assert is_console("WindowsTerminal") && is_console("cmd") && !is_console("notepad")
+    let t = desk_text(DeskView { title: "T", width: 10, height: 20, things: [DeskThing { kind: "Button", name: "Save", id: "1" }, DeskThing { kind: "Text", name: "hello", id: "2" }, DeskThing { kind: "Edit", name: "Name", value: "Kim", id: "3", x: 4, y: 5 }] })
+    assert t == "T (10x20)\n[1] Button \"Save\" at 0,0\nhello\n[3] Edit \"Name\" = Kim at 4,5"
+}

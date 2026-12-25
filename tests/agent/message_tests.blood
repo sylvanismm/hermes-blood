@@ -1,0 +1,20 @@
+namespace hermes
+
+test "messages survive a round trip, and plain ones stay small" {
+    let m = Msg { role: "assistant", content: "", tool_calls: [Call { id: "a", function: CallFn { name: "f", arguments: "{}" } }] }
+    assert std.json.decode<Msg>(std.json.encode(m))? == m
+    let deep = Msg { role: "assistant", tool_calls: [Call { id: "a", function: CallFn { name: "f" }, extra_content: "{\"google\":{\"sig\":\"x\"}}" }], reasoning_content: "why", reasoning_details: "[{\"type\":\"t\"}]" }
+    assert std.json.decode<Msg>(std.json.encode(deep))? == deep
+    assert std.json.encode(Msg.text("user", "hi")) == "{\"role\":\"user\",\"content\":\"hi\"}"
+}
+
+test "a kept tail never starts on a tool result" {
+    let call = Msg { role: "assistant", content: "", tool_calls: [Call { id: "c", function: CallFn { name: "f" } }] }
+    let msgs: Vec<Msg> = [Msg.text("user", "q"), call.clone(), Msg.tool("c", "a long result, longer than the allowance"), Msg.text("assistant", "ok")]
+    assert tail_start(msgs, 1) == 3
+    assert tail_start(msgs, 20) != 2
+    assert tail_start(msgs, 100000) == 0
+    assert tail_start([msgs[0].clone(), msgs[1].clone(), msgs[2].clone()], 1) == 1
+    assert repair(msgs).len() == 4
+    assert repair([msgs[0].clone(), msgs[1].clone()]).len() == 1
+}

@@ -1,0 +1,26 @@
+namespace hermes
+
+test "the Responses API: requests, replies and what goes back" {
+    assert speaks_responses("https://api.openai.com/v1") && speaks_responses("https://h/v1/responses/") && !speaks_responses("https://openrouter.ai/api/v1") && !speaks_responses("https://h/api.openai.com/v1")
+    assert curl_config("https://h/v1/responses", "", "{}").contains("https://h/v1/responses\"") && curl_config("https://api.x.ai/v1", "", "{}").contains("/v1/responses\"") && api_root("https://h/v1/") == "https://h/v1"
+    let r = Reply.new()
+    for l in ["event: response.created", "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}", "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"zz+/=\"}}", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"h\u{e9} \"}",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"h\u{e9} \",\"annotations\":[]}]}}", "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}}",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":77}}}"] { let _ = r.feed(l) }
+    assert r.content == "h\u{e9} " && r.finish == "tool_calls" && r.tokens == 77 && r.calls.len() == 1 && r.calls[0].id == "c1" && r.failure.is_empty()
+    let back = r.claude_blocks()
+    assert back == "[{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"zz+/=\"},{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"h\u{e9} \"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}]"
+    let cfg = Config { base_url: "https://api.openai.com/v1", model: "gpt-9", reasoning: "high" }
+    let msgs: Vec<Msg> = [Msg.text("user", "q"), Msg { role: "assistant", content: r.content.clone(), tool_calls: r.calls.clone(), blocks: back, by: writer_id(cfg) }, Msg.tool("c1", "out")]
+    let v = std.json.Value.parse(ask_body(cfg, "sys", msgs, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]"))?
+    assert dig(v, ["input"]).len() == 5 && field(v, "instructions") == "sys" && field(dig(v, ["reasoning"]), "effort") == "high" && field(dig(v, ["tools"]).at(0) ?? .Null, "name") == "f" && dig(v, ["store"]).encode() == "false"
+    // Another model gets the text and the call, but not the sealed reasoning.
+    cfg.model = "gpt-4o"
+    let other = ask_body(cfg, "sys", msgs, "")
+    assert !other.contains("zz+/=") && !other.contains("encrypted_content") && dig(std.json.Value.parse(other)?, ["input"]).len() == 4
+    let failing: Vec<(str, u64)> = [("data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}", 429), ("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"slow down\"}}}", 500)]
+    for (line, code) in failing {
+        let bad = Reply.new(); let _ = bad.feed(line)
+        assert bad.failure == "slow down" && bad.code == code
+    }
+}

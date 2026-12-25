@@ -1,0 +1,155 @@
+/// Talks to a model's server through Windows' curl.exe, which brings audited TLS.
+/// The key and the chat go in on curl's stdin, so they never show on a command line.
+namespace hermes
+
+pub enum Outcome { Done, Interrupted, Broken { msg: str } }
+
+/// A value inside double quotes in a curl config file.
+fn curl_quote(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+pub fn curl_config(base_url: str, key: str, body: str) -> str {
+    let url = if is_claude_api(base_url) { claude_url(base_url, "messages") } else { "${api_root(base_url)}/${if speaks_responses(base_url) { "responses" } else { "chat/completions" }}" }
+    "${curl_lines(url, base_url, key)}data-raw = \"${curl_quote(body)}\"\n"
+}
+
+/// A request to `url`, which must be on `base_url`'s server: the key goes with it.
+pub fn curl_lines(url: str, base_url: str, key: str) -> str {
+    let claude = is_claude_api(base_url)
+    // MiniMax copies Anthropic's API but not its key header.
+    let name = if claude && !host_of(base_url).starts_with("api.minimax") { "x-api-key: " } else { "Authorization: Bearer " }
+    let auth = if key.is_empty() { "" } else { "header = \"$name${curl_quote(key)}\"\n" }
+    if claude { auth.push("header = \"anthropic-version: 2026-10-21\"\n") }
+    "url = \"${curl_quote(url)}\"\ngloboff\nproto = \"=http,https\"\nconnect-timeout = 20\nspeed-limit = 1\nspeed-time = 600\nheader = \"Content-Type: application/json\"\n${auth}write-out = \"\\n:status %{http_code} %header{retry-after}\\n\"\n"
+}
+
+pub fn request_body(model: str, system: str, msgs: Vec<Msg>, tools: str) -> str {
+    let out: str = "{\"model\":${std.json.encode(model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+    if !tools.is_empty() { out.push("\"tools\":$tools,") }
+    out.push("\"messages\":[${std.json.encode(Msg.text("system", system))}")
+    for m in msgs { out.push(",${std.json.encode(m)}") }
+    out.push("]}")
+    out
+}
+
+const RETRIES: u64 = 3
+/// Longest wait a server can ask for before giving up is the better answer.
+const MAX_WAIT_S: u64 = 60
+
+/// Failures that often pass on their own: busy or restarting servers and rate limits.
+pub fn is_passing_status(code: u64) -> bool {
+    code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || code == 529
+}
+
+/// Whether an error is about money. Some servers send these as a rate limit, which waiting won't cure.
+pub fn is_no_credit(text: str) -> bool {
+    let t = std.text.ascii_lower_str(text)
+    ["insufficient_quota", "insufficient credits", "insufficient balance", "credit balance", "exceeded your current quota", "payment required", "enforced_spend_limit_reached"].any({ p => t.contains(p) })
+}
+
+/// The same for curl's exit codes: name lookup, connecting, timeouts and dropped connections.
+/// Certificate errors aren't here, since trying again can't make them safe.
+fn is_passing_curl(code: u64) -> bool {
+    code == 6 || code == 7 || code == 16 || code == 18 || code == 28 || code == 35 || code == 52 || code == 55 || code == 56 || code == 92
+}
+
+/// Waits, or returns false as soon as Ctrl+C arrives.
+fn wait_seconds(s: u64, watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, std.sys.Clock } {
+    for _ in 0..s * 20 { if !wait_tick(watch) { return false } }
+    true
+}
+
+/// The same for a twentieth of a second.
+pub fn wait_tick(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, std.sys.Clock } {
+    if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { return false }
+    std.sys.Clock.sleep(std.time.millis(50))
+    true
+}
+
+/// A moment of a wait in a chat, with the screen kept alive. False when the user wants it over; then `a.stop` is set.
+/// `Live.wipe` has to follow the wait.
+pub fn Agent.pause(mut a: Agent, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+    if a.live.tick(watch) || !wait_tick(watch) { a.stop = true }
+    !a.stop
+}
+
+/// Asks the model, streaming the answer into `r` and printing the text as it comes if `show`.
+/// Tries again after a passing failure, but not once text is on screen: it would appear twice.
+pub fn ask_model(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, mut r: Reply) -> Outcome
+    needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let delay: u64 = 1
+    for attempt in 0..RETRIES + 1 {
+        r = Reply.new()
+        let passing = false
+        let asked: u64 = 0
+        let end = send_once(cfg, key, body, watch, mut live, show, mut r, mut passing, mut asked)
+        let .Broken { msg } = end else { return end }
+        if !passing || attempt == RETRIES || (show && !r.content.is_empty()) { return .Broken { msg: msg.clone() } }
+        if asked > MAX_WAIT_S { return .Broken { msg: "$msg (the server asks to wait $asked seconds)" } }
+        let wait = std.num.max(delay, asked)
+        live.tell(live.ui.margin("${live.ui.dim("${clean(msg)}; trying again in ${wait}s (${attempt + 1} of $RETRIES)")}\n"))
+        for _ in 0..wait * 20 { if live.tick(watch) || !wait_tick(watch) { live.wipe(); return .Interrupted } }
+        live.wipe()
+        delay *= 2
+    }
+    .Interrupted
+}
+
+/// One request. On failure, `passing` says whether trying again may help, and `asked` how many seconds
+/// the server wants first.
+fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, mut r: Reply, mut passing: bool, mut asked: u64) -> Outcome
+    needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let why = check_url(cfg.base_url, key)
+    if !why.is_empty() { return .Broken { msg: why } }
+    let cmd = std.sys.command(system32("curl.exe"))
+    // -q ignores the user's .curlrc. Redirects stay off: they could carry the key to another host.
+    cmd.args = ["-q", "-sS", "-N", "-K", "-"]
+    let line = std.bytes.Bytes.new()
+    let status: u64 = 0
+    let screen = Screen.new(show)
+    let begun = std.sys.Clock.now()
+    live.think()
+    let end = try {
+        run_watched(cmd, curl_config(cfg.base_url, key, body), 3600, watch) { bytes =>
+            for i in 0..bytes.len {
+                if bytes[i] != '\n' { line.push_byte(bytes[i]); continue }
+                let text = std.text.from_utf8_lossy(line)
+                line.clear()
+                if text.starts_with(":status ") {
+                    let parts = std.text.split_whitespace(text[8..])
+                    status = std.text.parse_u64(parts.get(0) ?? "") ?? 0
+                    asked = std.text.parse_u64(parts.get(1) ?? "") ?? 0
+                } else {
+                    let added = r.feed(text)
+                    screen.think(mut live, r.reasoning)
+                    screen.text(mut live, added)
+                }
+            }
+            live.tick(watch)
+        }?
+    } catch { e => { screen.finish(mut live); return .Broken { msg: "couldn't run curl.exe: ${io_text(e)}" } } }
+    screen.finish(mut live)
+    match end {
+        .Interrupted => return .Interrupted
+        .TimedOut => return .Broken { msg: "the server took over an hour" }
+        .Exited { ok, code } => {
+            passing = is_passing_curl(code)
+            if !ok { return .Broken { msg: "couldn't reach ${cfg.base_url}: ${one_line(r.other, 300)}" } }
+        }
+    }
+    passing = is_passing_status(if status >= 400 { status } else { r.code }) && !is_no_credit("${r.failure}${r.other}")
+    if status >= 400 {
+        let hint = if status == 401 || status == 403 { " (check your key with: hermes setup)" } else { "" }
+        let body_text = if r.failure.is_empty() { error_text(r.other) } else { r.failure.clone() }
+        return .Broken { msg: "HTTP $status: $body_text$hint" }
+    }
+    if !r.failure.is_empty() { return .Broken { msg: r.failure.clone() } }
+    if r.finish.is_empty() {
+        passing = r.other.is_empty()
+        let more = if r.other.is_empty() { "" } else { " (HTTP $status: ${error_text(r.other)})" }
+        return .Broken { msg: "the reply ended early$more" }
+    }
+    live.count(if r.out > 0 { r.out } else { r.content.len() / 4 }, std.sys.Clock.now() - begun)
+    .Done
+}

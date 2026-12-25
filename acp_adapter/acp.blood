@@ -1,0 +1,193 @@
+/// `hermes acp`: an editor such as Zed starts hermes and talks to it over standard input and output, with the Agent
+/// Client Protocol: one JSON-RPC message to a line. What hermes prints for people goes to standard error meanwhile.
+namespace hermes
+
+pub struct Editor {
+    /// The real standard output.
+    out: u64
+    session: str = ""
+    next_id: u64 = 0
+    /// How many tools ran, which makes their names in the protocol.
+    calls: u64 = 0
+    /// Lines that came while something else was waited for.
+    inbox: Vec<str> = []
+    /// The folders of sessions that have no message yet.
+    folders: Map<str, str>
+}
+
+fn Editor.write(e: Editor, line: str) needs { ConsoleInput } {
+    let done: u32 = 0
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.bytes.of_str("$line\n"))
+    let from: u64 = 0
+    // A pipe may take less than all of it.
+    while from < bytes.len() { if ConsoleInput.write_file(e.out, bytes.view_of()[from..], mut done, 0) == 0 || done == 0 { return }; from += done.to_u64() }
+}
+
+fn Editor.update(e: Editor, body: str) needs { ConsoleInput } {
+    e.write("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(e.session)},\"update\":{$body}}}")
+}
+
+fn say_chunk(kind: str, text: str) -> str { "\"sessionUpdate\":\"$kind\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
+
+/// What a tool does, in the protocol's words.
+pub fn tool_kind(name: str) -> str {
+    match name {
+        "read_file" | "skill_view" | "skills_list" | "vision_analyze" => "read"
+        "write_file" | "patch" => "edit"
+        "search_files" | "session_search" | "web_search" | "x_search" => "search"
+        "terminal" | "execute_code" | "process_manage" => "execute"
+        "web_extract" | "browser" => "fetch"
+        _ => "other"
+    }
+}
+
+/// Tells the editor that a tool starts. Gives its number.
+fn Agent.tool_starts(mut a: Agent, name: str, raw: str) -> str needs { ConsoleInput } {
+    let .Some(e) = a.editor.clone() else { return "" }
+    e.calls += 1
+    let id = "call-${e.calls}"
+    e.update("\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":${std.json.encode("${tool_word(name).0} ${tool_word(name).1} ${one_line(raw, 120)}")},\"kind\":\"${tool_kind(name)}\",\"status\":\"in_progress\",\"rawInput\":${if is_json_object(raw) { raw.clone() } else { "{}" }}")
+    a.editor = .Some(e)
+    id
+}
+
+fn Agent.tool_ends(a: Agent, id: str, out: str) needs { ConsoleInput } {
+    let .Some(e) = a.editor.clone() else { return }
+    e.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"${if out.starts_with("error: ") { "failed" } else { "completed" }}\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(squeeze(clean(out), 20000))}}}]")
+}
+
+/// Asks through the editor, which shows its own buttons.
+fn Agent.ask_editor(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let .Some(e) = a.editor.clone() else { fail Failed { msg: "no editor" } }
+    e.next_id += 1
+    let id = "hermes-${e.next_id}"
+    let options: Vec<str> = ["{\"optionId\":\"once\",\"name\":\"Allow\",\"kind\":\"allow_once\"}"]
+    if !always.is_empty() { options.push("{\"optionId\":\"always\",\"name\":${std.json.encode("Always this session: ${reveal(one_line(always, 100))}")},\"kind\":\"allow_always\"}") }
+    if !forever.is_empty() { options.push("{\"optionId\":\"save\",\"name\":${std.json.encode("Always: ${reveal(one_line(forever, 100))}")},\"kind\":\"allow_always\"}") }
+    options.push("{\"optionId\":\"no\",\"name\":\"Reject\",\"kind\":\"reject_once\"}")
+    e.write("{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${std.json.encode(e.session)},\"toolCall\":{\"toolCallId\":\"call-${e.calls}\",\"title\":${std.json.encode(one_line(what, 100))},\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(reveal(what))}}}]},\"options\":[${std.text.join(options, ",")}]}}")
+    let picked = ""
+    while picked.is_empty() {
+        let .Text { s } = a.input.line(watch) else { a.stop = true; a.editor = .Some(e); fail Failed { msg: "interrupted by the user. Not done." } }
+        let v = std.json.Value.parse(s) ?? .Null
+        if field(v, "id") == id { picked = field(dig(v, ["result", "outcome"]), "optionId"); if picked.is_empty() { picked = "cancelled" } }
+        else if field(v, "method") == "session/cancel" { picked = "cancelled" }
+        else { e.inbox.push(s) }
+    }
+    a.editor = .Some(e)
+    match picked {
+        "once" => .Once
+        "always" => .Session
+        "save" => .Saved
+        "cancelled" => { a.stop = true; fail Failed { msg: "interrupted by the user. Not done." } }
+        _ => fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." }
+    }
+}
+
+/// Between two steps: whether the editor wants the answer to end.
+// shortcut: a cancel waits for the step that runs; ending it at once needs a second thread that reads.
+fn Agent.hear_editor(mut a: Agent, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+    let .Some(e) = a.editor.clone() else { return false }
+    let ends = false
+    while true {
+        let more: u32 = 0
+        let _ = ConsoleInput.pipe_size(ConsoleInput.get_std_handle(-10), 0, 0, 0, mut more, 0)
+        if more == 0 && a.input.buf.is_empty() { break }
+        let .Text { s } = a.input.line(watch) else { ends = true; break }
+        if s.contains("\"session/cancel\"") { ends = true } else { e.inbox.push(s) }
+    }
+    a.editor = .Some(e)
+    if ends { a.stop = true }
+    ends
+}
+
+/// The text of a prompt: what was typed, and the files the editor sent along.
+pub fn prompt_text(blocks: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for b in items_of(blocks) {
+        match field(b, "type") {
+            "text" => out.push(field(b, "text"))
+            "resource_link" => out.push("[file: ${field(b, "uri")}]")
+            "resource" => { let r = dig(b, ["resource"]); out.push("[file: ${field(r, "uri")}]\n${field(r, "text")}") }
+            _ => {}
+        }
+    }
+    std.text.join(out, "\n\n").trim()
+}
+
+fn Agent.open_folder(mut a: Agent, dir: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let there = if (try std.sys.Fs.stat(dir)) is .Ok(s) { s.kind is .Dir } else { false }
+    if !there { fail Failed { msg: "there's no folder $dir" } }
+    a.forget_shell()
+    a.cwd = path_clean(dir)
+}
+
+/// One request of the editor. Gives the result as JSON.
+fn Agent.answer_editor(mut a: Agent, method: str, p: std.json.Value, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    match method {
+        "initialize" => "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":true}},\"agentInfo\":{\"name\":\"hermes\",\"title\":\"Hermes\",\"version\":\"$VERSION\"},\"authMethods\":[]}"
+        "session/new" => {
+            a.open_folder(field(p, "cwd"))?
+            let _ = a.command("/new", watch)?
+            let .Some(e) = a.editor.clone() else { fail Failed { msg: "no editor" } }
+            e.session = a.id.clone()
+            e.folders.insert(a.id.clone(), a.cwd.clone())
+            a.editor = .Some(e)
+            "{\"sessionId\":${std.json.encode(a.id)}}"
+        }
+        "session/load" => {
+            a.open_folder(field(p, "cwd"))?
+            a.resume(session_of(a.home, field(p, "sessionId"))?)?
+            let .Some(e) = a.editor.clone() else { fail Failed { msg: "no editor" } }
+            e.session = a.id.clone()
+            e.folders.insert(a.id.clone(), a.cwd.clone())
+            for m in a.msgs { if !m.content.is_empty() && (m.role == "user" || m.role == "assistant") { e.update(say_chunk(if m.role == "user" { "user_message_chunk" } else { "agent_message_chunk" }, m.content)) } }
+            a.editor = .Some(e)
+            "{}"
+        }
+        "session/prompt" => {
+            let id = field(p, "sessionId")
+            let .Some(e) = a.editor.clone() else { fail Failed { msg: "no editor" } }
+            let dir = e.folders.get(id) ?? fail Failed { msg: "there's no session $id here. Load it first" }
+            if a.id != id { a.open_folder(dir)?; a.resume(id)? }
+            e.session = id
+            a.editor = .Some(e)
+            let text = prompt_text(dig(p, ["prompt"]))
+            if text.is_empty() { fail Failed { msg: "the prompt is empty" } }
+            a.stop = false
+            if text.starts_with("/") {
+                let skill = std.text.splitn(text, " ", 2)[0][1..].clone()
+                if !skill_dir(a.home, skill).is_empty() { text = "Use the skill '$skill' below. Request: $text\n\n${view_skill(a.home, skill, "")?}" }
+            }
+            let ok = a.turn(text, watch)
+            if !ok && !a.stop { if a.editor is .Some(now) { now.update(say_chunk("agent_message_chunk", "(this failed; hermes's own log in the editor says why)")) } }
+            "{\"stopReason\":\"${if a.stop { "cancelled" } else { "end_turn" }}\"}"
+        }
+        _ => fail Failed { msg: "unknown method" }
+    }
+}
+
+/// Serves an editor until it closes standard input.
+pub fn Agent.serve_editor(mut a: Agent, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if std.sys.Stdio.is_tty(0) { fail Failed { msg: "an editor starts this. In Zed's settings: \"agent_servers\": {\"Hermes\": {\"command\": \"hermes\", \"args\": [\"acp\"]}}" } }
+    let out = ConsoleInput.get_std_handle(-11)
+    if ConsoleInput.set_std_handle(-11, ConsoleInput.get_std_handle(-12)) == 0 { fail Failed { msg: "couldn't set apart what is printed" } }
+    a.editor = .Some(Editor { out, folders: Map.new() })
+    while true {
+        let .Some(e) = a.editor.clone() else { return }
+        let line = ""
+        if e.inbox.is_empty() { let .Text { s } = a.input.line(watch) else { return }; line = s }
+        else { line = e.inbox[0].clone(); let _ = e.inbox.try_remove(0); a.editor = .Some(e.clone()) }
+        if line.is_empty() { continue }
+        let v = std.json.Value.parse(line) ?? { e.write("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not JSON\"}}"); continue }
+        let method = field(v, "method")
+        let id = dig(v, ["id"])
+        // Notifications and late answers want nothing back.
+        if method.is_empty() || id.is_null() { continue }
+        let answer = try { "\"result\":${a.answer_editor(method, dig(v, ["params"]), watch)?}" } catch { Failed { msg } => "\"error\":{\"code\":${if msg == "unknown method" { "-32601" } else { "-32000" }},\"message\":${std.json.encode(msg)}}" }
+        e.write("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},$answer}")
+    }
+}

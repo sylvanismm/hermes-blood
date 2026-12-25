@@ -1,0 +1,42 @@
+namespace hermes
+
+test "patch needs one exact match and keeps line endings" {
+    assert replace_text("a b a", "b", "c", false)? == "a c a"
+    assert replace_text("a b a", "a", "c", true)? == "c b c"
+    assert replace_text("x\r\ny\r\nz", "x\ny", "1\n2", false)? == "1\r\n2\r\nz"
+    for old in ["a", "zz", ""] { assert (try replace_text("a b a", old, "c", false)) is .Err(_) }
+}
+
+test "search finds lines anywhere in a file, and skips binary ones" {
+    provide { std.sys.MemFs, std.sys.Signals.Test } {
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.write_text("/w/a.txt", "alpha\nbeta two\n")?
+        std.sys.write_text("/w/sub/b.md", "beta\n")?
+        std.sys.write_text("/w/bin", "beta\u{0}\n")?
+        let watch = std.sys.Signals.open([std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move watch)?
+        let stop = false
+        let all = search_files("/w", SearchArgs { pattern: "^b.t" }, watch, mut stop)?
+        assert all.contains("a.txt:2: beta two") && all.contains("b.md:1: beta") && !all.contains("bin:") && all.contains("[1 files not searched")
+        assert !(search_files("/w", SearchArgs { pattern: "beta", file_glob: "*.md" }, watch, mut stop)?.contains("a.txt"))
+        assert search_files("/w", SearchArgs { pattern: "nope" }, watch, mut stop)?.starts_with("No matches.")
+        assert (try search_files("/w", SearchArgs { pattern: "(" }, watch, mut stop)) is .Err(_)
+    }
+}
+
+test "reading files: ranges, tails and folders" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "one\ntwo\nthree\n")?
+        assert read_file("/a.txt", 1, 2)? == "1|one\n2|two\n[lines 1 to 2 of 3; next_offset=3]\n"
+        assert read_file("/a.txt", -1, 9)? == "3|three\n"
+        assert (try read_file("/a.txt", 9, 1)) is .Err(_) && (try read_file("/none", 1, 1)) is .Err(_)
+    }
+}
+
+test "Windows line endings and UTF-16 files" {
+    assert replace_text("a\r\nb", "a", "x\ny", false)? == "x\r\ny\r\nb"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/u16.txt", b"\xff\xfeh\x00i\x00")?
+        assert read_file("/u16.txt", 1, 9)? == "1|hi\n"
+    }
+}

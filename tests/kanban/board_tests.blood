@@ -1,0 +1,47 @@
+namespace hermes
+
+fn card(id: str, parents: Vec<str>) -> Card { Card { id: id.clone(), title: "do $id", parents: parents.clone() } }
+
+test "a card waits for its parents, runs once at a time and gives up after two silent runs" {
+    provide { std.sys.Host } {
+        let l = [card("a", []), card("b", ["a"]), card("c", [])].to_vec()
+        l[2].priority = 5
+        let first = claim_card(mut l, "one", 1, 1000)
+        assert first is .Some(c) && c.id == "c" && c.status == "running" && c.claim == "one"
+        assert claim_card(mut l, "two", 1, 1001) is .None
+        assert claim_card(mut l, "two", 2, 1001) is .Some(d) && d.id == "a" && l[1].status == "todo"
+        act_on_card(mut l, 0, "kanban_complete", BoardArgs { summary: "made it" }, "default", 1002)?
+        promote(mut l, 1003)
+        assert l[0].status == "done" && l[0].summary == "made it" && l[1].status == "ready"
+        // An old worker's end doesn't touch a newer run.
+        end_run(mut l, 2, "other", "x", 1004)
+        assert l[2].status == "running"
+        end_run(mut l, 2, "one", "x", 1004)
+        assert l[2].status == "ready" && l[2].lost == 1
+        let _ = claim_card(mut l, "again", 1, 1005)
+        end_run(mut l, 2, "again", "x", 1006)
+        assert l[2].status == "blocked" && l[2].kind == "capability"
+        act_on_card(mut l, 2, "kanban_unblock", BoardArgs {}, "user", 1007)?
+        assert l[2].status == "todo" && l[2].lost == 0
+        assert (try act_on_card(mut l, 1, "kanban_complete", BoardArgs {}, "x", 1)) is .Err(_)
+    }
+}
+
+test "cards can't wait for each other, and a review goes to the reviewer" {
+    provide { std.sys.Host } {
+        let l = [card("a", []), card("b", []), card("c", [])].to_vec()
+        link_cards(mut l, "a", "b")?
+        link_cards(mut l, "b", "c")?
+        assert (try link_cards(mut l, "c", "a")) is .Err(_) && (try link_cards(mut l, "a", "a")) is .Err(_) && (try link_cards(mut l, "a", "nope")) is .Err(_)
+        act_on_card(mut l, 0, "kanban_request_review", BoardArgs { summary: "look", reviewer: "critic" }, "default", 5)?
+        assert claim_card(mut l, "r", 1, 6) is .Some(c) && c.id == "a" && c.reviewing
+        act_on_card(mut l, 0, "kanban_request_changes", BoardArgs { reason: "shorter" }, "critic", 7)?
+        assert l[0].status == "todo" && l[0].comments[0].text == "Changes needed: shorter" && !l[0].reviewing
+        act_on_card(mut l, 0, "kanban_schedule", BoardArgs {}, "user", 8)?
+        promote(mut l, 9_999_999_999)
+        assert l[0].status == "scheduled"
+        l[0].wake = 100
+        promote(mut l, 100)
+        assert l[0].status == "ready"
+    }
+}

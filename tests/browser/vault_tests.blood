@@ -1,0 +1,11 @@
+namespace hermes
+
+test "one-time codes match the standard's example, and a login opens again" {
+    provide { std.sys.Host } {
+        let watch = std.sys.Signals.open([std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move watch) ?? ()
+        assert one_time_code("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59, watch)? == "287082"
+        let locked = guard("pässword \"x\"", true, watch)?
+        assert !locked.contains("ssword") && guard(locked, false, watch)? == "pässword \"x\"" && (try guard("AAAA", false, watch)) is .Err(_)
+    }
+}
