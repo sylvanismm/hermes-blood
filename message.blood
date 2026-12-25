@@ -22,7 +22,7 @@ pub struct Msg {
     /// Some reasoning models refuse the next request unless their reasoning comes back.
     @std.Json(omit_empty: true) pub reasoning_content: str = ""
     @std.Json(raw: true, omit_empty: true) pub reasoning_details: str = ""
-    /// A reply from Anthropic's API with thinking in it, whole: each thinking block is only valid in place.
+    /// A reply from Anthropic's or the Responses API with thinking in it, whole: each thinking block is only valid in place.
     @std.Json(raw: true, omit_empty: true) pub blocks: str = ""
     /// Whose reasoning this is (`writer_id`). It never goes to another model.
     @std.Json(omit_empty: true) pub by: str = ""
@@ -59,6 +59,10 @@ pub struct Reply {
     pub calls: Vec<Call>
     pub finish: str = ""
     pub tokens: u64 = 0
+    /// Those of them the model wrote, if the server says so.
+    pub out: u64 = 0
+    /// Those the server had at hand from an earlier request, or keeps for the next.
+    pub cached: u64 = 0
     /// Lines that weren't events: an error body, usually.
     pub other: str = ""
     pub failure: str = ""
@@ -72,6 +76,9 @@ pub struct Reply {
     /// Content blocks and input tokens, from Anthropic's API.
     pub blocks: Vec<Block>
     pub input: u64 = 0
+    /// What the Responses API sent, as it goes back, and whether sealed reasoning is in it.
+    pub items: Vec<str> = []
+    pub sealed: bool = false
 }
 
 pub fn Reply.new() -> Reply { Reply { calls: [], details: [], index: [], blocks: [] } }
@@ -106,8 +113,11 @@ fn Reply.event(mut r: Reply, data: str) -> str fails { std.json.Bad } {
         if r.code == 0 { r.code = code_of_error(text_of(e, "type")) }
         return ""
     }
-    if root.get("choices") is .None && root.get("type") is .Some(t) && t.as_str() is .Some(kind) { return r.claude_event(root, kind) }
-    if root.get("usage") is .Some(u) && u.get("total_tokens") is .Some(t) { r.tokens = t.as_u64() ?? r.tokens }
+    if root.get("choices") is .None && root.get("type") is .Some(t) && t.as_str() is .Some(kind) {
+        if kind.starts_with("response.") || kind == "error" { return r.responses_event(root.to_value(), kind) }
+        return r.claude_event(root, kind)
+    }
+    if root.get("usage") is .Some(u) && u.get("total_tokens") is .Some(t) { r.tokens = t.as_u64() ?? r.tokens; r.out = number_of(u, "completion_tokens"); r.cached = number_of(u, "prompt_cache_hit_tokens") + (if u.get("prompt_tokens_details") is .Some(d) { number_of(d, "cached_tokens") } else { 0 }) }
     let .Some(choices) = root.get("choices") else { return "" }
     let .Some(choice) = choices.at(0) else { return "" }
     if choice.get("finish_reason") is .Some(f) && f.as_str() is .Some(why) { r.finish = why }

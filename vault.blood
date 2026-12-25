@@ -1,0 +1,143 @@
+/// Saved logins: `hermes vault` keeps them, and browser_vault fills them into a page without the model seeing them.
+/// Passwords are locked with Windows' own data protection, so only this Windows account on this PC can open them.
+namespace hermes
+
+@derive(std.Json)
+struct Login { host: str, user: str, label: str = "", secret: str, totp: str = "" }
+@derive(std.Json)
+struct Vault { logins: Vec<Login> = [] }
+@derive(std.Json)
+struct VaultArgs { action: str, handle: str = "" }
+@derive(std.Json)
+struct LoginSpot { user: bool, password: bool }
+
+const VAULT_TOOL: str = r#"{"type":"function","function":{"name":"browser_vault","description":"Fill a saved login into the page that is open in the browser tool. You never see passwords or codes, and never ask for one, type one or repeat one. list: the logins that fit this page. fill: writes the name and password of a handle; press the login button yourself afterwards. enter_code: fills in the one-time code, from a saved key or by asking the user. If nothing is saved for the site, tell the user to run: hermes vault add","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","fill","enter_code"]},"handle":{"type":"string","description":"From list."}},"required":["action"]}}}"#
+
+/// The name starts with "api_key", which the file tools treat as secret.
+fn vault_path(home: str) -> str { path_join(home, "api_keys_vault.json") }
+
+fn load_vault(home: str) -> Vault needs { std.sys.Fs } fails { Failed } {
+    let text = read_if_exists(vault_path(home))?
+    if text.is_empty() { return Vault {} }
+    try { std.json.decode<Vault>(text)? } catch { _ => fail Failed { msg: "${vault_path(home)} is damaged" } }
+}
+
+/// Locks or unlocks a text for this Windows account. It goes through standard input, never a command line.
+fn guard(text: str, lock: bool, watch: std.sys.SignalWatcher) -> str needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if text.is_empty() { return "" }
+    let script = if lock { "[Console]::Out.Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes([Console]::In.ReadToEnd()), $$null, 'CurrentUser')))" }
+        else { "[Console]::Out.Write([Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String([Console]::In.ReadToEnd()), $$null, 'CurrentUser')))" }
+    try { powershell("Add-Type -AssemblyName System.Security; $script", [], text, 30, watch)? } catch { Failed { msg } => fail Failed { msg: if msg == "interrupted" { msg } else { "Windows couldn't ${if lock { "lock" } else { "open" }} the login. It opens only for the account and PC that saved it" } } }
+}
+
+/// The code an authenticator app would show now, for a base32 key.
+pub fn one_time_code(key: str, seconds: i64, watch: std.sys.SignalWatcher) -> str needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    powershell("""
+        $$k = [Console]::In.ReadToEnd().ToUpper() -replace '[^A-Z2-7]', ''; $$bits = -join ($$k.ToCharArray() | ForEach-Object { [Convert]::ToString('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.IndexOf($$_), 2).PadLeft(5, '0') })
+        $$b = [byte[]]@(for ($$i = 0; $$i + 8 -le $$bits.Length; $$i += 8) { [Convert]::ToByte($$bits.Substring($$i, 8), 2) })
+        $$t = [BitConverter]::GetBytes([long][Math]::Floor([long]$$env:HERMES_TIME / 30)); [Array]::Reverse($$t)
+        $$h = (New-Object Security.Cryptography.HMACSHA1 -ArgumentList @(,$$b)).ComputeHash($$t); $$o = $$h[19] -band 15
+        [Console]::Out.Write(((((([int]$$h[$$o] -band 127) -shl 24) -bor ([int]$$h[$$o + 1] -shl 16) -bor ([int]$$h[$$o + 2] -shl 8) -bor [int]$$h[$$o + 3]) % 1000000)).ToString('000000'))
+        """, ["HERMES_TIME=$seconds"], key, 30, watch)?
+}
+
+/// `hermes vault [list|add HOST|remove N]`.
+pub fn vault_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
+    let v = load_vault(home)?
+    if w.is_empty() || w[0] == "list" {
+        for i in 0..v.logins.len() { let l = v.logins[i]; ui.tell("${i + 1}. ${clean(l.host)}  ${clean(l.user)}${if l.totp.is_empty() { "" } else { ui.dim("  with codes") }}\n") }
+        ui.tell("${ui.dim("${if v.logins.is_empty() { "no login is saved. " } else { "" }}hermes vault add HOST, hermes vault remove N. They're used after: hermes tools on vault")}\n")
+        return
+    }
+    if w.len() == 2 && w[0] == "remove" {
+        let n = std.text.parse_u64(w[1]) ?? 0
+        if n == 0 || n > v.logins.len() { fail Failed { msg: "give the number of one in the list" } }
+        let _ = v.logins.try_remove(n - 1)
+        save(vault_path(home), std.json.encode(v))?
+        ui.tell("${ui.dim("removed")}\n")
+        return
+    }
+    if w.len() != 2 || w[0] != "add" { fail Failed { msg: "use hermes vault list, hermes vault add HOST or hermes vault remove N" } }
+    let host = std.text.ascii_lower_str(if w[1].contains("://") { host_of(w[1]) } else { w[1].clone() })
+    if !whole_match("[a-z0-9.-]+(:[0-9]+)?", host) { fail Failed { msg: "'$host' is no site's name, such as github.com" } }
+    let input = Input { buf: std.bytes.Bytes.new() }
+    ui.tell("user name: ")
+    let .Text { s: user } = input.line(watch) else { say("\n"); return }
+    let hidden = ["", ""]
+    for i in 0..2 {
+        hidden[i] = ask_hidden(if i == 0 { "password (hidden): " } else { "key for one-time codes, if you have one (hidden, empty for none): " })?.trim_end()
+        say("\n")
+    }
+    if hidden[0].is_empty() { fail Failed { msg: "the password is empty. Nothing saved." } }
+    v.logins.push(Login { host: host.clone(), user, secret: guard(hidden[0], true, watch)?, totp: guard(hidden[1], true, watch)? })
+    save(vault_path(home), std.json.encode(v))?
+    ui.tell("${ui.dim("saved. Only this Windows account can open it")}\n")
+}
+
+/// Marks the page's login fields in hermes's own world, where the page can't see or change the choice.
+const LOGIN_SCRIPT: str = r#"
+(() => {
+  const seen = e => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 && !e.disabled && !e.readOnly && getComputedStyle(e).visibility !== 'hidden' };
+  const all = [...document.querySelectorAll('input')].filter(seen), pass = all.find(e => e.type === 'password');
+  const text = all.filter(e => /^(text|email|tel|)$/.test(e.getAttribute('type') || ''));
+  const named = text.find(e => /user|email|login|mail|account/i.test([e.name, e.id, e.autocomplete, e.placeholder].join(' ')));
+  const user = pass ? (text.filter(e => pass.compareDocumentPosition(e) & 2).pop() || named) : named || text[0];
+  globalThis.login = { user, pass, code: all.find(e => /one-time-code/.test(e.autocomplete)) || text.concat(all.filter(e => e.type === 'number' || e.type === 'password')).find(e => /otp|code|token|2fa|mfa|verif/i.test([e.name, e.id, e.placeholder, e.getAttribute('aria-label')].join(' '))) };
+  return JSON.stringify({ user: !!user, password: !!pass });
+})()
+"#
+
+/// Puts a secret into the field marked `which`, through the browser's own typing.
+fn Agent.put_secret(mut a: Agent, which: str, text: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    if a.in_tab("(() => { const e = globalThis.login && login.$which; if (!e || !e.isConnected) return ''; e.focus(); e.select && e.select(); return document.activeElement === e ? 'ok' : '' })()", false, watch)? != "ok" { fail Failed { msg: "the field for it is gone or can't be used" } }
+    let _ = a.cdp("Input.insertText", "{\"text\":${std.json.encode(text)}}", watch)?
+}
+
+pub fn Agent.use_vault(mut a: Agent, x: VaultArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("browser_vault", "${x.action} ${x.handle}")
+    if a.browser.is_empty() { fail Failed { msg: "no page is open. Open the login page with the browser tool first" } }
+    let page = a.in_tab("location.href", true, watch)?
+    let u = try { std.url.parse(page)? } catch { std.Malformed { .. } => fail Failed { msg: "no page is open" } }
+    let site = site_of(u)
+    let v = load_vault(a.home)?
+    let fit: Vec<(str, Login)> = []
+    for i in 0..v.logins.len() { if v.logins[i].host == site { fit.push(("login-${i + 1}", v.logins[i].clone())) } }
+    if x.action == "list" {
+        return if fit.is_empty() { "No login is saved for $site. The user can add one with: hermes vault add $site" } else { std.text.join(["${f.0}: ${f.1.user} at $site${if f.1.totp.is_empty() { "" } else { ", with one-time codes" }}" for f in fit], "\n") }
+    }
+    if u.scheme != "https" && !is_local_host(u.host) && !(u.host.ends_with(".test") && test_port() > 0) { fail Failed { msg: "this page isn't encrypted, so no login is filled in here" } }
+    let made = a.cdp("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(a.browser[0].frame)},\"worldName\":\"hermes\"}", watch)?
+    a.browser[0].world = (dig(made, ["executionContextId"]).as_i64() ?? 0).to_u64()
+    let spot = try { std.json.decode<LoginSpot>(a.in_tab(LOGIN_SCRIPT, false, watch)?)? } catch { std.json.Bad { .. } => fail Failed { msg: "the page couldn't be read" }, Failed { msg } => fail Failed { msg } }
+    let mine: Option<Login> = .None
+    for f in fit { if f.0 == x.handle { mine = .Some(f.1.clone()) } }
+    if x.action == "enter_code" {
+        if a.in_tab("globalThis.login && login.code ? 'ok' : ''", false, watch)? != "ok" { fail Failed { msg: "there's no field for a code on this page. The user may have to approve the login on their phone" } }
+        let code = ""
+        if mine is .Some(l) && !l.totp.is_empty() {
+            if a.approve_or_always("  fill in the one-time code of ${l.user} on $site", "", watch)? {}
+            code = one_time_code(guard(l.totp, false, watch)?, unix_now(), watch)?
+        } else if a.phone is .Some(_) { code = a.ask_phone("The one-time code for $site?", watch)? }
+        else {
+            if !a.can_ask || a.editor is .Some(_) { fail Failed { msg: "nobody can be asked for the code in this mode" } }
+            code = read_answer(a.ui, mut a.input, a.ui.margin("the one-time code for $site (it doesn't go to the model): "), watch)? ?? fail Failed { msg: "the user gave no code" }
+        }
+        a.put_secret("code", code.trim(), watch)?
+        a.secrets.push(code.trim())
+        return "The code is filled in."
+    }
+    if x.action != "fill" { fail Failed { msg: "action must be list, fill or enter_code" } }
+    let .Some(l) = mine else { fail Failed { msg: "there's no login '${x.handle}' for $site. Use list" } }
+    if !spot.user && !spot.password { fail Failed { msg: "there are no login fields on this page" } }
+    a.approve("  log in on $site as ${l.user}, with the saved password", watch)?
+    if spot.user { a.put_secret("user", l.user, watch)? }
+    if !spot.password { return "The name is filled in. The page asks for the password later: go on, then use fill again." }
+    let secret = guard(l.secret, false, watch)?
+    // Whatever a page does with it, it won't get back to the chat.
+    a.secrets.push(secret.clone())
+    a.put_secret("pass", secret, watch)?
+    "Filled in${if spot.user { "" } else { ", only the password" }}. Press the login button now."
+}

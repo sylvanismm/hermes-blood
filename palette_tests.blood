@@ -1,0 +1,53 @@
+namespace hermes
+
+test "a light terminal gets darker colors, by what it says of itself" {
+    let ui = Ui { color: true, light: true }
+    assert ui.hue(BANNER_TEXT) == 0x1A1A1A && ui.own_hue(BANNER_TEXT) == 0xFFF8DC && Ui { color: true }.hue(BANNER_TEXT) == 0xFFF8DC
+    assert brightness("#fff") == .Some(255) && (brightness("000000") ?? 1) == 0 && brightness("white") is .None && brightness("#zzz") is .None
+    assert told_color("\u{1b}]11;rgb:fdfd/f6f6/e3e3\u{1b}\\\u{1b}[?61c") == "#fdf6e3" && told_color("rgb:f/f/f") == "#ffffff"
+    assert told_color("rgb:ff/ff") == "" && told_color("\u{1b}[?61;6c") == ""
+}
+
+test "the palette ranks names above words about them" {
+    let list: Vec<(str, str)> = [("/undo", "take back"), ("/model", "switch"), ("/models", "list"), ("/moa", "ask other models"), ("/memo", "x")]
+    assert std.text.join([e.0.clone() for e in palette_matches(list, "model")], " ") == "/model /models /moa"
+    assert std.text.join([e.0.clone() for e in palette_matches(list, "/MO")], " ") == "/model /models /moa /memo"
+    assert palette_matches(list, " ").len() == 5 && palette_matches(list, "zz").is_empty()
+}
+
+test "the transcript marks questions and answers, and knows where the picked one is" {
+    let msgs: Vec<Msg> = [Msg.text("user", "one"), Msg.text("assistant", "first"), Msg.text("assistant", "second"), Msg.text("user", "a b c d"), Msg.text("assistant", "end")]
+    let turns = asked_and_told(msgs)
+    assert turns.len() == 2 && turns[0].1 == "first\nsecond"
+    let (rows, first, end) = transcript_rows(turns, 1, 6)
+    assert std.text.join([r.1.clone() for r in rows], "|") == "› one||• firs|  t|  seco|  nd||› a b|  c d||• end"
+    assert first == 7 && end == 9 && rows[7].0 == 2 && rows[0].0 == 1 && rows[2].0 == 0
+    assert browse_hint(200).ends_with("esc back") && browse_hint(30) == "Browsing transcript · esc back" && browse_hint(5) == "Browsing transcript"
+}
+
+test "a title is taken out of what the model says, or refused" {
+    assert title_in("```json\n{\"title\": \"Fix the parser.\"}\n```") == "Fix the parser" && title_in("Title: \"Fix the parser\"") == "Fix the parser"
+    assert title_in("{\"title\": \"Fix login button on mobile\"}") == "" && title_in("{\"title\": 5}") == "" && title_in("{ broken") == "" && title_in("") == ""
+    assert title_in("I don't have any context on that, so I can't really say what it may be about") == ""
+}
+
+test "a guess is one the user could send" {
+    assert guess_in("\"run the tests\"\n", "x") == "run the tests" && guess_in("User: now fix it", "x") == "now fix it"
+    for bad in ["NONE", "none.", "", "one\ntwo", "Let me check that", "I'll run it", "Here’s the diff", "- a list", "**bold** move", "Say HI", "a b c d e f g h i j k l m n o"] { assert guess_in(bad, "say hi ") == "" }
+    assert is_near("http://localhost:1234/v1") && is_near("http://192.168.1.5/v1") && is_near("http://172.20.0.2/v1") && is_near("http://[::1]:80/v1") && !is_near("https://api.openai.com/v1") && !is_near("http://172.32.0.1/v1")
+}
+
+test "Tab takes the guess, and two times Esc go back" { provide { std.sys.Host } {
+    let l = Live { on: true, ui: Ui { color: true }, guess: "run it" }
+    let key = Key { vk: 9, char: 9 }
+    let _ = l.press(key, false)
+    assert l.text == "run it" && l.guess == "" && l.at == 6
+    let esc = Key { vk: 27, char: 27 }
+    let _ = l.press(esc, false)
+    assert l.text == "run it"
+    assert l.press(esc, false) is .None && l.text.is_empty()
+    assert l.press(esc, false) is .None && l.press(esc, false) is .Back
+    let _ = l.press(esc, false)
+    let _ = l.press(Key { vk: 39, char: 0 }, false)
+    assert l.press(esc, false) is .None
+} }

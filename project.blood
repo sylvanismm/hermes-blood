@@ -145,5 +145,5 @@ pub fn load_project(cwd: str, context_tokens: u64) -> Project needs { std.sys.Fs
 pub fn Agent.add_project(mut a: Agent) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let p = load_project(a.cwd, a.cfg.context_tokens)
     a.system.push(p.text)
-    for n in p.notes { say("${a.ui.dim(clean(n))}\n") }
+    for n in p.notes { a.ui.tell("${a.ui.dim(clean(n))}\n") }
 }

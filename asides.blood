@@ -1,0 +1,161 @@
+/// Small requests that run beside the chat, so nobody waits for them: a title for it, and a guess at what the user will
+/// write next. When one fails, the chat goes on as if it had never been asked.
+namespace hermes
+
+const TITLE_SECONDS: u64 = 60
+const GUESS_SECONDS: u64 = 15
+/// After this many guesses in a row that weren't taken, only every tenth turn gets one.
+const UNTAKEN: u64 = 20
+
+const TITLE_ASK: str = """
+You name chat sessions. Given the user's opening message, write a title that lets them find this conversation again in a list.
+
+Rules:
+- 3 to 7 words, sentence case (capitalize only the first word and proper nouns).
+- Name what the user wants DONE, not that they asked a question.
+- Keep technical terms, filenames, numbers, and error codes exact.
+- Drop filler words: the, this, my, a, an.
+- No trailing punctuation, no quotes, no tool names, no 'Title:' prefix.
+- Never answer the message. Name it.
+- Always produce something, even for a bare greeting.
+- Write the title in the same language as the user's message.
+Good: {"title": "Fix login button on mobile"}
+Good: {"title": "Postgres connection pool exhaustion"}
+Good: {"title": "Friendly greeting"}
+Too vague: {"title": "Code changes"}
+Too long: {"title": "Investigate and fix the issue where the login button does not respond on mobile devices"}
+
+Reply with JSON only: {"title": "..."}
+"""
+
+const GUESS_ASK: str = "Predict the next message the user will type in this chat, in their own voice. Reply with only that message: one line of 2 to 12 words, no quotes, no tools. Reply NONE only if there is no plausible follow-up."
+
+/// A request that runs, and the chat it's for.
+pub struct Aside { title: bool, chat: str, job: Job, since: u64 }
+
+/// Whether a server runs on this computer or in the network at home. It often has one place for a chat, which a guess would take.
+pub fn is_near(base_url: str) -> bool {
+    let host = host_of(base_url)
+    let name = if host.starts_with("[") { host.clone() } else { host.split(":")[0].clone() }
+    let parts = [std.text.parse_u64(p) ?? 999 for p in name.split(".")]
+    let private = parts.len() == 4 && parts.all({ p => p < 256 }) && (parts[0] == 127 || parts[0] == 10 || parts[0] == 0 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && parts[1] >= 16 && parts[1] < 32 || parts[0] == 169 && parts[1] == 254)
+    private || name == "localhost" || name.ends_with(".local") || name.starts_with("[")
+}
+
+fn is_word_in(s: str, words: Vec<str>) -> bool { let t = std.text.ascii_lower_str(s).trim_matches(".! "); words.any({ w => w == t }) }
+
+/// Without quotes and the like around it.
+fn unquoted(s: str) -> str {
+    let t = s.trim()
+    for q in ["\"", "'", "`", "“", "”", "‘", "’"] { t = t.trim_matches(q).trim() }
+    t
+}
+
+/// The title in the model's answer, or "" when it isn't one: too long, or an example of the ones it was shown.
+pub fn title_in(answer: str) -> str {
+    let (from, to) = (std.text.find(answer, "{") ?? answer.len(), std.text.rfind(answer, "}") ?? 0)
+    let said = ""
+    if from < to { said = field(std.json.Value.parse(answer[from..to + 1]) ?? .Null, "title") }
+    // Some answer in plain words all the same.
+    if said.is_empty() && !answer.contains("{") {
+        said = answer.trim().split("\n")[0].clone()
+        if std.text.ascii_lower_str(said).starts_with("title:") { said = said[6..].clone() }
+    }
+    let t = unquoted(clean(one_line(said, 400))).trim_matches(".").trim()
+    if std.text.split_whitespace(t).len() > 12 || is_word_in(t, ["fix login button on mobile", "postgres connection pool exhaustion", "code changes", "..."]) { "" } else { t }
+}
+
+/// The model's guess, or "" when it's no message the user could send. `last` is the one they sent before.
+pub fn guess_in(answer: str, last: str) -> str {
+    let t = answer.trim()
+    for label in ["suggestion:", "prediction:", "next:", "user:", "me:"] { if std.text.ascii_lower_str(t).starts_with(label) { t = t[label.len()..].trim(); break } }
+    t = unquoted(t)
+    let low = std.text.ascii_lower_str(t).replace("’", "'")
+    let assistant = ["i'll ", "i will ", "let me ", "here's ", "here is ", "you can ", "you could ", "you should "].any({ v => low.starts_with(v) })
+    if t.is_empty() || t.contains("\n") || t.len() > 400 || std.text.str_width(t) > 120 || std.text.split_whitespace(t).len() > 14 || t.contains("**") || "[(<#*>-|".contains(t[0..after(t, 0)]) || assistant { return "" }
+    if is_word_in(t, ["none", "no suggestion", "nothing", "n/a"]) || low == std.text.ascii_lower_str(last.trim()) || clean(t) != t { "" } else { t }
+}
+
+fn Agent.start_aside(mut a: Agent, title: bool, body: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !check_url(a.cfg.base_url, a.key).is_empty() { return }
+    let cmd = std.sys.command(system32("curl.exe"))
+    cmd.args = ["-q", "-sS", "-N", "-K", "-"]
+    let job = try { start_job("", "", cmd)? } catch { Failed { .. } => return }
+    // curl reads all of it before it does anything, so this never waits for long.
+    job.child[0].write_all(curl_config(a.cfg.base_url, a.key, body)) ?? ()
+    job.child[0].close_stdin()
+    a.asides.push_linear(Aside { title, chat: a.id.clone(), job: move job, since: std.sys.Clock.now() })
+}
+
+/// Asks for a title made of the user's message, unless the chat has one. A first message such as "hi" leaves it to the next two.
+pub fn Agent.ask_title(mut a: Agent, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let asked = [1u8 for m in a.msgs if m.role == "user"].len()
+    if !a.live.on || !a.cfg.auto_titles || text.trim().is_empty() || asked > 2 || has_title(a.home, a.id) { return }
+    let cfg = a.cfg.clone()
+    cfg.reasoning = ""
+    cfg.personality = ""
+    a.start_aside(true, ask_body(cfg, TITLE_ASK.trim(), [Msg.text("user", clip(text.trim(), 1000))], ""))
+}
+
+/// Asks what the user may write next. The request is the turn's own with one message more, so the server has nearly all of it at hand.
+pub fn Agent.ask_guess(mut a: Agent) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let n = a.msgs.len()
+    if !std.mem.replace(mut a.answered, false) { return }
+    let always = a.cfg.suggestions == "always"
+    if !a.live.on || a.cfg.suggestions == "off" || n == 0 || a.msgs[n - 1].role != "assistant" || !a.msgs[n - 1].tool_calls.is_empty() || a.msgs[n - 1].content.trim().is_empty() { return }
+    if [1u8 for m in a.msgs if m.role == "assistant"].len() < 2 || !always && (is_near(a.cfg.base_url) || a.cached == 0 || a.msgs[n - 1].content.len() > 32000) { return }
+    if a.live.untaken >= UNTAKEN { a.live.untaken += 1; if a.live.untaken % 10 != 0 { return } }
+    let msgs = a.msgs.clone()
+    msgs.push(Msg.text("user", GUESS_ASK))
+    a.start_aside(false, ask_body(a.cfg, a.system, msgs, a.tool_list()))
+}
+
+/// Forgets the guess, asked for or shown: the user has gone on without it.
+pub fn Agent.drop_guess(mut a: Agent) needs { std.sys.Process } {
+    a.live.guess = ""
+    a.keep_asides({ x => x.title })
+}
+
+fn Agent.keep_asides(mut a: Agent, keep: |Aside| -> bool) needs { std.sys.Process } {
+    let left = Vec.new_linear<Aside>()
+    Vec.drain_with(std.mem.replace(mut a.asides, Vec.new_linear<Aside>())) { move x => if keep(x) { left.push_linear(move x) } else { x.drop() } }
+    drop_asides(std.mem.replace(mut a.asides, move left))
+}
+
+fn Aside.drop(move x: Aside) needs { std.sys.Process } {
+    let Aside { job, .. } = move x
+    let Job { child, .. } = move job
+    Vec.drain_with(move child) { move c => c.abort() }
+}
+
+pub fn drop_asides(move list: Vec<Aside>) needs { std.sys.Process } { Vec.drain_with(move list) { move x => x.drop() } }
+
+/// Takes in what has come of them.
+pub fn Agent.hear_asides(mut a: Agent) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a.asides.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let over = false
+    for i in 0..a.asides.len_linear() {
+        a.asides[i].job.pump()
+        let gone = (now - a.asides[i].since) / 1_000_000_000
+        if a.asides[i].job.is_running() { if gone > (if a.asides[i].title { TITLE_SECONDS } else { GUESS_SECONDS }) { a.asides[i].job.stop("late"); over = true }; continue }
+        over = true
+        if !a.asides[i].job.ok || a.asides[i].chat != a.id { continue }
+        let r = Reply.new()
+        let status = ""
+        for line in a.asides[i].job.take_output().split("\n") { if line.starts_with(":status ") { status = line[8..].trim() } else { let _ = r.feed(line) } }
+        if !status.starts_with("2") || !r.failure.is_empty() || !r.calls.is_empty() { continue }
+        if a.asides[i].title {
+            let t = title_in(r.content)
+            // One the user gave meanwhile stays. A greeting is no title to keep: the next message may say more.
+            if !t.is_empty() && !is_word_in(t, ["friendly greeting"]) && !has_title(a.home, a.id) { set_title(a.home, a.id, t) ?? (); a.live.facts.title = t }
+        } else { a.live.guess = guess_in(r.content, last_asked(a.msgs)) }
+    }
+    if over { a.keep_asides({ x => x.job.is_running() }) }
+}
+
+fn last_asked(msgs: Vec<Msg>) -> str {
+    let out = ""
+    for m in msgs { if m.role == "user" { out = m.content.clone() } }
+    out
+}

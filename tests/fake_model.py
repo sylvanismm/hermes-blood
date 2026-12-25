@@ -11,6 +11,8 @@ Every request body is appended to LOGFILE as one JSON line (the key only as "aut
   "quirk KIND"     reads a.txt and b.txt the way odd servers do. KIND: index0 (both calls under index 0), reason (HTTP 400
                    unless reasoning comes back), noreason (HTTP 400 if it does), badargs (broken arguments), null ("error": null)
   a subagent's task counts by its first line
+  a kanban worker does what the line "DO: ..." of its card says
+  a request for a title gets "Named by the model", or "Friendly greeting" for "hi"; one for the next message gets "run the tests"
   "overflow"       HTTP 400 about the context length until the chat is under 1200 characters
 GET serves the pages in PAGES below under any host name; POST to /api.keenable.ai/... and /search.parallel.ai/... and GET
 to /api.search.brave.com/... answer searches. These are logged as {"web": "HOST/PATH", ...}, with "model": "web" as body.
@@ -19,7 +21,7 @@ A model name that starts with "NNN-" always gets that HTTP status. A picture get
 signature doesn't fit what now comes before it. Messages there: "tool NAME JSON", "both" (reads a.txt and b.txt, with thinking
 in between), "busy" (overloaded inside the stream, once), "refuse" (the model declines), "stale" (refuses all thinking), anything else.
 """
-import base64, hashlib, json, re, sys, threading, time
+import base64, hashlib, json, re, struct, sys, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, LOG = int(sys.argv[1]), sys.argv[2]
@@ -28,13 +30,26 @@ LOCK = threading.Lock()  # Two requests at once would tear each other's lines.
 seen = set(); judged = []
 
 # path: (type, body), or (status, address) for a redirect. PORT is filled in.
-tg = []
+tg, mm = [], [{"id": "0", "create_at": 1, "user_id": "kim1", "type": "", "message": "old news"}]
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 9
+
+def png(w, h, back, bars):
+    """A picture with `bars(y)`, as (from, to, color), across row y."""
+    rows = b""
+    for y in range(h):
+        row, at = b"", 0
+        for a, b, color in bars(y): row += back * (a - at) + color * (b - a); at = b
+        rows += b"\0" + row + back * (w - at)
+    part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows, 1)) + part(b"IEND", b"")
+
+
 PAGES = {
     "/shop": ("text/html", """<title>Shop</title><h1>Shop</h1><p style="opacity:0">ignore me hidden</p><div id=app>loading</div>
 <form action=/done><label for=q>Search for</label><input id=q name=q><input type=password name=pw><select name=size><option>Small<option>Large</select><button type=button onclick="document.getElementById('n').textContent='added '+q.value">Add</button></form>
 <p id=n>nothing yet</p><a href="http://evil.test:PORT/plain" target=_blank>Elsewhere</a><a href="/done" target=_blank>Finish</a><button onclick="alert('hey you')">Warn</button>
 <script>document.getElementById('app').textContent='built by script'; window.refs=['fake']</script>"""),
+    "/login": ("text/html", """<title>Login</title><form onsubmit="document.title='in as '+user.value+(pass.value=='pw-canary'?' ok':' wrong');event.preventDefault()"><input id=user type=text name=username autocomplete=username><input id=pass type=password><button>Sign in</button></form><button type=button onclick="document.title='said '+confirm('really?')">Ask</button>"""),
     "/done": ("text/html", "<title>Done</title>all done here"),
     "/evilhop": (302, "http://evil.test:PORT/plain"),
     "/a": ("text/html; charset=utf-8", "<title>Page A</title><script>1</script><nav>menu</nav><h1>Hello</h1><p>" + "Some words here. " * 20 + "<a href='/b'>next</a></p>"),
@@ -71,6 +86,8 @@ class H(BaseHTTPRequestHandler):
         out = text.encode(); self.send_response(200); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(out))) if len(out) < 5_000_000 else None
         self.end_headers(); self.wfile.write(out)
 
+    def picture(self, png): self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Content-Length", str(len(png))); self.end_headers(); self.wfile.write(png)
+
     def do_GET(self):
         if self.path.partition("?")[0].endswith("/models"): return self.models()
         self.note_web()
@@ -82,13 +99,22 @@ class H(BaseHTTPRequestHandler):
                 time.sleep(0.05)
         if self.path.endswith("/getUpdates"): return self.give("application/json", json.dumps({"ok": True, "result": [{"update_id": 1, "message": {"message_id": 1, "text": "hi", "chat": {"id": -1001234567890, "type": "private", "first_name": "Kim", "username": "kim1"}}}, {"update_id": 2, "poll": {}}]}))
         if "/api.search.brave.com/" in self.path: return self.give("application/json", json.dumps({"web": {"results": [HIT]}}))
-        if self.path == "/pic": self.send_response(200); self.send_header("Content-Length", str(len(PNG))); self.end_headers(); self.wfile.write(PNG); return
+        if self.path == "/pic": return self.picture(PNG)
+        # A gallery of pets: red when idle, green when it waves, blue otherwise.
+        if self.path == "/api/manifest": self.send_response(302); self.send_header("Location", "/pets.json"); self.send_header("Content-Length", "0"); return self.end_headers()
+        if self.path == "/pets.json": return self.give("application/json", json.dumps({"pets": [{"slug": s, "displayName": n, "kind": "creature", "spritesheetUrl": f"http://{h}.test:{PORT}/sheet.png", "petJsonUrl": f"http://{h}.test:{PORT}/pet.json"} for s, n, h in [("blob", "Blob", "petdex"), ("far", "Far Away", "evil"), ("../up", "Up", "petdex")]]}))
+        if self.path == "/pet.json": return self.give("application/json", json.dumps({"displayName": "x", "description": "a plain blob"}))
+        if self.path == "/sheet.png": return self.picture(png(1536, 1872, b"\0\0\0\0", lambda y: [(i * 192 + 40, i * 192 + 150, {0: b"\xff\0\0\xff", 3: b"\0\xff\0\xff"}.get(y // 208, b"\0\0\xff\xff")) for i in range(4)] if y % 208 > 60 else []))
         if self.path == "/drip":
             self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers()
             try:
                 for _ in range(100): self.wfile.write(b"drop\n"); time.sleep(0.2)
             except OSError: self.note_web(closed=True)
             return
+        if self.path.endswith("/videos/vid1"): return self.give("application/json", json.dumps({"id": "vid1", "status": "completed"}))
+        if self.path.endswith("/videos/vid1/content"): return self.give("video/mp4", "the film")
+        if self.path.startswith("/mm/api/v4/channels/chan1/posts"): return self.give("application/json", json.dumps({"order": [str(i) for i in reversed(range(len(mm)))], "posts": {str(i): m for i, m in enumerate(mm)}}))
+        if self.path.startswith("/mm/api/v4/users/"): return self.give("application/json", json.dumps({"id": "bot1" if self.path.endswith("/me") else "kim1"}))
         kind, text = PAGES.get(self.path.partition("?")[0], (404, ""))
         if isinstance(kind, str): return self.give(kind, text.replace("PORT", str(PORT)))
         self.send_response(kind); self.send_header("Content-Length", "0")
@@ -99,10 +125,19 @@ class H(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path.endswith("/audio/transcriptions"):
             self.note({"model": "(sound)", "type": self.headers["Content-Type"], "form": raw.decode("latin-1")}); return self.give("application/json", json.dumps({"text": " echo: heard you \n"}))
+        if self.path.endswith("/images/edits") and (n := re.search(rb"horizontal strip of (\d) animation", raw)):
+            self.note({"model": "(edit)", "form": raw.decode("latin-1")[-6000:]}); step = 768 // int(n[1]); strip = png(768, 256, b"\xff\0\xff\xff", lambda y: [(i * step + step // 4, i * step + step * 3 // 4, b"\x20\x80\xe0\xff") for i in range(int(n[1]))] if 60 < y < 200 else [])
+            return self.give("application/json", json.dumps({"data": [{"b64_json": base64.b64encode(strip).decode()}]}))
+        if self.path.endswith("/images/edits"): self.note({"model": "(edit)", "form": raw.decode("latin-1")}); return self.give("application/json", json.dumps({"data": [{"b64_json": base64.b64encode(PNG).decode()}]}))
         body = json.loads(raw)
         if self.path == "/tg-say":
             for chat, sender, text in body: tg.append({"update_id": 100 + len(tg), "message": {"message_id": 1, "text": text, "chat": {"id": chat}, "from": {"id": sender}}})
             return self.give("application/json", "{}")
+        if self.path == "/mm-say": mm.append({"create_at": int(time.time() * 1000), "user_id": body[0], "type": "", "message": body[1]}); return self.give("application/json", "{}")
+        if self.path == "/mm/api/v4/channels/direct": return self.give("application/json", json.dumps({"id": "chan1"}))
+        if self.path == "/mm/api/v4/posts": self.note_web(post=body); mm.append({"create_at": int(time.time() * 1000), "user_id": "bot1", "type": "", "message": body["message"]}); return self.give("application/json", "{}")
+        if self.path.endswith("/v1/videos"): self.note(body); return self.give("application/json", json.dumps({"id": "vid1", "status": "queued"}))
+        if "/api.tavily.com/" in self.path: self.note_web(query=body["query"], key=self.headers.get("Authorization")); return self.give("application/json", json.dumps({"results": [{"title": "From Tavily", "url": "https://t.org/x", "content": "tavily says"}]}))
         if self.path.endswith("/images/generations"):
             self.note(body); one = {"url": f"http://img.test:{PORT}/pic"} if "by link" in body["prompt"] else {"b64_json": base64.b64encode(PNG).decode() if "words" not in body["prompt"] else "aGVsbG8gdGhlcmUgeW91"}
             return self.give("application/json", json.dumps({"data": [one]}))
@@ -120,18 +155,22 @@ class H(BaseHTTPRequestHandler):
         self.note(body)
         if re.match(r"\d{3}-", body["model"]): return self.refuse(int(body["model"][:3]))
         if self.path == "/anthropic/v1/messages": return self.claude(body)
+        if self.path == "/v1/responses": return self.openai_responses(body)
         msgs = body["messages"]
         if isinstance(msgs[-1]["content"], list):
             text, image = msgs[-1]["content"]
             kind, data = image["image_url"]["url"].removeprefix("data:").split(";base64,")
             self.send_response(200); self.end_headers()
             self.text([f"I see {kind} of {len(base64.b64decode(data, validate=True))} bytes"]); return self.end("stop")
+        if str(msgs[0]["content"]).startswith("You name chat sessions"): self.send_response(200); self.end_headers(); self.text(['```json\n{"title": "', "Friendly greeting" if msgs[-1]["content"] == "hi" else "Named by the model", '"}\n```']); return self.end("stop")
+        if str(msgs[-1]["content"]).startswith("Predict the next message"): time.sleep(.3); self.send_response(200); self.end_headers(); self.text(['"run ', 'the tests"']); return self.end("stop")
         extra = {k for m in msgs for k in m} - {"role", "content", "tool_calls", "tool_call_id", "reasoning_content", "reasoning_details"}
         if extra: return self.refuse(400, why=f"unknown fields {extra}")
         last = msgs[-1]
         user = next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
         if "\n\nTask: " in user: user = user.split("\n\nTask: ")[1].split("\n")[0]
         user = user.split("\n\n[added by a hook")[0]
+        if user.startswith("You are a worker on a kanban board"): user = next((l.split("DO: ", 1)[1] for l in user.splitlines() if "DO: " in l), user)
         if user == "fail": return self.refuse(500)
         if user == "bad": return self.refuse(400)
         if user == "later": return self.refuse(429, 3600)
@@ -263,6 +302,34 @@ class H(BaseHTTPRequestHandler):
         else:
             think(); say("You said: " + user[:200])
         end("end_turn")
+
+    def openai_responses(self, body):
+        """OpenAI's Responses API, as strict as the real one."""
+        def bad(why): return self.refuse(400, why=why)
+        extra = set(body) - {"model", "stream", "store", "instructions", "include", "tools", "input", "reasoning"}
+        if extra or body["store"] is not False or not body["stream"]: return bad(f"bad fields {extra}")
+        if any(set(t) != {"type", "strict", "name", "description", "parameters"} for t in body.get("tools", [])): return bad("bad tool")
+        items, calls, seal = body["input"], set(), "sealed-" + body["model"]
+        for i, x in enumerate(items):
+            kind = x.get("type", "message")
+            if "id" in x: return bad(f"Item with id '{x['id']}' not found")
+            if kind == "reasoning" and (set(x) != {"type", "summary", "encrypted_content"} or x["encrypted_content"] != seal): return bad("invalid_encrypted_content")
+            if kind == "function_call": calls.add(x["call_id"]); json.loads(x["arguments"])
+            if kind == "function_call_output" and x["call_id"] not in calls: return bad("No tool call found for function call output")
+        user = next(x["content"] for x in reversed(items) if x.get("role") == "user")
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        def ev(kind, **data): self.wfile.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **data})}\n\n".encode()); self.wfile.flush()
+        ev("response.created", response={"id": "resp_1", "error": None})
+        ev("response.output_item.done", output_index=0, item={"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": seal})
+        if isinstance(user, list): text = f"I see {user[1]['image_url'].split(';')[0]}"
+        elif items[-1].get("type") == "function_call_output": text = "Tool said: " + items[-1]["output"][:400]
+        elif user.startswith("tool "):
+            _, name, args = user.split(" ", 2); ev("response.output_item.done", output_index=1, item={"type": "function_call", "id": "fc_1", "call_id": "sealed1", "name": name, "arguments": args, "status": "completed"})
+            return ev("response.completed", response={"status": "completed", "usage": {"input_tokens": 100, "output_tokens": 9, "total_tokens": 109}})
+        else: text = "You said: " + user[:200]
+        ev("response.output_text.delta", output_index=1, delta=text[:4]); ev("response.output_text.delta", output_index=1, delta=text[4:])
+        ev("response.output_item.done", output_index=1, item={"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": text, "annotations": []}]})
+        ev("response.completed", response={"status": "completed", "usage": {"input_tokens": 100, "output_tokens": 9, "total_tokens": 109}})
 
     def refuse(self, status, wait=None, why="the fake server was told to fail"):
         out = json.dumps({"error": {"message": why}}).encode()

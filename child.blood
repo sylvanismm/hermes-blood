@@ -14,6 +14,12 @@ pub fn system32(rest: str) -> str needs { std.sys.Env } {
 /// Whatever it started is gone when this returns.
 pub fn run_child(cmd: std.sys.Command, input: str, timeout_s: u64, watch: std.sys.SignalWatcher, on_bytes: |[u8]|) -> Ending
     needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    run_watched(cmd, input, timeout_s, watch) { bytes => on_bytes(bytes); false }?
+}
+
+/// The same, but it also ends when `on_bytes` returns true. That's asked about every 50 ms, with or without output.
+pub fn run_watched(cmd: std.sys.Command, input: str, timeout_s: u64, watch: std.sys.SignalWatcher, on_bytes: |[u8]| -> bool) -> Ending
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
     let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false })?
     let end = try { drive_child(mut c, input, timeout_s, watch, on_bytes)? } catch {
         std.sys.IoError { kind, path } => { c.abort(); fail std.sys.IoError { kind, path } }
@@ -22,7 +28,7 @@ pub fn run_child(cmd: std.sys.Command, input: str, timeout_s: u64, watch: std.sy
     end
 }
 
-fn drive_child(mut c: std.sys.IoChild, input: str, timeout_s: u64, watch: std.sys.SignalWatcher, on_bytes: |[u8]|) -> Ending
+fn drive_child(mut c: std.sys.IoChild, input: str, timeout_s: u64, watch: std.sys.SignalWatcher, on_bytes: |[u8]| -> bool) -> Ending
     needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
     // A program that quits without reading its input says why on its output.
     try { c.write_all(input)? } catch { std.sys.IoError { kind: .BrokenPipe, .. } => {}, _ => ? }
@@ -35,8 +41,8 @@ fn drive_child(mut c: std.sys.IoChild, input: str, timeout_s: u64, watch: std.sy
         let quiet = false
         if open {
             let n = try { c.read_stdout_within(mut buf, 50_000_000)? } catch { std.sys.IoError { kind: .TimedOut, .. } => { quiet = true; 0 }, _ => ? }
-            // Also with nothing, about every 50 ms, which is what turns the spinner.
-            if n > 0 || quiet { on_bytes(buf) } else { open = false }
+            // Also with nothing, which is what turns the spinner.
+            if n > 0 || quiet { if on_bytes(buf) { return .Interrupted } } else { open = false }
         }
         if std.sys.Signals.try_recv(watch)? is .Some(_) { return .Interrupted }
         // Something left running in the background can hold the pipe open: the program's own exit ends the run.

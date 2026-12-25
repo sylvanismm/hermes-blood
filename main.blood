@@ -6,52 +6,76 @@ const VERSION: str = "0.2.0"
 const USAGE: str = """
 hermes                 start a chat
 hermes -q "question"   ask one question and exit
-hermes --resume ID     continue a past session
-hermes browser         log in to sites for the browser hermes uses
-hermes doctor          check that everything works
+hermes --resume ID     continue a past session; hermes -c continues the last
+hermes --tui           the chat in the whole window; also with --resume, -c and -p. --cli for the usual one
+hermes -w [NAME]       start in a git worktree of its own
+hermes -p NAME ...     use another profile
 hermes setup           add or change a provider, its model and API key
+hermes doctor          check that everything works
+hermes browser         log in to sites for the browser hermes uses
 hermes cron            scheduled jobs; hermes cron help shows how
-hermes gateway         send their results to Discord, Slack or Telegram
-hermes gateway run     answer in your Telegram chat, until Ctrl+C
+hermes gateway         connect a chat app; hermes gateway run answers there
 hermes skills          list, install and remove skills
+hermes kanban          a board of tasks that hermes works on by itself
+hermes serve           an OpenAI-style API and webhooks on this PC
+hermes help            everything else
 """
 
 const HELP: str = """
 /new              start a new session; /clear only clears the screen
-/resume [id]      list past sessions, or continue one
+/resume [id|words]   list past sessions, find one, or continue it
 /undo [N]         take back the last question, or the last N
 /retry            ask the last question again
 /branch [title]   go on in a copy of this session
 /title [title]    show or set the session's title
-/history, /save [file]   show or export the chat
-/compress         summarize older messages now
+/history, /save [file]   show or export the chat (.md, .txt, .html, .json)
+/compress [what matters]   summarize older messages now
+/context          what fills the model's window
+/rewind [N]       go back to an earlier question and change it
+/handoff          go on with this chat in your chat app
 
 /plan [task]      write a plan, change nothing
 /goal [text]      work on it turn after turn until it's reached
 /loop 5m task     do it again and again in this chat
 /bg task          a task beside this chat; /agents lists them, /stop ends them
 /btw question     ask something aside, outside the chat
-/moa question     ask your other models first (advisors in config.json)
+/moa question     ask your other models first (/moa add PROVIDER MODEL)
+/queue text       send this once the reply is over
+/busy [steer|queue|interrupt]   what a line typed during a reply does
 /review [focus]   have a subagent check the work
-/diff, /rollback [N]     show what git sees changed; undo hermes's newest N edits
+/diff [staged], /rollback [N]     show what git sees changed; undo hermes's newest N edits
 /image file [question], /paste [question]   ask about a picture
-/voice [file]     speak instead of typing; /speak reads replies aloud
-/image-model, /voice-model MODEL [PROVIDER]   what draws, what writes down speech
-/prompt           write the next message in an editor; /copy copies the last reply
+/voice [file]     speak instead of typing; /speak reads replies aloud; /wake waits for "hey hermes"
+/image-model, /voice-model, /speech-model, /video-model MODEL [PROVIDER]
+/prompt           write the next message in an editor; /copy [N] copies a reply
+!command          run a command yourself; @file:PATH, @folder:PATH, @url:ADDRESS, @diff and @staged add those to a message
 
-/memory, /skills  what is remembered; /skill-name uses a skill
+/memory [pending|approval on]   what is remembered
+/skills, /bundles   what it knows how to do; /skill-name or /bundle-name uses it
 /learn [what]     make a skill of files, pages or this chat
 /refine           save what this chat taught
+/journey, /curator   what was learned and when; tidy it up
 /init             write AGENTS.md for this project
 
-/model [PROVIDER] [MODEL]   show or change the model
-/reasoning [level], /personality [name]   how long it thinks, how it sounds
-/tools [off NAME]   list tools, turn one off or on
-/mcp, /cron       MCP servers; scheduled jobs
-/yolo             stop asking in this chat, except about dangerous things
-/status, /usage, /insights   this chat, its size, all your chats
-/quit             leave (also /exit, or Ctrl+Z then Enter)
-Ctrl+C            stop the current reply or command
+/model [PROVIDER] [MODEL], /models   show, change or list models; /fallback for when one fails
+/reasoning [level], /fast, /personality [name]   how long it thinks, how it sounds
+/tools [on|off NAME], /toolsets   list tools, turn them on or off
+/approvals [manual|smart|off]   when it asks; /yolo stops asking in this chat
+/mcp, /hooks, /plugins   servers, your own commands, and folders that add more
+/cron, /blueprint, /suggestions   scheduled jobs, and ready-made ones
+/kanban           the board of tasks
+/browser [connect|disconnect]   drive a browser that is open already
+/pet [list|NAME|scale N|off], /hatch WORDS   a mascot above the prompt
+/config, /skin, /timestamps, /verbose, /profile   settings
+/backup, /sessions, /worktree, /verify, /security, /send, /pause   see hermes help
+/status, /usage, /insights [DAYS]   this chat, its size, all your chats
+/help [word]      this list, or the lines with a word
+/quit             leave (also /exit, or Ctrl+C on an empty line)
+Ctrl+C            stop the current reply or command, or clear what is typed
+Enter, Tab        during a reply: put the line in its place, or send it afterwards
+Ctrl+P            find a command or skill by typing a part of it (also /palette)
+Esc Esc           drop what is typed; on an empty line, go back to an earlier question (also /rewind)
+Ctrl+G, Alt+V     write the message in an editor; ask about the picture in the clipboard
 A line that ends in \\ goes on in the next one. A pasted block is one message.
 """
 
@@ -64,7 +88,8 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Fs
     provide { ConsoleInput, std.tasks.PoolTasks } {
         scope {
             let pump = fork { let mine = jobs.share(); mine.pump(); mine.release() }
-            code = try { run(ui, args, watch, jobs)? } catch { Failed { msg } => { say_error(ui, msg); 1 } }
+            let wide = Ui { color: ui.color, width: if ui.color { screen_size().0 } else { ui.width } }
+            code = try { run(wide, args, watch, jobs)? } catch { Failed { msg } => { say_error(wide, msg); 1 } }
             jobs.clear(true)
             pump.join_ok()
         }
@@ -74,21 +99,35 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Fs
     code
 }
 
-fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
+fn run(plain: Ui, given: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.FsSys } fails { Failed } {
-    if args.len() == 3 && args[0] == "cron" && args[1] == "tick" { cron_tick(args[2], watch)?; return 0 }
-    if !args.is_empty() && args[0] == "cron" {
-        let here = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
-        cron_command(ui, data_dir(), here, "", [args[i].clone() for i in 1..args.len()], watch)?
-        return 0
+    if given.len() == 3 && given[0] == "cron" && given[1] == "tick" { cron_tick(given[2], watch)?; return 0 }
+    let args = given.clone()
+    let profile = ""
+    if args.len() >= 2 && (args[0] == "-p" || args[0] == "--profile") { profile = args[1].clone(); args = [args[i].clone() for i in 2..args.len()] }
+    let home = pick_home(profile)?
+    let saved = load_config(home) ?? Config {}
+    let ui = skinned(plain, saved.skin)
+    // --cli wins, so there's a way back from a setting.
+    let full = !args.contains("--cli") && (args.contains("--tui") || std.sys.Env.var_non_empty("HERMES_TUI") is .Some("1") || saved.interface == "tui")
+    if !args.contains("-q") { args = [s.clone() for s in args if s != "--tui" && s != "--cli"] }
+    let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
+    // A chat in a worktree of its own.
+    if !args.is_empty() && (args[0] == "-w" || args[0] == "--worktree") {
+        cwd = new_worktree(cwd, if args.len() > 1 { args[1].clone() } else { "" }, watch)?
+        args = []
+        ui.tell("${ui.dim("working in ${clean(cwd)}")}\n")
     }
-    if !args.is_empty() && args[0] == "skills" {
-        let here = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
-        skills_command(ui, data_dir(), here, [args[i].clone() for i in 1..args.len()], watch)?
-        return 0
-    }
+    let rest = [args[i].clone() for i in 1..std.num.max(args.len(), 1)]
+    if !args.is_empty() && args[0] == "cron" { cron_command(ui, home, cwd, "", rest, watch)?; return 0 }
+    if !args.is_empty() && args[0] == "skills" && !(rest.len() > 0 && review_writes(ui, home, "skill", rest)?) { skills_command(ui, home, cwd, rest, watch)?; return 0 }
+    if !args.is_empty() && args[0] == "skills" { return 0 }
+    if !args.is_empty() && args[0] == "vault" { vault_command(ui, home, rest, watch)?; return 0 }
     let serves = args.len() == 2 && args[0] == "gateway" && args[1] == "run"
-    if !serves && !args.is_empty() && args[0] == "gateway" { gateway_command(ui, data_dir(), [args[i].clone() for i in 1..args.len()], watch)?; return 0 }
+    let api = !args.is_empty() && args[0] == "serve"
+    let acp = args.len() == 1 && args[0] == "acp"
+    if !serves && !args.is_empty() && args[0] == "gateway" { gateway_command(ui, home, rest, watch)?; return 0 }
+    if !args.is_empty() && !args[0].starts_with("-") && !serves && !api && !acp && manage(ui, home, cwd, args, watch)? { return 0 }
     let question: str = ""
     let resume: str = ""
     let setup = false
@@ -96,16 +135,21 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
     let is_child = args.len() == 1 && args[0] == "--task"
     let mark: str = ""
     if is_child { let (m, task) = read_task()?; mark = m; question = task }
-    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") { say("${USAGE.trim()}\n"); return 0 }
-    if args.len() == 1 && (args[0] == "--version" || args[0] == "version") { say("hermes $VERSION\n"); return 0 }
-    if args.len() == 1 && args[0] == "doctor" { return if doctor(ui, data_dir(), watch) { 0 } else { 1 } }
-    if args.len() == 1 && args[0] == "browser" { open_profile(ui, data_dir(), watch)?; return 0 }
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") { ui.tell("${USAGE.trim()}\n"); return 0 }
+    if args.len() == 1 && args[0] == "help" { ui.tell("${USAGE.trim()}\n${MANAGE_USAGE.trim_end()}\n"); return 0 }
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "version") { ui.tell("hermes $VERSION\n"); return 0 }
+    if args.len() == 1 && args[0] == "doctor" { return if doctor(ui, home, watch) { 0 } else { 1 } }
+    if args.len() == 1 && args[0] == "browser" { open_profile(ui, home, watch)?; return 0 }
     if args.len() == 1 && args[0] == "setup" { setup = true }
     else if args.len() == 2 && args[0] == "-q" && !args[1].trim().is_empty() { question = args[1].clone() }
-    else if args.len() == 2 && args[0] == "--resume" { resume = args[1].clone() }
-    else if !args.is_empty() && !is_child && !serves { fail Failed { msg: "unknown arguments\n${USAGE.trim()}" } }
+    else if args.len() == 2 && args[0] == "--resume" { resume = session_of(home, args[1])? }
+    else if args.len() == 1 && (args[0] == "-c" || args[0] == "--continue") {
+        let ids = list_sessions(home)
+        if ids.is_empty() { fail Failed { msg: "there's no session yet" } }
+        resume = ids[0].clone()
+    }
+    else if !args.is_empty() && !is_child && !serves && !api && !acp { fail Failed { msg: "unknown arguments\n${USAGE.trim()}" } }
 
-    let home = data_dir()
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let input = Input { buf: std.bytes.Bytes.new() }
     let cfg = load_config(home)?
@@ -115,71 +159,99 @@ fn run(ui: Ui, args: Vec<str>, watch: std.sys.SignalWatcher, jobs: Jobs) -> u8
         if setup { return 0 }
         cfg = load_config(home)?
     }
-    let cwd = try { std.sys.cwd()? } catch { e => fail Failed { msg: io_text(e) } }
+    // The model a kanban card asks for.
+    let pinned = std.text.split_whitespace(if is_child { std.sys.Env.var_non_empty("HERMES_BLOOD_MODEL") ?? "" } else { "" })
     let providers = load_providers(home, mut cfg)?
     let .Some(now) = find_provider(providers, cfg.provider) else { fail Failed { msg: "the provider '${cfg.provider}' in config.json isn't saved. Run: hermes setup" } }
+    if pinned.len() > 0 {
+        if pinned.len() == 2 { now = find_provider(providers, pinned[0]) ?? fail Failed { msg: "the card's provider '${pinned[0]}' isn't saved" }; cfg.provider = now.name.clone(); cfg.base_url = now.base_url.clone() }
+        cfg.model = pinned[pinned.len() - 1].clone()
+    }
+    cfg = with_plugin_hooks(cfg, home)
     let secrets = env_secrets()
     // Short ones would blank out ordinary text.
     for p in providers { if p.key.len() >= 8 { secrets.push(p.key.clone()) } }
     if (try load_gateway(home)) is .Ok(.Some(g)) { secrets.push(g.secret.clone()) }
+    let draws = ui.color && tty && question.is_empty() && !is_child && !serves && !api && !acp
+    let early: Vec<Key> = []
+    if draws { ui.light = is_light(mut early) }
     let a = Agent {
-        ui, home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: now.active_key(), providers, secrets, can_ask: serves || tty && question.is_empty() && !is_child, input,
+        ui, live: new_live(ui, draws, home, cwd), home: home.clone(), cwd: cwd.clone(), cfg: cfg.clone(), key: now.active_key(), providers, secrets, can_ask: serves || acp || tty && question.is_empty() && !is_child && !api, input,
         id: fresh_id(home), system: system_prompt(home, cwd)?, msgs: [], todos: [], seen: Map.new(),
-        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [], sites: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear(), refused: [], cron_told: [], given: [], tasks: [], browser: Vec.new_linear()
+        shell: Shell { env: [] }, grants: Grants { commands: [], reads: [], writes: [], sites: [] }, jobs, is_child, web_ok: [], edits: [], mcp: Vec.new_linear(), asides: Vec.new_linear(), refused: [], cron_told: [], given: [], tasks: [], browser: Vec.new_linear(), plugins: if is_child { [] } else { load_plugins(home) }, on_card: is_child && std.sys.Env.var_non_empty("HERMES_KANBAN_TASK") is .Some(_)
     }
     defer close_agent(move a)
+    if draws && full { a.live.enter_full(); a.refresh_live() }
+    for k in early { let _ = a.live.press(k, true) }
+    if question.is_empty() && !serves && !api && !acp { auto_prune(home, cfg); if !resume.is_empty() { a.id = resume.clone() }; a.show_banner(); auto_curate(ui, home) }
+    if a.live.full.on { a.live.draw() }
     a.add_project()
     // A subagent works without MCP: each would start every server again.
     if !is_child { a.start_mcp() }
     for k in unknown_hooks(cfg) { say_error(ui, "hooks in config.json: there's no event '$k', so those hooks never run. Events: ${std.text.join([e.clone() for e in HOOK_EVENTS], ", ")}") }
     if serves {
         let .Some(g) = load_gateway(home)? else { fail Failed { msg: "no chat app is set up yet. Run: hermes gateway" } }
-        if g.kind != "Telegram" || g.chat.starts_with("-") { fail Failed { msg: "this works only in a private Telegram chat with your bot. Set that up with: hermes gateway" } }
+        if !g.listens() { fail Failed { msg: "${g.kind} can't be answered from here, or it's a group. This works only in a private chat with ${std.text.join([k.clone() for k in LISTENERS], ", ")}. Set that up with: hermes gateway" } }
         a.serve(g, watch)?
         return 0
     }
+    if acp { a.serve_editor(watch)?; return 0 }
+    if api { a.serve_api(if rest.is_empty() { SERVE_PORT } else { std.text.parse_u64(rest[0]) ?? 0 }, watch)?; return 0 }
     if !question.is_empty() {
         let ok = a.turn(question, watch)
+        if a.on_card { ok = a.finish_card(ok, watch) }
         if is_child { for w in a.refused { say("\n$mark${std.json.encode(w)}\n") } }
         if is_child && ok { say("\n$mark\n${a.msgs[a.msgs.len() - 1].content}\n") }
         return if ok { 0 } else { 1 }
     }
 
-    if ui.color { a.ui.width = screen_width() }
-    a.show_banner()
     a.cron_told = tell_results(ui, home)
     if !resume.is_empty() { a.resume(resume)? }
     let last_ctrl_c = false
     while true {
-        match a.prompt(watch) {
+        // What was queued goes before what is typed next.
+        // Typed too late to go into the reply, so it comes next.
+        let late = std.mem.replace(mut a.live.heard, [])
+        for s in std.mem.replace(mut a.live.later, []) { late.push(s.clone()) }
+        for s in late { a.queue.push(s.clone()) }
+        let next = if a.queue.is_empty() || a.stop || a.live.stopped { a.stop = false; a.prompt(watch) } else { let s = a.queue[0].clone(); let _ = a.queue.try_remove(0); if !a.live.on { say("❯ ${clean(one_line(s, 300))}\n") }; Line.Text { s } }
+        match next {
             .End => { say("\n"); break }
             .CtrlC => {
-                if last_ctrl_c { say("\n"); break }
+                if last_ctrl_c || a.live.on { say("\n"); break }
                 last_ctrl_c = true
-                say("\n${ui.dim("press Ctrl+C again to leave")}\n")
+                ui.tell("\n${ui.dim("press Ctrl+C again to leave")}\n")
             }
             .Text { s } => {
                 last_ctrl_c = false
                 if s.is_empty() { continue }
-                if !s.starts_with("/") { let _ = a.turn(s, watch); a.read_aloud(watch); continue }
-                let more = try { a.command(s, watch)? } catch { Failed { msg } => { say_error(ui, msg); true } }
+                if a.live.on && !s.starts_with("/") { a.live.show_message(s) } else if a.live.full.on { a.live.add_block(Part { kind: "slash", text: s.clone() }) } else if a.live.on { a.live.owed = false; say("\n⚙️  ${clean(one_line(s, 300))}\n") }
+                if !s.starts_with("/") {
+                    if !s.starts_with("!") { a.ask_title(s) }
+                    try { if s.starts_with("!") { a.own_command(s[1..].trim(), watch)? } else { let _ = a.turn(a.with_references(s, watch)?, watch); a.read_aloud(watch) } } catch { Failed { msg } => { log_error(home, msg); say_error(a.ui, msg) } }
+                    continue
+                }
+                let more = try { a.command(s, watch)? } catch { Failed { msg } => { log_error(home, msg); say_error(a.ui, msg); true } }
+                if a.live.full.on { a.live.full_page(capital(clean(std.text.splitn(s, " ", 2)[0][1..].clone()))) }
                 if !more { break }
             }
         }
     }
-    a.goodbye()
+    let was_full = a.live.full.on
+    a.live.leave_full()
+    a.goodbye(was_full)
     0
 }
 
 /// Asks for the provider, key and model. False when the user leaves.
 fn ask_setup(ui: Ui, home: str, cfg: Config, mut input: Input, watch: std.sys.SignalWatcher) -> bool
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
     let now = cfg.clone()
     let saved = load_providers(home, mut now)?
-    say("${ui.red("hermes")}  ${ui.dim("setup")}\n")
-    for i in 0..SHORT_LIST { say("  ${i + 1}. ${PROVIDERS[i].0}\n") }
+    ui.tell("${ui.red("hermes")}  ${ui.dim("setup")}\n")
+    for i in 0..SHORT_LIST { ui.tell("  ${i + 1}. ${PROVIDERS[i].0}\n") }
     let more = [PROVIDERS[i].0.clone() for i in SHORT_LIST..PROVIDERS.len]
-    say("${ui.dim("or the name of another: ${std.text.join(more, ", ")}\nor the URL of any OpenAI-compatible server, such as http://localhost:1234/v1. One that ends in /anthropic is used with Anthropic's API.")}\n")
+    ui.tell("${ui.dim("or the name of another: ${std.text.join(more, ", ")}\nor the URL of any OpenAI-compatible server, such as http://localhost:1234/v1. One that ends in /anthropic is used with Anthropic's API.")}\n")
     let .Some(choice) = ask_line(ui, "provider", now.provider, mut input, watch)? else { return false }
     let n = std.text.parse_u64(choice) ?? 0
     let name = if n >= 1 && n <= SHORT_LIST { PROVIDERS[n - 1].0.clone() } else if choice.contains("://") { name_for(choice) } else { std.text.ascii_lower_str(choice) }
@@ -203,7 +275,7 @@ fn ask_setup(ui: Ui, home: str, cfg: Config, mut input: Input, watch: std.sys.Si
     if !why.is_empty() { fail Failed { msg: "$why. Nothing saved." } }
 
     let models = try { list_models(url, p.active_key(), watch)? } catch { Failed { msg } => {
-        say("${ui.dim("couldn't get the list of models: ${clean(one_line(msg, 300))}")}\n")
+        ui.tell("${ui.dim("couldn't get the list of models: ${clean(one_line(msg, 300))}")}\n")
         []
     } }
     let .Some(model) = ask_line(ui, "model", old.model, mut input, watch)? else { return false }
@@ -212,20 +284,20 @@ fn ask_setup(ui: Ui, home: str, cfg: Config, mut input: Input, watch: std.sys.Si
     let size = if p.model == old.model { old.context_tokens } else { 128000 }
     let listed = false
     for m in models { if m.0 == p.model { listed = true; if m.1 > 0 { size = m.1 } } }
-    if !listed && !models.is_empty() { say("${ui.dim("the server doesn't list that model, so check the name")}\n") }
+    if !listed && !models.is_empty() { ui.tell("${ui.dim("the server doesn't list that model, so check the name")}\n") }
     let .Some(answer) = ask_line(ui, "context window in tokens", "$size", mut input, watch)? else { return false }
     p.context_tokens = std.text.parse_u64(answer.replace(",", "")) ?? 0
     if p.context_tokens < 4000 { fail Failed { msg: "the context window must be a number of at least 4000. Nothing saved." } }
     save_providers(home, saved, p)?
-    say("${ui.dim("saved in $home. Keys are in api_keys.json there, as plain text.")}\n")
-    if env_set { say("${ui.dim(if p.env_key { "HERMES_API_KEY is used for this provider." } else { "HERMES_API_KEY is set, but this provider uses its saved key." })}\n") }
+    ui.tell("${ui.dim("saved in $home. Keys are in api_keys.json there, as plain text.")}\n")
+    if env_set { ui.tell("${ui.dim(if p.env_key { "HERMES_API_KEY is used for this provider." } else { "HERMES_API_KEY is set, but this provider uses its saved key." })}\n") }
     true
 }
 
 /// One answer, where an empty line means `old`. None when the user leaves.
 fn ask_line(ui: Ui, what: str, old: str, mut input: Input, watch: std.sys.SignalWatcher) -> Option<str>
-    needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    say("$what${if old.is_empty() { "" } else { " ${ui.dim("[${clean(old)}]")}" }}: ")
+    needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    ui.tell("$what${if old.is_empty() { "" } else { " ${ui.dim("[${clean(old)}]")}" }}: ")
     let got = input.line(watch)
     let .Text { s } = got else { say("\n"); return .None }
     let v = if s.is_empty() { old.clone() } else { s }
@@ -233,7 +305,7 @@ fn ask_line(ui: Ui, what: str, old: str, mut input: Input, watch: std.sys.Signal
     .Some(v)
 }
 
-fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Failed } {
+fn Agent.resume(mut a: Agent, id: str) needs { ConsoleInput, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Failed } {
     let msgs = load_session(a.home, id)?
     a.forget_shell()
     // A session that stopped mid-call has calls without answers, which servers refuse.
@@ -244,9 +316,18 @@ fn Agent.resume(mut a: Agent, id: str) needs { std.sys.Fs, std.sys.Stdio, std.sy
     for i in 0..a.msgs.len() { a.msgs[i].blocks = "" }
     a.saved = a.msgs.len()
     a.id = id.clone()
+    a.edits = kept_edits(a.home, id)
     a.web_ok = []
     a.tokens = 0
-    say("${a.ui.dim("resumed $id: ${clean(title_of(a.home, id, a.msgs))} (${a.msgs.len()} messages)")}\n")
+    if a.live.full.on {
+        // Only what a chat before this one left goes; at the start, that's nothing.
+        if a.live.full.blocks.any({ b => b.kind == "user" }) { a.live.full.blocks = [] }
+        a.show_banner()
+        a.full_recap()
+        return
+    }
+    a.ui.tell("${a.ui.dim("resumed $id: ${clean(title_of(a.home, id, a.msgs))} (${a.msgs.len()} messages)")}\n")
+    if a.ui.color { a.show_recap() }
 }
 
 /// Drops the end of a chat from the first tool call that never got its answers.
@@ -270,10 +351,12 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
     let parts = std.text.splitn(line, " ", 2)
     let rest = if parts.len() > 1 { parts[1].trim() } else { "" }
     a.use_main()
-    match parts[0] {
-        "/quit" => return false
-        "/exit" => return false
-        "/help" => show_help(a.ui)
+    let command = plain_name(parts[0])
+    match command {
+        "/palette" if a.live.on => a.live.open_palette()
+        "/quit" => { if rest == "--delete" { drop_session(a.home, a.id) ?? (); a.saved = 0 }; return false }
+        "/help" if a.live.full.on && rest.is_empty() => a.live.add_block(Part { kind: "help" })
+        "/help" | "/palette" => show_help(a.ui, a.home, rest)
         "/new" => {
             a.msgs = []
             a.saved = 0
@@ -284,43 +367,47 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
             a.seen = Map.new()
             a.forget_shell()
             a.id = fresh_id(a.home)
+            a.edits = []
             a.system = system_prompt(a.home, a.cwd)?
             a.add_project()
-            say("${a.ui.dim("new session")}\n")
+            if a.live.full.on { a.live.full.blocks = []; a.show_banner() }
+            a.ui.tell("${a.ui.dim("new session")}\n")
         }
         "/model" => {
             if !rest.is_empty() { a.switch_model(rest)? }
-            say("${clean(a.cfg.model)} ${a.ui.dim("at ${clean(a.cfg.provider)} (${clean(a.cfg.base_url)}), ${thousands(a.cfg.context_tokens)} tokens of context")}\n")
+            a.ui.tell("${clean(a.cfg.model)} ${a.ui.dim("at ${clean(a.cfg.provider)} (${clean(a.cfg.base_url)}), ${thousands(a.cfg.context_tokens)} tokens of context")}\n")
             if rest.is_empty() {
-                for p in a.providers { if p.name != a.cfg.provider { say("${a.ui.dim("saved: ${clean(p.name)}, last used with ${clean(p.model)}")}\n") } }
+                for p in a.providers { if p.name != a.cfg.provider { a.ui.tell("${a.ui.dim("saved: ${clean(p.name)}, last used with ${clean(p.model)}")}\n") } }
             }
         }
         "/memory" => {
-            let any = false
-            for t in ["memory", "user"] {
-                let block = memory_block(a.home, t)?
-                if !block.is_empty() { say("${clean(block)}\n"); any = true }
-            }
-            if !any { say("${a.ui.dim("nothing remembered yet")}\n") }
+            memory_command(a.ui, a.home, std.text.split_whitespace(rest), watch)?
+            a.reload_settings()?
         }
         "/skills" => {
+            if review_writes(a.ui, a.home, "skill", std.text.split_whitespace(rest))? { a.reload_settings()?; return true }
+            if !rest.is_empty() { skills_command(a.ui, a.home, a.cwd, std.text.split_whitespace(rest), watch)?; return true }
             let list = find_skills(a.home)
-            for s in list { say("/${clean(s.name)}  ${a.ui.dim(clean(s.description))}\n") }
-            say("${a.ui.dim(if list.is_empty() { "no skills yet. See what comes with hermes: hermes skills" } else { "more: hermes skills" })}\n")
+            for s in list { a.ui.tell("/${clean(s.name)}  ${a.ui.dim(clean(s.description))}\n") }
+            a.ui.tell("${a.ui.dim(if list.is_empty() { "no skills yet. See what comes with hermes: /skills list" } else { "more: /skills list" })}\n")
         }
         "/resume" => {
-            if !rest.is_empty() { a.resume(rest)?; return true }
+            // An id, or else words from the chat.
+            if !rest.is_empty() && list_sessions(a.home).any({ id => id.starts_with(rest) }) { a.resume(session_of(a.home, rest)?)?; return true }
+            if !rest.is_empty() { a.ui.tell("${clean(search_sessions(a.home, if rest.starts_with("search ") { rest[7..].clone() } else { rest }, "", 15)?)}\n${a.ui.dim("/resume ID continues one")}\n"); return true }
             let ids = list_sessions(a.home)
             for i in 0..ids.len() {
                 if i == 15 { break }
-                say("${ids[i]}  ${a.ui.dim(clean(title_of(a.home, ids[i], load_session(a.home, ids[i]) ?? [])))}\n")
+                a.ui.tell("${ids[i]}  ${a.ui.dim(clean(title_of(a.home, ids[i], load_session(a.home, ids[i]) ?? [])))}\n")
             }
-            say("${a.ui.dim(if ids.is_empty() { "no sessions yet" } else { "/resume ID continues one" })}\n")
+            a.ui.tell("${a.ui.dim(if ids.is_empty() { "no sessions yet" } else { "/resume ID continues one" })}\n")
         }
         "/compress" => {
             a.stop = false
+            a.focus = rest.clone()
             let done = a.compress(watch)
-            say("${a.ui.dim(if done { "summarized; about ${thousands(a.used_tokens())} tokens now" } else if a.stop { "interrupted" } else { "nothing was summarized" })}\n")
+            a.focus = ""
+            a.ui.tell("${a.ui.dim(if done { "summarized; about ${thousands(a.used_tokens())} tokens now" } else if a.stop { "interrupted" } else { "nothing was summarized" })}\n")
         }
         "/undo" => a.undo(rest)?
         "/retry" => {
@@ -331,47 +418,84 @@ fn Agent.command(mut a: Agent, line: str, watch: std.sys.SignalWatcher) -> bool
         "/title" => a.title(rest)?
         "/save" => a.export(rest)?
         "/rollback" => a.rollback(rest)?
-        "/mcp" => a.show_mcp(watch)
-        "/plan" | "/learn" | "/init" | "/refine" => { let _ = a.turn(task_prompt(parts[0], rest), watch) }
+        "/mcp" => if rest.is_empty() { a.show_mcp(watch) } else { mcp_command(a.ui, a.home, shell_words(rest))? }
+        "/plan" | "/learn" | "/init" | "/refine" => { let _ = a.turn(task_prompt(command, rest), watch) }
         "/goal" => a.pursue(rest, watch)?
         "/loop" => a.repeat(rest, watch)?
         "/review" => a.review(rest, watch)?
+        "/moa" if rest.is_empty() || rest == "list" || rest == "clear" || rest == "check" || rest.starts_with("add ") || rest.starts_with("remove ") => { let _ = manage(a.ui, a.home, a.cwd, shell_words("moa $rest"), watch)?; a.reload_settings()? }
         "/moa" => { let _ = a.turn(a.advised(rest, watch)?, watch) }
         "/btw" => a.btw(rest, watch)?
         "/bg" => a.start_bg(rest)?
-        "/agents" => say("${clean(a.jobs.list().trim())}\n")
-        "/stop" => { a.jobs.clear(false); a.tasks = []; say("${a.ui.dim("background jobs and tasks are stopped")}\n") }
+        "/agents" => a.ui.tell("${clean(a.jobs.list().trim())}\n")
+        "/stop" => { a.jobs.clear(false); a.tasks = []; a.ui.tell("${a.ui.dim("background jobs and tasks are stopped")}\n") }
         "/personality" => a.personality(rest)?
         "/reasoning" => a.reasoning(rest)?
         "/tools" => a.show_tools(rest)?
         "/yolo" => a.toggle_yolo()
         "/status" => a.show_status()
-        "/insights" => a.insights()
-        "/history" => say("${clean(export_chat(title_of(a.home, a.id, a.msgs), a.msgs, false).trim())}\n")
+        "/pet" => a.pet_command(rest, watch)?
+        "/pet hatch" => a.hatch(rest, watch)?
+        "/insights" => show_insights(a.ui, a.home, std.text.parse_u64(rest) ?? 0)
+        "/context" => a.show_context()
+        "/rewind" if a.live.on => a.rewind_command(rest, watch)?
+        "/rewind" => { let text = a.rewind(rest, watch)?; if !text.is_empty() { let _ = a.turn(text, watch) } }
+        "/handoff" => a.handoff(watch)?
+        "/queue" => a.queue_command(rest)?
+        "/steer" => { let _ = a.turn(rest, watch) }
+        "/busy" => a.set_busy(rest)?
+        "/wake" => a.wake(watch)?
+        "/reload" => a.reload(watch)?
+        "/redraw" if a.live.full.on => a.live.seen = ""
+        "/clear" if a.live.full.on => { a.live.full.blocks = []; a.show_banner() }
+        "/redraw" => { say(if a.ui.color { "\u{1b}[2J\u{1b}[3J\u{1b}[H" } else { "\n" }); a.show_banner() }
+        "/whoami" => a.ui.tell("${profile_name(a.home)}  ${a.ui.dim("you, with everything your Windows account may do")}\n")
+        "/profile" if rest.is_empty() => a.ui.tell("${profile_name(a.home)}  ${a.ui.dim("${clean(a.home)}. hermes profile lists them all")}\n")
+        "/timestamps" | "/statusbar" | "/fast" => a.switch_setting(command, rest)?
+        "/verbose" => a.set_verbose(rest)?
+        "/autoprune" => {
+            if !rest.is_empty() { let n = if rest == "off" { 0 } else { std.text.parse_u64(rest) ?? fail Failed { msg: "use /autoprune DAYS or /autoprune off" } }; change_config(a.home) { mut c => c.prune_days = n }?; a.cfg.prune_days = n }
+            a.ui.tell("${a.ui.dim(if a.cfg.prune_days == 0 { "every chat is kept" } else { "chats nobody wrote in for ${a.cfg.prune_days} days are deleted when hermes starts, but not pinned ones" })}\n")
+        }
+        "/history" => a.ui.tell("${clean(export_chat(title_of(a.home, a.id, a.msgs), a.msgs, false).trim())}\n")
         "/clear" => say(if a.ui.color { "\u{1b}[2J\u{1b}[3J\u{1b}[H" } else { "\n" })
-        "/diff" => a.show_diff(watch)?
-        "/copy" => a.copy_reply(watch)?
+        "/diff" => a.show_diff(rest, watch)?
+        "/copy" => a.copy_reply(if rest.is_empty() { 1 } else { std.text.parse_u64(rest) ?? 0 }, watch)?
         "/image" => {
             let (path, question) = split_path(rest)
             if path.is_empty() { fail Failed { msg: "use /image FILE QUESTION, with quotes around a name with spaces" } }
             let _ = a.turn(a.image_question(path, question, watch)?, watch)
         }
+        "/browser" => a.browser_command(rest, watch)?
         "/voice" => { let _ = a.turn(a.listen(rest.trim_matches("\""), watch)?, watch); a.read_aloud(watch) }
-        "/speak" => { a.speaks = !a.speaks; say("${a.ui.dim(if a.speaks { "replies are read aloud now. Ctrl+C stops one" } else { "replies are silent again" })}\n") }
-        "/image-model" | "/voice-model" => a.media_model(parts[0], rest)?
+        "/speak" => { a.speaks = !a.speaks; a.ui.tell("${a.ui.dim(if a.speaks { "replies are read aloud now. Ctrl+C stops one" } else { "replies are silent again" })}\n") }
+        "/image-model" | "/voice-model" | "/video-model" | "/speech-model" => a.media_model(command, rest)?
         "/paste" => { let _ = a.turn(a.image_question("", rest, watch)?, watch) }
         "/prompt" => { let _ = a.turn(a.edit_prompt(rest, watch)?, watch) }
-        "/version" => say("hermes $VERSION\n")
+        "/version" => a.ui.tell("hermes $VERSION\n")
         "/cron" => { cron_command(a.ui, a.home, a.cwd, a.id, cron_words(rest), watch)?; a.reload_allowed()? }
         "/usage" => {
             let used = a.used_tokens()
             let kind = if a.tokens == 0 { "about " } else { "" }
-            say("$kind${thousands(used)} of ${thousands(a.cfg.context_tokens)} tokens (${used * 100 / std.num.max(a.cfg.context_tokens, 1)}%), ${a.msgs.len()} messages\n${a.ui.dim("summarized automatically at 50%. The limit is context_tokens in ${path_join(a.home, "config.json")}")}\n")
+            a.ui.tell("$kind${thousands(used)} of ${thousands(a.cfg.context_tokens)} tokens (${used * 100 / std.num.max(a.cfg.context_tokens, 1)}%), ${a.msgs.len()} messages\n${a.ui.dim("summarized automatically at 50%. The limit is context_tokens in ${path_join(a.home, "config.json")}")}\n")
         }
         _ => {
-            let name = parts[0][1..].clone()
+            let name = command[1..].clone()
+            let w: Vec<str> = [name.clone()]
+            for x in shell_words(rest) { w.push(x.clone()) }
+            if manage(a.ui, a.home, a.cwd, w, watch)? { a.reload_settings()?; return true }
+            for p in a.plugins.clone() {
+                let ask = p.commands.get(name) ?? ""
+                if !ask.is_empty() { let _ = a.turn("$ask${if rest.is_empty() { "" } else { "\n\n$rest" }}", watch); return true }
+            }
+            if find_bundle(a.home, name) is .Some(b) { for s in b.skills { note_skill(a.home, s, false) }; let _ = a.turn("Use the skills below.${if rest.is_empty() { "" } else { " Request: $rest" }}\n\n${b.text(a.home)?}", watch); return true }
+            if skill_dir(a.home, name).is_empty() && a.live.on {
+                say("${a.ui.paint("\u{1b}[1;31m", "Unknown command ${clean(parts[0])} — nothing was sent.")}\n${a.ui.paint("\u{1b}[1;3m${color_code(a.ui.hue(BAR_STRONG), 38)}", "Type /help for the full list.")}\n")
+                return true
+            }
             if skill_dir(a.home, name).is_empty() { fail Failed { msg: "there's no command or skill '${parts[0]}'. Try /help" } }
             let text = view_skill(a.home, name, "")?
+            note_skill(a.home, name, false)
             let _ = a.turn("Use the skill '$name' below.${if rest.is_empty() { "" } else { " Request: $rest" }}\n\n$text", watch)
         }
     }

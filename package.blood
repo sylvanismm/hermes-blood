@@ -3,6 +3,6 @@ Package {
     version: "0.1.0"
     entry: "hermes.main"
     toolchain: "0.0.21"
-    ffi: .Some { value: Ffi { symbols: ["GetStdHandle", "FlushConsoleInputBuffer", "GetModuleFileNameW", "PeekConsoleInputW", "ReadConsoleInputW", "GetConsoleScreenBufferInfo"] } }
+    ffi: .Some { value: Ffi { symbols: ["GetStdHandle", "FlushConsoleInputBuffer", "GetModuleFileNameW", "PeekConsoleInputW", "ReadConsoleInputW", "GetConsoleScreenBufferInfo", "SetStdHandle", "WriteFile", "PeekNamedPipe", "WriteConsoleW", "GetFileType", "CreateFileW", "ReadFile", "SetFilePointerEx", "SetEndOfFile", "CloseHandle", "GetConsoleMode", "SetConsoleMode"] } }
     deps: [Dep { name: "regex", source: .Blood, caps: [] }]
 }

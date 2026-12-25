@@ -1,0 +1,73 @@
+/// Notes to the model when code it just wrote has a construct that often opens a hole. The file is written either way.
+/// On with: hermes config set security_guidance true. The list follows the original's security-guidance plugin.
+namespace hermes
+
+const PY_FILES: str = ".py .pyi .ipynb"
+const JS_FILES: str = ".js .jsx .ts .tsx .mjs .cjs .mts .cts .vue .svelte"
+const PAGE_FILES: str = ".html .vue .svelte .jsx .tsx .php"
+const UNPICKLE: str = "unpickling runs code that is in the data. Use JSON for data from outside"
+const SHELL: str = "a shell runs whatever is put into its command line. Pass the program and its arguments as a list"
+const OTHER_SITE: str = "a script from another site needs integrity= and crossorigin=, or that site can change it"
+
+/// (file endings, or "" for all but texts; what to look for; what must also be on the line; what makes it fine; why)
+const HOLES: [(str, str, str, str, str); 21] = [
+    (JS_FILES, "child_process.exec|execSync(|exec(", "", "", SHELL),
+    ("", "new Function(|eval(", "", "", "this runs text as code. Parse data instead, or look names up in a table"),
+    ("", "dangerouslySetInnerHTML|document.write|.innerHTML =|.innerHTML=|.outerHTML =|.outerHTML=|.insertAdjacentHTML(", "", "", "text put in as HTML can bring scripts along. Use textContent, or clean it with DOMPurify"),
+    (PY_FILES, "pickle.load|cPickle.load|cloudpickle.load|dill.load|marshal.load|shelve.open(|joblib.load(|read_pickle(|pickle.Unpickler", "", "", UNPICKLE),
+    (PY_FILES, "np.load(|numpy.load(", "allow_pickle=True", "", UNPICKLE),
+    (PY_FILES, "torch.load(", "", "weights_only=True", "torch.load runs code that is in the file. Pass weights_only=True"),
+    (PY_FILES, "os.system(|from os import system", "", "", SHELL),
+    (PY_FILES, "subprocess.", "shell=True", "", SHELL),
+    (".go", "exec.Command(\"sh\"|exec.Command(\"bash\"|exec.Command(\"/bin/sh\"|exec.Command(\"/bin/bash\"", "", "", SHELL),
+    (PY_FILES, "yaml.load(", "", "Safe", "yaml.load can run code that is in the file. Use yaml.safe_load"),
+    (PY_FILES, "yaml.unsafe_load(", "", "", "this runs code that is in the file. Use yaml.safe_load"),
+    (JS_FILES, "crypto.createCipher(|crypto.createDecipher(", "", "", "this makes a weak key and no nonce. Use createCipheriv"),
+    ("", "AES.MODE_ECB|modes.ECB(|-ecb\"|-ecb'", "", "", "ECB shows which blocks are the same. Use AES-GCM"),
+    ("", "verify=False|verify = False|rejectUnauthorized: false|InsecureSkipVerify: true|ssl._create_unverified_context|check_hostname = False|check_hostname=False", "", "", "without checking certificates, anyone in between can read and change it. Trust the certificate instead"),
+    ("", "NODE_TLS_REJECT_UNAUTHORIZED", "0", "", "this turns certificate checks off for the whole program"),
+    (PY_FILES, "ElementTree.parse(|ElementTree.fromstring(|ET.parse(|ET.fromstring(|minidom.parse|xml.sax.parse", "", "defusedxml", "these parsers can be stalled by a hostile file. Use defusedxml"),
+    (PAGE_FILES, "<script", "src=\"http", "integrity=", OTHER_SITE),
+    (PAGE_FILES, "<script", "src=\"//", "integrity=", OTHER_SITE),
+    (".yml .yaml", "github.event.|github.head_ref", "run:", "", "a title or branch name from outside runs as a command here. Put it in env: and use the variable in quotes"),
+    (".yml .yaml", "pull_request_target", "", "", "this workflow has the repository's rights. It must not check out or run code of the pull request"),
+    (".py .js .ts .java .cs .go .rb .php", "execute(f\"|execute(f'|query(`SELECT", "", "", "values put into SQL text can change the query. Use placeholders")
+]
+
+/// Whether `what` stands in `line` and isn't the end of a longer name: `model.eval(` isn't `eval(`.
+fn stands_in(line: str, what: str) -> bool {
+    let from: u64 = 0
+    let word = std.text.is_ascii_alnum(what.byte(0))
+    while from < line.len() {
+        let k = std.text.find(line[from..], what) ?? return false
+        let at = from + k
+        if at == 0 || !word { return true }
+        let before = line.byte(at - 1)
+        if !(std.text.is_ascii_alnum(before) || before == '_' || before == '.') { return true }
+        from = at + what.len()
+    }
+    false
+}
+
+/// The notes on `text`, each once, with the first line it's about. "" when there's nothing to say.
+pub fn security_notes(path: str, text: str) -> str {
+    if text.len() > 500_000 { return "" }
+    let p = std.text.ascii_lower_str(path)
+    let prose = [".md", ".mdx", ".txt", ".rst", ".json", ".yaml", ".yml"].any({ e => p.ends_with(e) })
+    let out: Vec<str> = []
+    let said: Vec<str> = []
+    let lines = text.lines()
+    for h in HOLES {
+        let fits = if h.0.is_empty() { !prose } else { std.text.split_whitespace(h.0).any({ e => p.ends_with(e) }) }
+        if !fits { continue }
+        for i in 0..lines.len() {
+            let l = lines[i]
+            if said.contains(h.4) || !h.1.split("|").any({ w => stands_in(l, w) }) { continue }
+            let close = l.replace(" ", "")
+            if !close.contains(h.2) || !h.3.is_empty() && close.contains(h.3) { continue }
+            said.push(h.4.clone())
+            out.push("line ${i + 1}, ${one_line(l, 80)}: ${h.4}")
+        }
+    }
+    if out.is_empty() { "" } else { "\nSecurity notes on what was written. They can be wrong; fix what applies, and where it's meant, say why in a comment:\n${std.text.join(out, "\n")}" }
+}

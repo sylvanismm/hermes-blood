@@ -3,16 +3,19 @@
 namespace hermes
 
 @derive(std.Json)
-struct ImageArgs { prompt: str, path: str = "", aspect_ratio: str = "square" }
+struct ImageArgs { prompt: str, path: str = "", aspect_ratio: str = "square", images: Vec<str> = [] }
 @derive(std.Json)
 struct SpeechArgs { text: str, path: str = "", speed: i64 = 0 }
 
-const IMAGE_TOOL: str = r#"{"type":"function","function":{"name":"image_generate","description":"Make a picture from a description and save it as a file. Each one costs the user money, so make one unless they asked for more.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"What the picture shows, in detail."},"path":{"type":"string","description":"Where to save it, ending in .png. It must not exist yet. Default: image-1.png and so on in the working folder."},"aspect_ratio":{"type":"string","enum":["square","landscape","portrait"]}},"required":["prompt"]}}}"#
+const IMAGE_TOOL: str = r#"{"type":"function","function":{"name":"image_generate","description":"Make a picture from a description, or change given ones, and save it as a file. Each one costs the user money, so make one unless they asked for more.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"What the picture shows, in detail."},"path":{"type":"string","description":"Where to save it, ending in .png. It must not exist yet. Default: image-1.png and so on in the working folder."},"aspect_ratio":{"type":"string","enum":["square","landscape","portrait"]},"images":{"type":"array","items":{"type":"string"},"description":"Paths of up to 3 pictures to change or to take something from. Leave it out for a new picture."}},"required":["prompt"]}}}"#
 const SPEECH_TOOL: str = r#"{"type":"function","function":{"name":"text_to_speech","description":"Say something aloud with Windows' own voice, or save it as a sound file. Use it only when the user asks for sound.","parameters":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string","description":"Save here instead of playing it: a name ending in .wav that doesn't exist yet."},"speed":{"type":"integer","description":"From -10, very slow, to 10, very fast. 0 is normal."}},"required":["text"]}}}"#
 
-/// `/image-model` and `/voice-model`: MODEL, and a saved provider when it isn't the current one.
+/// The setting behind `/image-model` and its like.
+fn media_slot(c: Config, command: str) -> Option<Fallback> { match command { "/voice-model" => c.voice_model.clone(), "/video-model" => c.video_model.clone(), "/speech-model" => c.speech_model.clone(), _ => c.image_model.clone() } }
+fn fill_slot(mut c: Config, command: str, f: Option<Fallback>) { match command { "/voice-model" => c.voice_model = f.clone(), "/video-model" => c.video_model = f.clone(), "/speech-model" => c.speech_model = f.clone(), _ => c.image_model = f.clone() } }
+
+/// `/image-model`, `/voice-model`, `/video-model`, `/speech-model`: MODEL, and a saved provider when it isn't the current one.
 pub fn Agent.media_model(mut a: Agent, command: str, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
-    let voice = command == "/voice-model"
     let words = std.text.split_whitespace(rest)
     if words.len() > 2 { fail Failed { msg: "use $command MODEL PROVIDER, or $command off" } }
     if !words.is_empty() {
@@ -23,24 +26,29 @@ pub fn Agent.media_model(mut a: Agent, command: str, rest: str) needs { std.sys.
             if is_claude_api(p.base_url) { fail Failed { msg: "$name has no such models. Name another saved provider after the model" } }
             set = .Some(Fallback { provider: name, model: words[0].clone() })
         }
-        change_config(a.home) { mut c => if voice { c.voice_model = set.clone() } else { c.image_model = set.clone() } }?
-        if voice { a.cfg.voice_model = set } else { a.cfg.image_model = set }
+        change_config(a.home) { mut c => fill_slot(mut c, command, set.clone()) }?
+        fill_slot(mut a.cfg, command, set)
+        // Its tools belong to a group that costs money, so they're off until a model is chosen.
+        if command == "/video-model" { switch_tool(a.home, "video", words[0] != "off")?; a.reload_settings()? }
     }
-    let now = if voice { a.cfg.voice_model.clone() } else { a.cfg.image_model.clone() }
-    let what = if voice { "voice input" } else { "making pictures" }
-    say("${a.ui.dim(if now is .Some(f) { "$what: ${clean(f.model)} at ${clean(f.provider)}" } else { "$what is off. Turn it on with: $command MODEL PROVIDER" })}\n")
+    let what = match command { "/voice-model" => "voice input", "/video-model" => "making videos", "/speech-model" => "speech from a server", _ => "making pictures" }
+    a.ui.tell("${a.ui.dim(if media_slot(a.cfg, command) is .Some(f) { "$what: ${clean(f.model)} at ${clean(f.provider)}" } else if command == "/speech-model" { "speech uses Windows' own voice. For a server's voice: $command MODEL:VOICE PROVIDER" } else { "$what is off. Turn it on with: $command MODEL PROVIDER" })}\n")
 }
 
+/// The host of a saved provider, or "".
+fn Agent.host_of_provider(a: Agent, f: Fallback) -> str { if find_provider(a.providers, f.provider) is .Some(p) { host_of(p.base_url) } else { "" } }
+
 /// Sends a request about pictures or sound to `path` at the provider and returns the answer.
-fn Agent.ask_media(a: Agent, f: Fallback, path: str, more: str, watch: std.sys.SignalWatcher) -> std.json.Value
-    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+fn Agent.ask_media(mut a: Agent, f: Fallback, path: str, more: str, watch: std.sys.SignalWatcher) -> std.json.Value
+    needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let .Some(p) = find_provider(a.providers, f.provider) else { fail Failed { msg: "'${f.provider}' isn't a saved provider any more" } }
     let key = p.active_key()
     let lines = curl_lines("${p.base_url.trim_matches("/")}$path", p.base_url, key)
     // curl writes a form's own type, with its boundary.
     if more.starts_with("form") { lines = lines.replace("header = \"Content-Type: application/json\"\n", "") }
-    let body = call_server(p.base_url, key, "$lines$more", 300, watch)?
-    std.json.Value.parse(body) ?? fail Failed { msg: "the answer made no sense" }
+    let body = try call_server(p.base_url, key, "$lines$more", 300, watch) { a.live.tick(watch) }
+    a.live.wipe()
+    std.json.Value.parse(body?) ?? fail Failed { msg: "the answer made no sense" }
 }
 
 /// A new file's path, after the question that writing there may need.
@@ -62,27 +70,49 @@ pub fn Agent.make_image(mut a: Agent, x: ImageArgs, watch: std.sys.SignalWatcher
     let n: u64 = 1
     while name.is_empty() { if !(std.sys.Fs.exists(path_join(a.cwd, "image-$n.png")) ?? false) { name = "image-$n.png" }; n += 1 }
     let path = a.new_file(name, "a picture", watch)?
-    let wide = x.aspect_ratio == "landscape"
-    let flat = wide || x.aspect_ratio == "portrait"
+    if x.images.len() > 3 { fail Failed { msg: "3 pictures at most" } }
+    let images = [full_path(i, a.cwd) for i in x.images]
+    for i in images { a.check_read(i, watch)? }
+    let bytes = a.draw_picture(x.prompt, x.aspect_ratio, images, watch)?
+    save_bytes(path, bytes)?
+    a.note("saved ${clean(path)}")
+    "Saved $path (${bytes.len()} bytes)."
+}
+
+/// Has the image model draw `prompt`, from up to 3 pictures by their full paths.
+pub fn Agent.draw_picture(mut a: Agent, prompt: str, ratio: str, images: Vec<str>, watch: std.sys.SignalWatcher) -> Vec<u8>
+    needs { std.sys.Dns, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let .Some(f) = a.cfg.image_model.clone() else { fail Failed { msg: "no image model is set. The user can set one with /image-model" } }
+    let wide = ratio == "landscape"
+    let flat = wide || ratio == "portrait"
     let shape = if f.provider == "xai" { "\"aspect_ratio\":\"${if !flat { "1:1" } else if wide { "16:9" } else { "9:16" }}\"" } else {
         let long = if f.model.contains("dall-e-3") { "1792" } else { "1536" }
         "\"size\":\"${if !flat { "1024x1024" } else if wide { "${long}x1024" } else { "1024x$long" }}\""
     }
-    let ask = "{\"model\":${std.json.encode(f.model)},\"prompt\":${std.json.encode(x.prompt)},\"n\":1,$shape}"
-    let v = try { a.ask_media(f, "/images/generations", "data-raw = \"${curl_quote(ask)}\"\n", watch)? } catch { Failed { msg } => { if msg == "interrupted" { a.stop = true }; fail Failed { msg } } }
+    let step = if images.is_empty() || a.host_of_provider(f) == "openrouter.ai" { "/images/generations" } else { "/images/edits" }
+    let more = ""
+    let links: Vec<str> = []
+    for i in images { links.push("{\"type\":\"image_url\",\"${if a.host_of_provider(f) == "openrouter.ai" { "image_url\":{\"url\":${std.json.encode(picture_url(i)?)}}" } else { "url\":${std.json.encode(picture_url(i)?)}" }}}") }
+    if !links.is_empty() && f.provider != "xai" && step == "/images/edits" {
+        // OpenAI takes them as a form.
+        for i in images { more.push("form = \"${curl_quote("image[]=@\"${i.replace("\\", "/")}\"")}\"\n") }
+        for (k, v) in [("model", f.model.clone()), ("prompt", prompt.clone())] { more.push("form-string = \"${curl_quote("$k=$v")}\"\n") }
+    } else {
+        let given = if links.is_empty() { "" } else if step == "/images/generations" { ",\"input_references\":[${std.text.join(links, ",")}]" } else if links.len() == 1 { ",\"image\":${links[0]}" } else { ",\"images\":[${std.text.join(links, ",")}]" }
+        more = json_lines("{\"model\":${std.json.encode(f.model)},\"prompt\":${std.json.encode(prompt)},\"n\":1,$shape$given}")
+    }
+    let v = try { a.ask_media(f, step, more, watch)? } catch { Failed { msg } => { if msg == "interrupted" { a.stop = true }; fail Failed { msg } } }
     let first = (dig(v, ["data"])).at(0) ?? fail Failed { msg: "the answer has no picture in it" }
     let bytes: Vec<u8> = []
     let coded = field(first, "b64_json")
     if coded.is_empty() {
         let u = web_url(field(first, "url"))?
-        let got = curl_fetch(page_config(u, public_addresses(u)?), watch, mut a.stop)?
+        let got = a.fetch(page_config(u, public_addresses(u)?), watch)?
         if got.status != 200 { fail Failed { msg: "the picture's address answered HTTP ${got.status}" } }
         bytes = got.body.clone()
     } else { bytes = std.enc.base64_decode_vec(std.bytes.of_str(coded), .Standard) ?? [] }
     if image_type(bytes).is_empty() { fail Failed { msg: "what came back isn't a picture" } }
-    save_bytes(path, bytes)?
-    say("  ${a.ui.dim("saved ${clean(path)}")}\n")
-    "Saved $path (${bytes.len()} bytes)."
+    bytes
 }
 
 fn save_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Failed } {
@@ -95,8 +125,43 @@ fn speak(text: str, file: str, speed: i64, watch: std.sys.SignalWatcher) needs {
         ["HERMES_FILE=$file", "HERMES_SPEED=${std.num.max(-10i64, std.num.min(10i64, speed))}"], text, 600, watch)?
 }
 
+/// Servers that stream sound leave its length open in the header, which Windows' player won't take.
+pub fn fix_wav(b: Vec<u8>) -> Vec<u8> {
+    let out = b.clone()
+    if b.len() < 44 || b[0] != 'R' || b[1] != 'I' || b[2] != 'F' || b[3] != 'F' { return out }
+    for i in 0..4 { out[4 + i] = ((b.len() - 8) >> (8 * i) & 255).to_u8() }
+    for at in 12..std.num.min(b.len() - 8, 4000) {
+        if b[at] != 'd' || b[at + 1] != 'a' || b[at + 2] != 't' || b[at + 3] != 'a' { continue }
+        for i in 0..4 { out[at + 4 + i] = ((b.len() - at - 8) >> (8 * i) & 255).to_u8() }
+        break
+    }
+    out
+}
+
+/// Says `text` or saves it in `file`, with the chosen server's voice or else Windows' own.
+fn Agent.say_text(mut a: Agent, text: str, file: str, speed: i64, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let .Some(f) = a.cfg.speech_model.clone() else { speak(text, file, speed, watch)?; return }
+    let at = f.model.rfind(":") ?? f.model.len()
+    let voice = if at < f.model.len() { f.model[at + 1..].clone() } else { "alloy" }
+    let path = if file.is_empty() { path_join(a.home, "speech-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}.wav") } else { file.clone() }
+    let quick = ["0.5", "0.6", "0.7", "0.8", "0.9", "1", "1.1", "1.2", "1.4", "1.7", "2"][((std.num.clamp(speed, -10, 10) + 10) / 2).to_u64()]
+    let r = try {
+        let .Some(p) = find_provider(a.providers, f.provider) else { fail Failed { msg: "'${f.provider}' isn't a saved provider any more" } }
+        // shortcut: one request for all of it, so long texts start late; send sentence by sentence if that annoys.
+        let body = "{\"model\":${std.json.encode(f.model[0..at])},\"voice\":${std.json.encode(voice)},\"input\":${std.json.encode(clip(text, 4000))},\"speed\":$quick,\"response_format\":\"wav\"}"
+        let _ = call_server(p.base_url, p.active_key(), "${curl_lines("${p.base_url.trim_matches("/")}/audio/speech", p.base_url, p.active_key())}${json_lines(body)}output = \"${curl_quote(path)}\"\n", 300, watch) { a.live.tick(watch) }?
+        a.live.wipe()
+        let sound = try { std.sys.Fs.read_regular_bounded(path, 100_000_000)? } catch { _ => fail Failed { msg: "no sound came back" } }
+        save_bytes(path, fix_wav(sound.view_of().to_vec()))?
+        if file.is_empty() { let _ = powershell("(New-Object Media.SoundPlayer $$env:HERMES_FILE).PlaySync()", ["HERMES_FILE=$path"], "", 600, watch)? }
+    }
+    if file.is_empty() || r is .Err(_) { std.sys.Fs.remove(path) ?? () }
+    r?
+}
+
 pub fn Agent.speech(mut a: Agent, x: SpeechArgs, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     a.mark("text_to_speech", x.text)
     if x.text.trim().is_empty() { fail Failed { msg: "the text is empty" } }
     if x.text.len() > 20000 { fail Failed { msg: "the text is over 20,000 characters. Split it" } }
@@ -106,7 +171,7 @@ pub fn Agent.speech(mut a: Agent, x: SpeechArgs, watch: std.sys.SignalWatcher) -
         path = a.new_file(x.path, "speech", watch)?
         try { std.sys.Fs.make_dir_all(path_parent(path))? } catch { e => fail Failed { msg: io_text(e) } }
     }
-    try { speak(x.text, path, x.speed, watch)? } catch { Failed { msg } => { if msg == "interrupted" { a.stop = true }; fail Failed { msg } } }
+    try { a.say_text(x.text, path, x.speed, watch)? } catch { Failed { msg } => { if msg == "interrupted" { a.stop = true }; fail Failed { msg } } }
     if path.is_empty() { "Said it aloud." } else { "Saved $path." }
 }
 
@@ -122,11 +187,11 @@ pub fn spoken(text: str) -> str {
 }
 
 /// Reads the last reply aloud when /speak is on.
-pub fn Agent.read_aloud(a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+pub fn Agent.read_aloud(mut a: Agent, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     if !a.speaks || a.msgs.is_empty() || a.msgs[a.msgs.len() - 1].role != "assistant" { return }
     let text = spoken(a.msgs[a.msgs.len() - 1].content)
     if text.is_empty() { return }
-    try { speak(text, "", 0, watch)? } catch { Failed { msg } => if msg != "interrupted" { say_error(a.ui, "couldn't speak: $msg") } }
+    try { a.say_text(text, "", 0, watch)? } catch { Failed { msg } => if msg != "interrupted" { say_error(a.ui, "couldn't speak: $msg") } }
 }
 
 /// `/voice`: what the user says, or what a sound file says, as text.
@@ -137,7 +202,7 @@ pub fn Agent.listen(mut a: Agent, file: str, watch: std.sys.SignalWatcher) -> st
     let path = if given { full_path(file, a.cwd) } else { path_join(a.home, "voice-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}.wav") }
     if !given {
         try { a.record(path, watch)? } catch { Failed { msg } => { std.sys.Fs.remove(path) ?? (); fail Failed { msg } } }
-        say("${a.ui.dim("writing it down...")}\n")
+        a.ui.tell("${a.ui.dim("writing it down...")}\n")
     }
     let size = if (try std.sys.Fs.stat(path)) is .Ok(s) { s.len } else { 0 }
     let v = try {
@@ -149,7 +214,7 @@ pub fn Agent.listen(mut a: Agent, file: str, watch: std.sys.SignalWatcher) -> st
     if !given { std.sys.Fs.remove(path) ?? () }
     let text = field(v, "text").trim()
     if text.is_empty() { fail Failed { msg: "nothing was understood" } }
-    say("${a.ui.red("❯")} ${clean(text)}\n")
+    a.ui.tell("${a.ui.red("❯")} ${clean(text)}\n")
     text
 }
 
@@ -163,14 +228,30 @@ fn Agent.record(mut a: Agent, path: str, watch: std.sys.SignalWatcher)
         go 'set r time format ms bitspersample 16 channels 1 samplespersec 16000 bytespersec 32000 alignment 2'
         go 'record r'
         [Console]::Out.WriteLine('on')
-        [void][Console]::In.ReadToEnd()
+        if ($$env:HERMES_FREE) {
+          # Ends 1.5 s after the last word, or after 8 s without one, or after 2 minutes.
+          $$b = New-Object System.Text.StringBuilder 64; $$quiet = 0; $$spoke = $$false; go 'status r level wait'
+          for ($$i = 0; $$i -lt 1200; $$i++) {
+            Start-Sleep -Milliseconds 100; [void]$$m::mciSendString('status r level', $$b, 64, [IntPtr]::Zero)
+            if ([int]$$b.ToString() -gt 900) { $$spoke = $$true; $$quiet = 0 } else { $$quiet++ }
+            if ($$quiet -ge $$(if ($$spoke) { 15 } else { 80 })) { break }
+          }
+          if (-not $$spoke) { exit 3 }
+        } else { [void][Console]::In.ReadToEnd() }
         go 'stop r'; go ('save r "' + $$env:HERMES_FILE + '"'); go 'close r'
-        """, ["HERMES_FILE=$path"])
+        """, ["HERMES_FILE=$path", "HERMES_FREE=${if a.hands_free { "1" } else { "" }}"])
     let c = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false })? } catch { e => fail Failed { msg: "couldn't start PowerShell: ${io_text(e)}" } }
     let heard = std.bytes.Bytes.new()
     let _ = c.read_stdout_within(mut heard, 20_000_000_000) ?? 0
     if !std.text.from_utf8_lossy(heard).starts_with("on") { c.abort(); fail Failed { msg: "the microphone can't be used. Check that one is connected, and in Windows' settings, Privacy, Microphone" } }
-    let answer = try { read_answer(a.ui, mut a.input, "${a.ui.red("recording")} ${a.ui.dim("Enter ends it, Ctrl+C drops it")} ", watch)? } catch { Failed { msg } => { c.abort(); fail Failed { msg } } }
+    if a.hands_free {
+        a.ui.tell("${a.ui.red("listening")}\n")
+        while (c.wait_within(50_000_000) ?? .None) is .None { if !wait_tick(watch) { c.abort(); fail Failed { msg: "dropped" } } }
+        c.abort()
+        if !(std.sys.Fs.exists(path) ?? false) { fail Failed { msg: "nothing was said" } }
+        return
+    }
+    let answer = try { read_answer(a.ui, mut a.input, a.ui.margin("${a.ui.red("recording")} ${a.ui.dim("Enter ends it, Ctrl+C drops it")} "), watch)? } catch { Failed { msg } => { c.abort(); fail Failed { msg } } }
     if answer is .None { c.abort(); fail Failed { msg: "dropped" } }
     c.close_stdin()
     let _ = c.wait_within(20_000_000_000) ?? .None

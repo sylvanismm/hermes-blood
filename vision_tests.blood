@@ -8,9 +8,9 @@ test "images are known by their content" {
 }
 
 test "an image request is valid JSON for both APIs" {
-    for url in ["https://api.anthropic.com", "https://openrouter.ai/api/v1"] {
+    for url in ["https://api.anthropic.com", "https://openrouter.ai/api/v1", "https://api.openai.com/v1"] {
         let doc = std.json.Doc.parse(image_body(Config { base_url: url.clone(), model: "m" }, "what \"is\" it?", "image/png", "QUJD"))?
-        let .Some(msgs) = doc.root().get("messages") else { assert false; return }
+        let .Some(msgs) = doc.root().get(if speaks_responses(url) { "input" } else { "messages" }) else { assert false; return }
         let .Some(m) = msgs.at(0) else { assert false; return }
         let .Some(parts) = m.get("content") else { assert false; return }
         assert parts.len() == 2

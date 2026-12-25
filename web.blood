@@ -94,15 +94,21 @@ pub fn page_config(u: std.url.Url, ips: Vec<str>) -> str {
 struct Fetched { status: u64, kind: str, next: str, body: Vec<u8>, cut: bool }
 
 fn Agent.fetch(mut a: Agent, config: str, watch: std.sys.SignalWatcher) -> Fetched
-    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } { curl_fetch(config, watch, mut a.stop)? }
+    needs { std.sys.Fs, std.sys.Stdio, ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let stop = false
+    let got = try curl_fetch(config, watch, mut stop) { a.live.tick(watch) }
+    a.stop = a.stop || stop
+    a.live.wipe()
+    got?
+}
 
-/// `stop` is set when the user pressed Ctrl+C.
-pub fn curl_fetch(config: str, watch: std.sys.SignalWatcher, mut stop: bool) -> Fetched
+/// `stop` is set when the user pressed Ctrl+C, or `wait`, asked all along, returned true.
+pub fn curl_fetch(config: str, watch: std.sys.SignalWatcher, mut stop: bool, wait: || -> bool) -> Fetched
     needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let cmd = std.sys.command(system32("curl.exe"))
     cmd.args = ["-q", "-s", "-N", "-K", "-"]
     let got = std.bytes.Bytes.new()
-    let end = try { run_child(cmd, config, 40, watch) { bytes => if got.len() < 6_000_000 { got.push_bytes(bytes) } }? } catch { e => fail Failed { msg: "couldn't run curl.exe: ${io_text(e)}" } }
+    let end = try { run_watched(cmd, config, 40, watch) { bytes => if got.len() < 6_000_000 { got.push_bytes(bytes) }; wait() }? } catch { e => fail Failed { msg: "couldn't run curl.exe: ${io_text(e)}" } }
     if end is .Interrupted { stop = true; fail Failed { msg: "interrupted by the user" } }
     let .Exited { code, .. } = end else { fail Failed { msg: "the site took too long" } }
     // curl's own lines come last, and none of them can hold a line break.
@@ -115,7 +121,8 @@ pub fn curl_fetch(config: str, watch: std.sys.SignalWatcher, mut stop: bool) -> 
     if code == 63 && got.len() <= trailer { fail Failed { msg: "that file is over 5 MB" } }
     if code == 28 { fail Failed { msg: "the site took longer than 30 seconds" } }
     if code != 0 && code != 63 { fail Failed { msg: "couldn't fetch it: ${one_line(parts[4], 200)}" } }
-    Fetched { status: std.text.parse_u64(parts[1][5..]) ?? 0, kind: std.text.ascii_lower_str(parts[2]), next: parts[3].clone(), body: got.view_of()[0..got.len() - std.num.min(trailer, got.len())].to_vec(), cut: code == 63 }
+    // With the page saved to a file, curl ends its own lines with \r\n.
+    Fetched { status: std.text.parse_u64(parts[1][5..].trim()) ?? 0, kind: std.text.ascii_lower_str(parts[2]).trim(), next: parts[3].trim(), body: got.view_of()[0..got.len() - std.num.min(trailer, got.len())].to_vec(), cut: code == 63 }
 }
 
 /// Outside text between marks. The code in them is made up on the spot, so a page can't fake the end mark.
@@ -138,8 +145,9 @@ fn Agent.check_site(mut a: Agent, u: std.url.Url, watch: std.sys.SignalWatcher) 
 }
 
 /// All of it on screen, unlike `Agent.mark`: what is sent out mustn't hide behind a "...".
-fn Agent.mark_sent(a: Agent, name: str, what: str) needs { std.sys.Stdio } {
-    say(tool_row(a.ui, name, reveal(one_line(what, MAX_URL))))
+fn Agent.mark_sent(mut a: Agent, name: str, what: str) needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let text = reveal(one_line(what, MAX_URL))
+    if a.ui.color { a.show_doing(name, text) } else { say(tool_row(name, text)) }
 }
 
 pub fn Agent.web_extract(mut a: Agent, x: ExtractArgs, watch: std.sys.SignalWatcher) -> str
@@ -151,13 +159,13 @@ pub fn Agent.web_extract(mut a: Agent, x: ExtractArgs, watch: std.sys.SignalWatc
         let got = a.fetch(page_config(u, public_addresses(u)?), watch)?
         if got.status >= 300 && got.status < 400 && !got.next.is_empty() {
             let next = try { u.resolve(got.next)? } catch { std.Malformed { .. } => fail Failed { msg: "the site redirects to a broken address" } }
-            say("  ${a.ui.dim("redirects to ${reveal(one_line(next.text, MAX_URL))}")}\n")
+            a.live.tell("  ${a.ui.dim("redirects to ${reveal(one_line(next.text, MAX_URL))}")}\n")
             u = web_url(next.text)?
             continue
         }
         if got.status < 200 || got.status >= 300 { fail Failed { msg: "${site_of(u)} answered HTTP ${got.status}" } }
         let text = page_text(got.body, got.kind, got.cut, u)?
-        say("  ${a.ui.dim("${thousands(text.len())} bytes of text")}\n")
+        a.note("${thousands(text.len())} bytes of text")
         if x.offset > 0 && x.offset >= text.len() { fail Failed { msg: "the text is ${text.len()} bytes long, so there's nothing at offset ${x.offset}" } }
         let from = text.floor_char_boundary(x.offset)
         let to = text.floor_char_boundary(std.num.min(from + PAGE_PART, text.len()))
@@ -214,22 +222,24 @@ pub fn read_hits(body: str, path: Vec<str>, max: u64) -> Vec<Hit> fails { Failed
     let out: Vec<Hit> = []
     for i in 0..std.num.min(v.len(), max) {
         let .Some(h) = v.at_view(i) else { break }
-        let text = "${field(h, "snippet")}${field(h, "description")}"
-        if h.get_view("excerpts") is .Some(list) { for k in 0..list.len() { if list.at_view(k) is .Some(e) { text.push("${e.as_str() ?? ""} ") } } }
+        let text = "${field(h, "snippet")}${field(h, "description")}${field(h, "content")}"
+        for part in ["excerpts", "highlights"] { if h.get_view(part) is .Some(list) { for k in 0..list.len() { if list.at_view(k) is .Some(e) { text.push("${e.as_str() ?? ""} ") } } } }
         out.push(Hit { title: field(h, "title"), url: field(h, "url"), snippet: text })
     }
     out
 }
 
 pub fn Agent.web_search(mut a: Agent, x: WebSearchArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random } fails { Failed } {
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random } fails { Failed } {
     let q = x.query.trim()
     if q.is_empty() { fail Failed { msg: "the query is empty" } }
     if char_count(q) > MAX_QUERY { fail Failed { msg: "the query is over $MAX_QUERY characters" } }
     let max = if x.limit == 0 || x.limit > 10 { 10 } else { x.limit }
     let brave = (std.sys.Env.var_non_empty("BRAVE_SEARCH_API_KEY") ?? "").trim()
     let post = "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json, text/event-stream\"\n"
-    if !brave.is_empty() {
+    let chosen = std.text.split_whitespace(a.cfg.search)
+    if !chosen.is_empty() && !["brave", "keenable", "parallel"].any({ s => s == chosen[0] }) { return a.chosen_search(chosen, q, max, "${post}", watch)? }
+    if chosen.is_empty() && !brave.is_empty() || !chosen.is_empty() && chosen[0] == "brave" {
         let query: str = ""
         std.url.encode_component(mut query, q)
         let hits = a.ask_search("api.search.brave.com", "/res/v1/web/search?q=$query&count=$max", "header = \"X-Subscription-Token: ${curl_quote(brave)}\"\n", q, ["web", "results"], max, watch)?
@@ -238,20 +248,49 @@ pub fn Agent.web_search(mut a: Agent, x: WebSearchArgs, watch: std.sys.SignalWat
         return show_hits(hits)
     }
     let word = std.json.encode(q)
-    try {
+    if chosen.is_empty() || chosen[0] == "keenable" { try {
         return show_hits(a.ask_search("api.keenable.ai", "/v1/search/public", "${post}header = \"X-Keenable-Title: hermes\"\ndata-raw = \"${curl_quote("{\"query\":$word,\"max_results\":$max}")}\"\n", q, ["results"], max, watch)?)
     } catch { Failed { msg } => {
         if a.stop { fail Failed { msg } }
-        say("  ${a.ui.dim("${clean(msg)}; trying another service")}\n")
-    } }
+        a.live.tell("  ${a.ui.dim("${clean(msg)}; trying another service")}\n")
+    } } }
     let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search\",\"arguments\":{\"objective\":$word,\"search_queries\":[$word]}}}"
     show_hits(a.ask_search("search.parallel.ai", "/mcp", "${post}data-raw = \"${curl_quote(call)}\"\n", q, ["result", "content", "0", "text", "results"], max, watch)?)
 }
 
+/// The services that need a key of the user's own, or a server of theirs: `search` in config.json names one.
+fn Agent.chosen_search(mut a: Agent, chosen: Vec<str>, q: str, max: u64, post: str, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let name = chosen[0].clone()
+    if name == "xai" || name == "openai" {
+        let host = if name == "xai" { "api.x.ai" } else { "api.openai.com" }
+        let .Some(p) = a.providers.find({ p => host_of(p.base_url) == host }) else { fail Failed { msg: "web_search is set to $name, which isn't a saved provider: hermes setup" } }
+        a.mark_sent("web_search", "$q (at $host)")
+        return untrusted("Search results, as a model at $host summed them up", a.ask_searcher(Fallback { provider: p.name.clone(), model: if chosen.len() > 1 { chosen[1].clone() } else { p.model.clone() } }, q, "{\"type\":\"web_search\"}", watch)?)
+    }
+    if name == "searxng" {
+        if chosen.len() < 2 { fail Failed { msg: "searxng needs its address: hermes config set search \"searxng http://localhost:8888\"" } }
+        let query: str = ""
+        std.url.encode_component(mut query, q)
+        return show_hits(a.ask_search(chosen[1].trim_matches("/"), "/search?format=json&q=$query", "", q, ["results"], max, watch)?)
+    }
+    let word = std.json.encode(q)
+    let (host, path, var, head, body, list) = match name {
+        "exa" => ("api.exa.ai", "/search", "EXA_API_KEY", "x-api-key: ", "{\"query\":$word,\"numResults\":$max,\"contents\":{\"highlights\":true}}", "results")
+        "tavily" => ("api.tavily.com", "/search", "TAVILY_API_KEY", "Authorization: Bearer ", "{\"query\":$word,\"max_results\":$max}", "results")
+        "firecrawl" => ("api.firecrawl.dev", "/v2/search", "FIRECRAWL_API_KEY", "Authorization: Bearer ", "{\"query\":$word,\"limit\":$max}", "data web")
+        "perplexity" => ("api.perplexity.ai", "/search", "PERPLEXITY_API_KEY", "Authorization: Bearer ", "{\"query\":$word,\"max_results\":$max}", "results")
+        _ => fail Failed { msg: "the setting search names '$name'. It can be brave, keenable, parallel, exa, tavily, firecrawl, perplexity, xai, openai or searxng ADDRESS" }
+    }
+    let key = (std.sys.Env.var_non_empty(var) ?? "").trim()
+    if key.is_empty() { fail Failed { msg: "web_search is set to $name, which needs the environment variable $var" } }
+    show_hits(a.ask_search(host, path, "${post}header = \"$head${curl_quote(key)}\"\ndata-raw = \"${curl_quote(body)}\"\n", q, std.text.split_whitespace(list), max, watch)?)
+}
+
 fn Agent.ask_search(mut a: Agent, host: str, path: str, more: str, q: str, list: Vec<str>, max: u64, watch: std.sys.SignalWatcher) -> Vec<Hit>
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     a.mark_sent("web_search", "$q (at $host)")
-    let base = if test_port() > 0 { "http://127.0.0.1:${test_port()}/$host" } else { "https://$host" }
+    let base = if test_port() > 0 { "http://127.0.0.1:${test_port()}/${host_of(host)}" } else if host.contains("://") { host.clone() } else { "https://$host" }
     let got = a.fetch("url = \"$base$path\"\n$more$CURL_LIMITS", watch)?
     if got.status != 200 { fail Failed { msg: "$host answered HTTP ${got.status}" } }
     read_hits(std.text.from_utf8_lossy(got.body), list, max)?

@@ -25,7 +25,7 @@ struct Worker {
 }
 
 /// Sorts new output into progress and the answer, which is everything after the mark.
-fn Worker.read(mut w: Worker, mark: str, ui: Ui) needs { std.sys.Process, std.sys.Stdio } {
+fn Worker.read(mut w: Worker, mark: str, of: u64, mut live: Live) needs { std.sys.Process, std.sys.Stdio } {
     w.job.pump()
     let bytes = std.mem.replace(mut w.job.out, std.bytes.Bytes.new())
     for i in 0..bytes.len() {
@@ -35,15 +35,20 @@ fn Worker.read(mut w: Worker, mark: str, ui: Ui) needs { std.sys.Process, std.sy
         if w.has_answer { w.answer.push("$l\n") }
         else if l == mark { w.has_answer = true }
         else if !l.starts_with(mark) {
-            if l.starts_with("• ") { say("  ${ui.dim(clean(one_line("${w.n} $l", 110)))}\n") }
+            if l.starts_with("• ") {
+                let step = std.text.splitn(clean(one_line(l, 200)), " ", 3)
+                if live.ui.color { live.tell("   ${if of > 1 { "[${w.n}/$of] " } else { "" }}├─ ${tool_word(step[1]).0} ${step[1]}${if step.len() > 2 && !step[2].is_empty() { "  \"${clip(step[2], 60)}\"" } else { "" }}\n") } else { say("  ${one_line("${w.n} ${clean(l)}", 110)}\n") }
+            }
             if !l.trim().is_empty() { w.last = l }
         }
     }
 }
 
 pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Random, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
-    a.mark("delegate_task", "${x.tasks.len()} task${if x.tasks.len() == 1 { "" } else { "s" }}")
+    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
+    let all = x.tasks.len()
+    let goals = std.text.join([one_line(t.goal, 60) for t in x.tasks], " | ")
+    a.marks("delegate_task", "$all task${if all == 1 { "" } else { "s" }}", if all == 1 { goals } else { "${all}x: $goals" })
     if x.tasks.is_empty() { fail Failed { msg: "tasks is empty" } }
     for t in x.tasks { if t.goal.trim().is_empty() { fail Failed { msg: "every task needs a goal" } } }
     let mark = new_mark()?
@@ -55,22 +60,23 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
         let running: u64 = 0
         for i in 0..workers.len() {
             if !workers[i].job.is_running() { continue }
-            workers[i].read(mark, a.ui)
+            workers[i].read(mark, all, mut a.live)
             let took = (std.sys.Clock.now() - workers[i].start) / 1_000_000_000
             if took >= a.cfg.subagent_seconds { workers[i].job.stop("stopped after ${a.cfg.subagent_seconds} seconds") }
             if workers[i].job.is_running() { running += 1; continue }
             let w = workers[i]
             let good = w.job.ok && w.has_answer
             results[w.n - 1] = if good { w.answer.trim() } else { "failed: ${w.job.end}. ${w.last}" }
-            say("  ${a.ui.dim("${w.n} ${if good { "done" } else { "failed" }}, $took s")}\n")
+            if !a.ui.color { say("  ${w.n} ${if good { "done" } else { "failed" }}, $took s\n") } else { a.live.tell("  ${if good { "✓" } else { "✗" }} [${w.n}/$all] ${clean(one_line(x.tasks[w.n - 1].goal, 40))}  (${took}s)${if good { "" } else { " — ${clean(one_line(w.last, 120))}" }}\n") }
         }
         if next < x.tasks.len() && running < std.num.max(a.cfg.subagents, 1) {
             let t = x.tasks[next]
             next += 1
-            say("  ${a.ui.dim(clean(one_line("$next start: ${t.goal}", 110)))}\n")
+            a.note(clean(one_line("$next start: ${t.goal}", 110)))
             let cmd = std.sys.command(exe)
             cmd.args = ["--task"]
             cmd.cwd = a.cwd.clone()
+            cmd.env = .Some(child_env(a.home, []))
             match try start_job("$next", t.goal, cmd) {
                 .Ok(j) => {
                     let w = Worker { n: next, job: j, start: std.sys.Clock.now(), line: std.bytes.Bytes.new() }
@@ -84,8 +90,9 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
             continue
         }
         if running == 0 { break }
-        if !wait_tick(watch) { a.stop = true; break }
+        if !a.pause(watch) { break }
     }
+    a.live.wipe()
     Vec.drain_with(move workers) { move w =>
         let Worker { job, .. } = move w
         let jobs = Vec.new_linear<Job>()

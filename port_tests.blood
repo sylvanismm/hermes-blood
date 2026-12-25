@@ -1,0 +1,250 @@
+/// Tests of what was added after the first version: board, server, apps, plugins, desktop, vault and the settings commands.
+namespace hermes
+
+fn card(id: str, parents: Vec<str>) -> Card { Card { id: id.clone(), title: "do $id", parents: parents.clone() } }
+
+test "a card waits for its parents, runs once at a time and gives up after two silent runs" {
+    provide { std.sys.Host } {
+        let l = [card("a", []), card("b", ["a"]), card("c", [])].to_vec()
+        l[2].priority = 5
+        let first = claim_card(mut l, "one", 1, 1000)
+        assert first is .Some(c) && c.id == "c" && c.status == "running" && c.claim == "one"
+        assert claim_card(mut l, "two", 1, 1001) is .None
+        assert claim_card(mut l, "two", 2, 1001) is .Some(d) && d.id == "a" && l[1].status == "todo"
+        act_on_card(mut l, 0, "kanban_complete", BoardArgs { summary: "made it" }, "default", 1002)?
+        promote(mut l, 1003)
+        assert l[0].status == "done" && l[0].summary == "made it" && l[1].status == "ready"
+        // An old worker's end doesn't touch a newer run.
+        end_run(mut l, 2, "other", "x", 1004)
+        assert l[2].status == "running"
+        end_run(mut l, 2, "one", "x", 1004)
+        assert l[2].status == "ready" && l[2].lost == 1
+        let _ = claim_card(mut l, "again", 1, 1005)
+        end_run(mut l, 2, "again", "x", 1006)
+        assert l[2].status == "blocked" && l[2].kind == "capability"
+        act_on_card(mut l, 2, "kanban_unblock", BoardArgs {}, "user", 1007)?
+        assert l[2].status == "todo" && l[2].lost == 0
+        assert (try act_on_card(mut l, 1, "kanban_complete", BoardArgs {}, "x", 1)) is .Err(_)
+    }
+}
+
+test "cards can't wait for each other, and a review goes to the reviewer" {
+    provide { std.sys.Host } {
+        let l = [card("a", []), card("b", []), card("c", [])].to_vec()
+        link_cards(mut l, "a", "b")?
+        link_cards(mut l, "b", "c")?
+        assert (try link_cards(mut l, "c", "a")) is .Err(_) && (try link_cards(mut l, "a", "a")) is .Err(_) && (try link_cards(mut l, "a", "nope")) is .Err(_)
+        act_on_card(mut l, 0, "kanban_request_review", BoardArgs { summary: "look", reviewer: "critic" }, "default", 5)?
+        assert claim_card(mut l, "r", 1, 6) is .Some(c) && c.id == "a" && c.reviewing
+        act_on_card(mut l, 0, "kanban_request_changes", BoardArgs { reason: "shorter" }, "critic", 7)?
+        assert l[0].status == "todo" && l[0].comments[0].text == "Changes needed: shorter" && !l[0].reviewing
+        act_on_card(mut l, 0, "kanban_schedule", BoardArgs {}, "user", 8)?
+        promote(mut l, 9_999_999_999)
+        assert l[0].status == "scheduled"
+        l[0].wake = 100
+        promote(mut l, 100)
+        assert l[0].status == "ready"
+    }
+}
+
+test "a request is read only when all of it is there" {
+    let whole = "POST /webhooks/x?y=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nX-Gitlab-Token: s3\r\n\r\nbody"
+    assert (read_request(std.bytes.of_str(whole[0..whole.len() - 1]))?) is .None && (read_request(std.bytes.of_str("POST / HT"))?) is .None
+    let .Some(r) = read_request(std.bytes.of_str(whole))? else { fail Failed { msg: "none" } }
+    assert r.method == "POST" && r.path == "/webhooks/x" && std.text.from_utf8_lossy(r.body) == "body" && is_signed(r, "s3", 0) && !is_signed(r, "s4", 0) && !is_signed(r, "", 0)
+    for bad in ["nonsense\r\n\r\n", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n"] { assert (try read_request(std.bytes.of_str(bad))) is .Err(_) }
+}
+
+fn signed(name: str, value: str, at: str, body: str) -> Request {
+    let h: Map<str, str> = Map.new()
+    h.insert(name.clone(), value.clone())
+    h.insert("x-webhook-timestamp", at.clone())
+    Request { method: "POST", path: "/", headers: h, body: std.bytes.of_str(body) }
+}
+
+test "webhook signatures" {
+    // GitHub's own example.
+    let hub = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert is_signed(signed("x-hub-signature-256", hub, "", "Hello, World!"), "It's a Secret to Everybody", 0) && !is_signed(signed("x-hub-signature-256", hub, "", "Hello, World?"), "It's a Secret to Everybody", 0)
+    let mine = mac_hex("k", std.bytes.of_str("1000.hi"))
+    assert is_signed(signed("x-webhook-signature-v2", mine, "1000", "hi"), "k", 1200) && !is_signed(signed("x-webhook-signature-v2", mine, "1000", "hi"), "k", 1400) && !is_signed(signed("x", "", "1000", "hi"), "k", 1000)
+    assert fill_prompt("Look at {pr.title} by {who}, {nope} and {", "{\"pr\":{\"title\":\"Fix\"},\"who\":3}") == "Look at Fix by 3, {nope} and {" && fill_prompt("{payload}", "{\"a\":1}") == "{\"a\":1}"
+}
+
+test "references in a message" {
+    let r = references("see @file:a.txt, @file:\"b c.txt\":x and me@file:no.txt (@url:https://x.org/a) @diff @git:3 @nothing @folder:src")
+    assert r.len() == 6 && r[0] == ("file", "a.txt") && r[1].1 == "b c.txt" && r[2] == ("url", "https://x.org/a") && r[3] == ("diff", "") && r[4] == ("git", "3") && r[5] == ("folder", "src")
+    assert file_lines("a.txt:10-20") == ("a.txt", 10, 11) && file_lines("a.txt:7") == ("a.txt", 7, 1) && file_lines("C:\\a.txt").0 == "C:\\a.txt" && file_lines("a:9-3").0 == "a:9-3"
+    assert plain_name("/reset") == "/new" && plain_name("/model") == "/model" && shell_words("a \"b c\" d") == ["a", "b c", "d"]
+}
+
+test "one value of the settings changes and the rest stays" {
+    let v = std.json.Value.parse("{\"a\":{\"b\":1,\"c\":2},\"d\":[1]}")?
+    assert with_value(v, ["a", "b"], .Some(std.json.Value.Str { value: "x" })).encode() == "{\"a\":{\"b\":\"x\",\"c\":2},\"d\":[1]}" && with_value(v, ["a", "b"], .None).encode() == "{\"a\":{\"c\":2},\"d\":[1]}"
+    assert with_value(v, ["n", "m"], .Some(.Null)).encode() == "{\"a\":{\"b\":1,\"c\":2},\"d\":[1],\"n\":{\"m\":null}}"
+    let shown = shown_config(std.json.Value.parse("{\"mcpServers\":{\"x\":{\"env\":{\"KEY\":\"secret1\"},\"headers\":{\"Auth\":\"secret2\"},\"command\":\"npx\"}}}")?).encode()
+    assert !shown.contains("secret") && shown.contains("KEY") && shown.contains("npx")
+}
+
+test "each chat app gets its own kind of message, and a webhook's address is no login" {
+    let bot = Gateway { kind: "Discord bot", secret: "tok", chat: "5", user: "7" }
+    let (url, more) = app_post(bot, "hi @everyone", "m1")
+    assert url == "https://discord.com/api/v10/channels/5/messages" && more.contains("Authorization: Bot tok") && more.contains("\\\"parse\\\":[]")
+    let m = Gateway { kind: "Matrix", secret: "tok", url: "https://m.org/", chat: "!r:m.org", user: "@me:m.org" }
+    assert app_post(m, "hi", "m1").0 == "https://m.org/_matrix/client/v3/rooms/%21r%3Am.org/send/m.room.message/m1" && app_post(m, "hi", "m1").1.contains("PUT")
+    for k in ["Discord", "Slack", "Teams", "Google Chat"] { assert !app_post(Gateway { kind: k.clone(), secret: "https://hook" }, "hi", "m").1.contains("Authorization") && app_post(Gateway { kind: k.clone(), secret: "https://hook" }, "hi", "m").0 == "https://hook" }
+    assert bot.listens() && m.listens() && !Gateway { kind: "Discord bot", secret: "t", chat: "5" }.listens() && !Gateway { kind: "ntfy", secret: "", chat: "1", user: "2" }.listens() && !Gateway { kind: "Telegram", secret: "t", chat: "-5" }.listens()
+    assert gateway_kind("https://chat.googleapis.com/v1/spaces/A/messages?key=k&token=t") == "Google Chat" && gateway_kind("https://x.webhook.office.com/webhookb2/abc") == "Teams" && gateway_kind("https://webhook.office.com.evil.org/x") == ""
+}
+
+test "only the user's own new messages count" {
+    let d = std.json.Value.parse("[{\"id\":\"110\",\"content\":\"new\",\"author\":{\"id\":\"me\"}},{\"id\":\"99\",\"content\":\"older\",\"author\":{\"id\":\"me\"}},{\"id\":\"120\",\"content\":\"other\",\"author\":{\"id\":\"x\"}}]")?
+    let got = read_news(app("Discord bot"), d, "98")
+    assert got.0 == ["older", "new"] && got.1 == "120"
+    assert read_news(app("Discord bot"), d, "").0.is_empty() && read_news(app("Discord bot"), d, "").1 == "120" && read_news(app("Discord bot"), std.json.Value.parse("[]")?, "").1 == "0"
+    let s = std.json.Value.parse("{\"ok\":true,\"messages\":[{\"ts\":\"1700000002.000100\",\"user\":\"me\",\"text\":\"a &lt; b\"},{\"ts\":\"1700000001.000100\",\"user\":\"me\",\"text\":\"seen\"},{\"ts\":\"1700000003.000100\",\"user\":\"me\",\"bot_id\":\"B\",\"text\":\"bot\"}]}")?
+    assert read_news(app("Slack bot"), s, "1700000001.000100").0 == ["a < b"]
+    let m = std.json.Value.parse("{\"next_batch\":\"n2\",\"rooms\":{\"join\":{\"C\":{\"timeline\":{\"events\":[{\"type\":\"m.room.message\",\"sender\":\"me\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hi\"}},{\"type\":\"m.room.message\",\"sender\":\"you\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"no\"}}]}}}}}")?
+    assert read_news(app("Matrix"), m, "n1") == (["hi"], "n2") && read_news(app("Matrix"), m, "").0.is_empty()
+    let g = std.json.Value.parse("[{\"envelope\":{\"sourceNumber\":\"me\",\"dataMessage\":{\"message\":\"hi\"}}},{\"envelope\":{\"sourceNumber\":\"me\",\"dataMessage\":{\"message\":\"group\",\"groupInfo\":{\"groupId\":\"g\"}}}},{\"envelope\":{\"sourceNumber\":\"x\",\"dataMessage\":{\"message\":\"no\"}}}]")?
+    assert read_news(app("Signal"), g, "0").0 == ["hi"]
+    let p = std.json.Value.parse("{\"order\":[\"b\",\"a\"],\"posts\":{\"a\":{\"create_at\":10,\"user_id\":\"me\",\"message\":\"one\"},\"b\":{\"create_at\":11,\"user_id\":\"me\",\"message\":\"two\"}}}")?
+    assert read_news(app("Mattermost"), p, "9") == (["one", "two"], "11") && read_news(app("Mattermost"), p, "11").0.is_empty()
+    let i = std.json.Value.parse("{\"data\":[{\"text\":\"mine\",\"isFromMe\":true,\"dateCreated\":5},{\"text\":\"yours\",\"isFromMe\":false,\"dateCreated\":6}]}")?
+    assert read_news(app("iMessage"), i, "4") == (["yours"], "6")
+}
+
+fn app(kind: str) -> Gateway { Gateway { kind: kind.clone(), secret: "s", chat: "C", user: "me" } }
+
+test "a file's name from a chat can't leave its folder" {
+    assert kept_name("..\\..\\a b.txt") == "a_b.txt" && kept_name("/etc/passwd") == "passwd" && kept_name("...") == "file" && kept_name("x:y?.pdf") == "x_y_.pdf" && kept_name("") == "file"
+}
+
+test "windows are picked by name or number, never a console" {
+    let l: Vec<DeskWindow> = [DeskWindow { id: 1, app: "notepad", title: "a.txt - Notepad" }, DeskWindow { id: 2, app: "chrome", title: "Mail" }, DeskWindow { id: 3, app: "chrome", title: "News" }]
+    assert pick_window(l, 0, "Notepad")?.id == 1 && pick_window(l, 3, "")?.title == "News" && pick_window(l, 0, "news")?.id == 3
+    let bads: Vec<(str, i64)> = [("chrome", 0), ("", 0), ("nope", 0), ("", 9)]
+    for bad in bads { assert (try pick_window(l, bad.1, bad.0)) is .Err(_) }
+    assert is_console("WindowsTerminal") && is_console("cmd") && !is_console("notepad")
+    let t = desk_text(DeskView { title: "T", width: 10, height: 20, things: [DeskThing { kind: "Button", name: "Save", id: "1" }, DeskThing { kind: "Text", name: "hello", id: "2" }, DeskThing { kind: "Edit", name: "Name", value: "Kim", id: "3", x: 4, y: 5 }] })
+    assert t == "T (10x20)\n[1] Button \"Save\" at 0,0\nhello\n[3] Edit \"Name\" = Kim at 4,5"
+}
+
+test "sound, video and search answers" {
+    let head = std.bytes.of_str("RIFF\u{0}\u{0}\u{0}\u{0}WAVEfmt 1234567890123456789")
+    for b in std.bytes.of_str("data\u{0}\u{0}\u{0}\u{0}abcd") { head.push(b) }
+    let w = fix_wav(head)
+    assert w.len() == head.len() && w[4].to_u64() == head.len() - 8 && w[head.len() - 8].to_u64() == 4 && w[head.len() - 1] == 'd'
+    assert video_type(std.bytes.of_str("0000ftypisom")) == "video/mp4" && video_type(std.bytes.of_str("not a video!")) == "" && video_size("9:16", "720p") == "720x1280"
+    let v = std.json.Value.parse("{\"output\":[{\"type\":\"reasoning\"},{\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\",\"annotations\":[{\"url\":\"https://x.com/1\"}]}]}],\"citations\":[\"https://x.com/1\",\"https://x.com/2\"]}")?
+    assert response_text(v) == "Hi\n\nSources:\nhttps://x.com/1\nhttps://x.com/2"
+}
+
+test "one-time codes match the standard's example, and a login opens again" {
+    provide { std.sys.Host } {
+        let watch = std.sys.Signals.open([std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move watch) ?? ()
+        assert one_time_code("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59, watch)? == "287082"
+        let locked = guard("pässword \"x\"", true, watch)?
+        assert !locked.contains("ssword") && guard(locked, false, watch)? == "pässword \"x\"" && (try guard("AAAA", false, watch)) is .Err(_)
+    }
+}
+
+test "every tool's definition is valid and no name comes twice" {
+    let all = std.text.join([CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL.clone(), BOARD_TOOLS.trim(), DELEGATE_TOOLS.trim(), CRON_TOOL.clone(), CODE_TOOL.clone(), BROWSER_TOOL.clone(), SPEECH_TOOL.clone(), IMAGE_TOOL.clone(), VIDEO_TOOLS.trim(), XAI_VIDEO_TOOLS.trim(), VAULT_TOOL.clone(), discord_tools(), DESK_TOOL.clone(), X_TOOL.clone()], ",")
+    let names = tool_names("[$all]")
+    assert names.len() > 40
+    for i in 0..names.len() { for k in 0..i { assert names[i] != names[k] } }
+    // Every group names tools that exist, and every tool is in a group.
+    for t in TOOLSETS { for n in std.text.split_whitespace(t.1) { assert names.contains(n) } }
+    for n in names { assert TOOLSETS.any({ t => std.text.split_whitespace(t.1).contains(n) }) }
+}
+
+test "Discord paths take only ids" {
+    let x = DiscordArgs { action: "x", channel_id: "123456789", message_id: "987654321" }
+    assert x.fill("/channels/{channel_id}/pins/{message_id}")? == "/channels/123456789/pins/987654321"
+    for bad in ["", "../guilds", "12", "1234567890/x"] { assert (try DiscordArgs { action: "x", channel_id: bad.clone() }.fill("/channels/{channel_id}")) is .Err(_) }
+    let v = std.json.Value.parse("[{\"id\":\"2\",\"timestamp\":\"2026-01-01T10:00:00\",\"content\":\"b\",\"author\":{\"username\":\"kim\"}},{\"id\":\"1\",\"timestamp\":\"2026-01-01T09:00:00\",\"content\":\"a\",\"author\":{\"username\":\"kim\"}}]")?
+    assert discord_text("fetch_messages", v) == "1 2026-01-01T09:00 kim: a\n2 2026-01-01T10:00 kim: b"
+}
+
+test "how a project is tested, and what its lock files name" {
+    assert recipe(["package.json", "node_modules"], "{\"scripts\":{\"build\":\"x\",\"test\":\"echo no test specified\"}}") == [("build", "npm run build")]
+    assert recipe(["pyproject.toml", "tests"], "")[0].1 == "python -m pytest -q" && recipe(["x"], "").is_empty() && recipe(["Cargo.toml"], "").len() == 2
+    assert locked_packages("package-lock.json", "{\"packages\":{\"\":{\"version\":\"1\"},\"node_modules/a/node_modules/@b/c\":{\"version\":\"2.0\"}}}") == [("@b/c", "2.0", "npm")]
+    assert locked_packages("requirements.txt", "a[x]==1.2 ; python_version > '3' # hi\nb>=2") == [("a", "1.2", "PyPI")] && locked_packages("Cargo.lock", "[[package]]\nname = \"s\"\nversion = \"0.1\"\n") == [("s", "0.1", "crates.io")]
+}
+
+test "ready-made jobs can all be filled in" {
+    provide { std.sys.Host } {
+        let all = blueprints()
+        assert all.len() == 16
+        for b in all {
+            let (when, task) = b.fill([])?
+            assert !when.contains("{") && !task.trim().is_empty() && (try parse_schedule(when, 1_700_000_000)) is .Ok(_)
+            assert (try b.fill(["nothing=1"])) is .Err(_)
+        }
+    }
+}
+
+test "plugins bring tools and hooks, and a broken or switched off one brings nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plug")?
+        defer t.close()?
+        let home = t.path().clone()
+        let dir = path_join(plugins_dir(home), "demo")
+        std.sys.Fs.make_dir_all(dir)?
+        save(path_join(dir, "plugin.json"), "{\"name\":\"demo\",\"tools\":[{\"name\":\"hi\",\"description\":\"says hi\",\"command\":\"echo hi\"}],\"hooks\":{\"on_session_start\":[{\"command\":\"echo {plugin}\"}]},\"commands\":{\"greet\":\"Say hi\"}}")?
+        std.sys.Fs.make_dir_all(path_join(plugins_dir(home), "bad"))?
+        save(path_join(path_join(plugins_dir(home), "bad"), "plugin.json"), "{")?
+        let l = load_plugins(home)
+        assert l.len() == 1 && tool_names("[${std.text.join(plugin_tools(l), ",")}]") == ["plugin_demo_hi"] && with_plugin_hooks(Config {}, home).hooks.keys().len() == 1
+        save(path_join(dir, ".off"), "")?
+        assert load_plugins(home).is_empty()
+    }
+}
+
+test "an editor's prompt and the kinds of tools" {
+    assert prompt_text(std.json.Value.parse("[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"text\":\"body\"}},{\"type\":\"image\"}]")?) == "look\n\n[file: file:///a]\nbody"
+    assert tool_kind("patch") == "edit" && tool_kind("terminal") == "execute" && tool_kind("whatever") == "other"
+}
+
+test "the Responses API: requests, replies and what goes back" {
+    assert speaks_responses("https://api.openai.com/v1") && speaks_responses("https://h/v1/responses/") && !speaks_responses("https://openrouter.ai/api/v1") && !speaks_responses("https://h/api.openai.com/v1")
+    assert curl_config("https://h/v1/responses", "", "{}").contains("https://h/v1/responses\"") && curl_config("https://api.x.ai/v1", "", "{}").contains("/v1/responses\"") && api_root("https://h/v1/") == "https://h/v1"
+    let r = Reply.new()
+    for l in ["event: response.created", "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}", "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"zz+/=\"}}", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"h\u{e9} \"}",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"h\u{e9} \",\"annotations\":[]}]}}", "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}}",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":77}}}"] { let _ = r.feed(l) }
+    assert r.content == "h\u{e9} " && r.finish == "tool_calls" && r.tokens == 77 && r.calls.len() == 1 && r.calls[0].id == "c1" && r.failure.is_empty()
+    let back = r.claude_blocks()
+    assert back == "[{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"zz+/=\"},{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"h\u{e9} \"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}]"
+    let cfg = Config { base_url: "https://api.openai.com/v1", model: "gpt-9", reasoning: "high" }
+    let msgs: Vec<Msg> = [Msg.text("user", "q"), Msg { role: "assistant", content: r.content.clone(), tool_calls: r.calls.clone(), blocks: back, by: writer_id(cfg) }, Msg.tool("c1", "out")]
+    let v = std.json.Value.parse(ask_body(cfg, "sys", msgs, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]"))?
+    assert dig(v, ["input"]).len() == 5 && field(v, "instructions") == "sys" && field(dig(v, ["reasoning"]), "effort") == "high" && field(dig(v, ["tools"]).at(0) ?? .Null, "name") == "f" && dig(v, ["store"]).encode() == "false"
+    // Another model gets the text and the call, but not the sealed reasoning.
+    cfg.model = "gpt-4o"
+    let other = ask_body(cfg, "sys", msgs, "")
+    assert !other.contains("zz+/=") && !other.contains("encrypted_content") && dig(std.json.Value.parse(other)?, ["input"]).len() == 4
+    let failing: Vec<(str, u64)> = [("data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}", 429), ("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"slow down\"}}}", 500)]
+    for (line, code) in failing {
+        let bad = Reply.new(); let _ = bad.feed(line)
+        assert bad.failure == "slow down" && bad.code == code
+    }
+}
+
+fn tool_def(name: str, about: str) -> str { "{\"type\":\"function\",\"function\":{\"name\":\"$name\",\"description\":\"$about\"}}" }
+
+test "tools are found by name first, then by what they do" {
+    let all: Vec<str> = [tool_def("mcp_a_mail_send", "Sends a letter."), tool_def("mcp_a_files", "Lists files, also mail."), tool_def("mcp_b_time", "The time.")]
+    assert find_tools(all, "send mail", 5) == ["mcp_a_mail_send: Sends a letter.", "mcp_a_files: Lists files, also mail."] && find_tools(all, "send-mail", 1).len() == 1 && find_tools(all, "zebra", 5).is_empty()
+}
+
+test "code that often opens a hole is noted once, and lookalikes aren't" {
+    let hit = security_notes("C:\\a\\x.py", "import os\nos.system(cmd)\nos.system(cmd)\nsubprocess.run(c, shell = True)\ny = yaml.load(f)")
+    assert hit.contains("line 2, os.system(cmd)") && !hit.contains("line 3") && hit.contains("line 5") && hit.contains("a shell runs")
+    let fine: Vec<(str, str)> = [("a.py", "model.eval()\nretrieval(x)\nyaml.load(f, Loader=SafeLoader)\ntorch.load(p, weights_only=True)\nsubprocess.run([a])"), ("a.md", "never use eval(x)"), ("a.html", "<script src=\"https://c/x.js\" integrity=\"s\">")]
+    for (path, text) in fine { assert security_notes(path, text) == "" }
+    assert security_notes("a.JS", "el.innerHTML = x").contains("textContent") && security_notes(".github/workflows/a.yml", "  run: echo $${{ github.event.issue.title }}").contains("env:")
+}

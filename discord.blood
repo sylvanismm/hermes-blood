@@ -1,0 +1,112 @@
+/// The discord and discord_admin tools: reading and managing a Discord server with a bot's token, which is the one of
+/// `hermes gateway set discord` or DISCORD_BOT_TOKEN.
+namespace hermes
+
+@derive(std.Json)
+struct DiscordArgs { action: str, guild_id: str = "", channel_id: str = "", user_id: str = "", role_id: str = "", message_id: str = "", query: str = "", name: str = "", limit: u64 = 50, before: str = "", after: str = "", auto_archive_duration: u64 = 1440 }
+
+/// (action, whether it's in `discord`, whether it changes something, method, path, what it needs)
+const DISCORD_ACTIONS: [(str, bool, bool, str, str, str); 15] = [
+    ("fetch_messages", true, false, "GET", "/channels/{channel_id}/messages", "channel_id; before and after take message ids"),
+    ("search_members", true, false, "GET", "/guilds/{guild_id}/members/search", "guild_id, query: the start of a name"),
+    ("create_thread", true, true, "POST", "/channels/{channel_id}/threads", "channel_id, name; message_id starts it from that message"),
+    ("list_guilds", false, false, "GET", "/users/@me/guilds", "nothing: the servers the bot is in"),
+    ("server_info", false, false, "GET", "/guilds/{guild_id}?with_counts=true", "guild_id"),
+    ("list_channels", false, false, "GET", "/guilds/{guild_id}/channels", "guild_id"),
+    ("channel_info", false, false, "GET", "/channels/{channel_id}", "channel_id"),
+    ("list_roles", false, false, "GET", "/guilds/{guild_id}/roles", "guild_id"),
+    ("member_info", false, false, "GET", "/guilds/{guild_id}/members/{user_id}", "guild_id, user_id"),
+    ("list_pins", false, false, "GET", "/channels/{channel_id}/pins", "channel_id"),
+    ("pin_message", false, true, "PUT", "/channels/{channel_id}/pins/{message_id}", "channel_id, message_id"),
+    ("unpin_message", false, true, "DELETE", "/channels/{channel_id}/pins/{message_id}", "channel_id, message_id"),
+    ("delete_message", false, true, "DELETE", "/channels/{channel_id}/messages/{message_id}", "channel_id, message_id"),
+    ("add_role", false, true, "PUT", "/guilds/{guild_id}/members/{user_id}/roles/{role_id}", "guild_id, user_id, role_id"),
+    ("remove_role", false, true, "DELETE", "/guilds/{guild_id}/members/{user_id}/roles/{role_id}", "guild_id, user_id, role_id")
+]
+
+pub fn discord_tools() -> str {
+    let out: Vec<str> = []
+    for (name, basic, what) in [("discord", true, "Take part in a Discord server the user's bot is in: read messages, find members, start threads."), ("discord_admin", false, "Look at and manage a Discord server the user's bot is in. Start with list_guilds, then list_channels.")] {
+        let mine: Vec<(str, str)> = [(a.0.clone(), a.5.clone()) for a in DISCORD_ACTIONS if a.1 == basic]
+        let list = std.text.join(["${m.0} (${m.1})" for m in mine], "; ")
+        let ids = std.text.join(["\"$k\":{\"type\":\"string\"}" for k in ["guild_id", "channel_id", "user_id", "role_id", "message_id", "query", "name", "before", "after"]], ",")
+        out.push("{\"type\":\"function\",\"function\":{\"name\":\"$name\",\"description\":${std.json.encode("$what Actions and what they need: $list. The user is asked before anything is changed.")},\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":${std.json.encode([m.0.clone() for m in mine])}},$ids,\"limit\":{\"type\":\"integer\",\"description\":\"50 by default, 100 at most.\"}},\"required\":[\"action\"]}}}")
+    }
+    std.text.join(out, ",\n")
+}
+
+fn DiscordArgs.fill(x: DiscordArgs, path: str) -> str fails { Failed } {
+    let out = path.clone()
+    for (k, v) in [("guild_id", x.guild_id.clone()), ("channel_id", x.channel_id.clone()), ("user_id", x.user_id.clone()), ("role_id", x.role_id.clone()), ("message_id", x.message_id.clone())] {
+        if !out.contains("{$k}") { continue }
+        if !whole_match("[0-9]{5,25}", v) { fail Failed { msg: "$k must be an id: a long number" } }
+        out = out.replace("{$k}", v)
+    }
+    out
+}
+
+/// What Discord sent, cut down to what a reader needs.
+pub fn discord_text(action: str, v: std.json.Value) -> str {
+    match action {
+        "fetch_messages" | "list_pins" => {
+            let lines: Vec<str> = []
+            for m in items_of(v) {
+                let files = std.text.join([field(f, "url") for f in items_of(dig(m, ["attachments"]))], " ")
+                let at = field(m, "timestamp"); let when = at[0..at.floor_char_boundary(16)]
+                lines.push("${field(m, "id")} ${when} ${field(dig(m, ["author"]), "username")}: ${field(m, "content")}${if files.is_empty() { "" } else { " [$files]" }}")
+            }
+            // The newest come first from there.
+            lines.reverse()
+            std.text.join(lines, "\n")
+        }
+        "list_channels" => {
+            let all = items_of(v)
+            let lines: Vec<str> = []
+            for c in all {
+                let kind = match dig(c, ["type"]).as_i64() ?? 0 { 0 => "text", 2 => "voice", 4 => "category", 5 => "news", 13 => "stage", 15 => "forum", _ => "other" }
+                let parent = ""
+                for p in all { if field(p, "id") == field(c, "parent_id") { parent = " in ${field(p, "name")}" } }
+                lines.push("${field(c, "id")} $kind ${field(c, "name")}$parent")
+            }
+            std.text.join(lines, "\n")
+        }
+        "list_guilds" | "list_roles" => std.text.join(["${field(g, "id")} ${field(g, "name")}" for g in items_of(v)], "\n")
+        "search_members" => std.text.join(["${field(dig(m, ["user"]), "id")} ${field(dig(m, ["user"]), "username")}${if field(m, "nick").is_empty() { "" } else { " (${field(m, "nick")})" }}" for m in items_of(v)], "\n")
+        _ => v.encode()
+    }
+}
+
+pub fn Agent.use_discord(mut a: Agent, tool: str, x: DiscordArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark_sent(tool, "${x.action} ${x.query}${x.name}")
+    let token = (std.sys.Env.var_non_empty("DISCORD_BOT_TOKEN") ?? "").trim()
+    if token.is_empty() && (load_gateway(a.home) ?? .None) is .Some(g) && g.kind == "Discord bot" { token = g.secret.clone() }
+    if token.is_empty() { fail Failed { msg: "there's no bot token. The user sets one with: hermes gateway set discord, or in the environment variable DISCORD_BOT_TOKEN" } }
+    let g = Gateway { kind: "Discord bot", secret: token }
+    for d in DISCORD_ACTIONS {
+        if d.0 != x.action || d.1 != (tool == "discord") { continue }
+        let path = x.fill(d.4)?
+        let body = ""
+        if x.action == "create_thread" {
+            if x.name.trim().is_empty() || x.name.len() > 100 { fail Failed { msg: "a thread needs a name of 100 characters at most" } }
+            if !x.message_id.is_empty() { path = x.fill("/channels/{channel_id}/messages/{message_id}/threads")? }
+            body = "{\"name\":${std.json.encode(x.name)},\"auto_archive_duration\":${x.auto_archive_duration}${if x.message_id.is_empty() { ",\"type\":11" } else { "" }}}"
+        }
+        let n = std.num.clamp(if x.limit == 0 { 50 } else { x.limit }, 1, 100)
+        if x.action == "search_members" { path = "$path?query=${coded(x.query)}&limit=$n" }
+        if x.action == "fetch_messages" {
+            path = "$path?limit=$n"
+            for (k, v) in [("before", x.before.clone()), ("after", x.after.clone())] { if !v.is_empty() { if !whole_match("[0-9]{5,25}", v) { fail Failed { msg: "$k must be a message id" } }; path.push("&$k=$v") } }
+        }
+        if d.2 {
+            let grant = "discord\n${x.action}"
+            if !a.grants.commands.contains(grant) && a.approve_or_always("  Discord: ${x.action.replace("_", " ")} ${x.name}\n  ${d.3} $path", "${x.action.replace("_", " ")} on Discord", watch)? { a.grants.commands.push(grant) }
+        }
+        let said = g.call("https://discord.com/api/v10$path", "${g.json_lines(body)}${if d.3 == "GET" { "" } else { "request = \"${d.3}\"\n${if body.is_empty() { "header = \"Content-Length: 0\"\n" } else { "" }}" }}", watch)?
+        if said.trim().is_empty() { return "Done." }
+        let v = std.json.Value.parse(said) ?? fail Failed { msg: "Discord sent something unexpected" }
+        let text = discord_text(x.action, v)
+        return untrusted("From Discord", squeeze(clean(if text.is_empty() { "(nothing)" } else { text }), 30000))
+    }
+    fail Failed { msg: "$tool has no action '${x.action}'" }
+}

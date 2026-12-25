@@ -1,0 +1,199 @@
+/// Videos and posts on X: video_generate, video_analyze, xai_video_edit, xai_video_extend and x_search. All of these are
+/// off until the user turns their group on, because each call costs money.
+namespace hermes
+
+@derive(std.Json)
+struct VideoArgs { prompt: str, path: str = "", duration: u64 = 0, aspect_ratio: str = "", resolution: str = "", image_url: str = "", video_url: str = "" }
+@derive(std.Json)
+struct WatchArgs { video_path: str, question: str }
+@derive(std.Json)
+struct PostArgs { query: str, allowed_x_handles: Vec<str> = [], excluded_x_handles: Vec<str> = [], from_date: str = "", to_date: str = "", enable_image_understanding: bool = false, enable_video_understanding: bool = false }
+
+const VIDEO_TOOLS: str = r#"
+{"type":"function","function":{"name":"video_generate","description":"Make a short video from a description and save it as a file. It takes minutes and costs the user real money, so make one, and only when they asked for a video.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The subject, motion, style and camera."},"path":{"type":"string","description":"Where to save it, ending in .mp4. It must not exist yet. Default: video-1.mp4 and so on in the working folder."},"duration":{"type":"integer","description":"Seconds. Leave out for the model's own."},"aspect_ratio":{"type":"string","enum":["16:9","9:16","1:1","4:3","3:4"]},"resolution":{"type":"string","enum":["480p","720p","1080p"]},"image_url":{"type":"string","description":"An image file or address to start from."}},"required":["prompt"]}}},
+{"type":"function","function":{"name":"video_analyze","description":"Watch a video file on this computer (MP4 or WebM, 15 MB at most) and answer a question about it. Works only with a model that takes video.","parameters":{"type":"object","properties":{"video_path":{"type":"string"},"question":{"type":"string"}},"required":["video_path","question"]}}}
+"#
+const XAI_VIDEO_TOOLS: str = r#"
+{"type":"function","function":{"name":"xai_video_edit","description":"Change an existing video with xAI, following an instruction, and save the result. Costs money.","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"video_url":{"type":"string","description":"The public https address of an MP4, such as the one an earlier video came from."},"path":{"type":"string"}},"required":["prompt","video_url"]}}},
+{"type":"function","function":{"name":"xai_video_extend","description":"Continue an existing video with xAI and save the result. Costs money.","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"video_url":{"type":"string","description":"The public https address of an MP4, such as the one an earlier video came from."},"duration":{"type":"integer","description":"Seconds to add."},"path":{"type":"string"}},"required":["prompt","video_url"]}}}
+"#
+const X_TOOL: str = r#"{"type":"function","function":{"name":"x_search","description":"Search posts, profiles and threads on X through xAI. Only for reading what is said there in public. The query goes to xAI.","parameters":{"type":"object","properties":{"query":{"type":"string"},"allowed_x_handles":{"type":"array","items":{"type":"string"},"description":"Only these accounts, 10 at most."},"excluded_x_handles":{"type":"array","items":{"type":"string"}},"from_date":{"type":"string","description":"YYYY-MM-DD"},"to_date":{"type":"string","description":"YYYY-MM-DD"},"enable_image_understanding":{"type":"boolean"},"enable_video_understanding":{"type":"boolean"}},"required":["query"]}}}"#
+
+/// A request with a JSON body, or a GET when there is none.
+fn json_lines(body: str) -> str { if body.is_empty() { "" } else { "data-raw = \"${curl_quote(body)}\"\n" } }
+
+/// `size` in the way OpenAI's own video API wants it.
+pub fn video_size(ratio: str, resolution: str) -> str {
+    let high = resolution == "1080p"
+    match ratio { "9:16" | "3:4" => if high { "1024x1792" } else { "720x1280" }, _ => if high { "1792x1024" } else { "1280x720" } }
+}
+
+/// Orders a video, waits for it and saves it. Every provider here works in these three steps, with small differences.
+fn Agent.order_video(mut a: Agent, f: Fallback, step: str, body: str, path: str, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let v = a.ask_media(f, "/videos$step", json_lines(body), watch)?
+    let id = "${field(v, "request_id")}${if field(v, "request_id").is_empty() { field(v, "id") } else { "" }}"
+    if !whole_match("[A-Za-z0-9._:-]+", id) { fail Failed { msg: "the provider gave no order number" } }
+    a.live.tell("  ${a.ui.dim("ordered; it takes a few minutes. Ctrl+C stops waiting, but not the bill")}\n")
+    let done: std.json.Value = .Null
+    for _ in 0..180 {
+        for _ in 0..25 { if !a.pause(watch) { fail Failed { msg: "interrupted by the user. The video may still be made: order $id at ${f.provider}" } } }
+        let now = a.ask_media(f, "/videos/$id", "", watch)?
+        let state = std.text.ascii_lower_str(field(now, "status"))
+        if state == "completed" || state == "done" || state == "succeeded" { done = now; break }
+        if ["failed", "error", "cancelled", "canceled", "expired"].any({ s => s == state }) { fail Failed { msg: "the video failed: ${one_line(clean(error_text(now.encode())), 500)}" } }
+    }
+    if done.is_null() { fail Failed { msg: "the video wasn't ready after 15 minutes: order $id at ${f.provider}" } }
+    let link = "${field(dig(done, ["video"]), "url")}"
+    if link.is_empty() { link = field(done, "url") }
+    let config = if !link.is_empty() {
+        let u = web_url(link)?
+        "${page_config(u, public_addresses(u)?).replace("max-filesize = 5000000\n", "").replace("max-time = 30", "max-time = 600")}location\nproto-redir = \"=https\"\n"
+    } else {
+        let .Some(p) = find_provider(a.providers, f.provider) else { fail Failed { msg: "'${f.provider}' isn't a saved provider any more" } }
+        "${curl_lines("${p.base_url.trim_matches("/")}/videos/$id/content", p.base_url, p.active_key())}location\n"
+    }
+    try { std.sys.Fs.make_dir_all(path_parent(path))? } catch { e => fail Failed { msg: io_text(e) } }
+    let cmd = std.sys.command(system32("curl.exe"))
+    cmd.args = ["-q", "-sSf", "-K", "-"]
+    let _ = output_of(cmd, "$config\noutput = \"${curl_quote(path)}\"\n", 900, watch)?
+    a.note("saved ${clean(path)}")
+    "Saved $path.${if link.is_empty() { "" } else { " Its address, for a while: $link" }}"
+}
+
+fn Agent.video_path(mut a: Agent, given: str, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let name = given.clone()
+    let n: u64 = 1
+    while name.is_empty() { if !(std.sys.Fs.exists(path_join(a.cwd, "video-$n.mp4")) ?? false) { name = "video-$n.mp4" }; n += 1 }
+    if !std.text.ascii_lower_str(name).ends_with(".mp4") { fail Failed { msg: "the path must end in .mp4" } }
+    a.new_file(name, "a video", watch)?
+}
+
+/// The three tools that make a video.
+pub fn Agent.make_video(mut a: Agent, name: str, x: VideoArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Dns, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark(name, x.prompt)
+    let .Some(f) = a.cfg.video_model.clone() else { fail Failed { msg: "no video model is set. The user can set one with /video-model" } }
+    if x.prompt.trim().is_empty() { fail Failed { msg: "the prompt is empty" } }
+    let host = a.host_of_provider(f)
+    let xai = host == "api.x.ai"
+    let path = a.video_path(x.path, watch)?
+    let body = "{\"model\":${std.json.encode(f.model)},\"prompt\":${std.json.encode(x.prompt)}"
+    if name != "video_generate" {
+        if !xai { fail Failed { msg: "this works only with xAI as the video model's provider" } }
+        let u = web_url(x.video_url)?
+        if u.scheme != "https" { fail Failed { msg: "the video needs a public https address" } }
+        body.push(",\"video\":{\"url\":${std.json.encode(u.text)}}")
+    }
+    if x.duration > 0 { body.push(if host == "api.openai.com" { ",\"seconds\":\"${x.duration}\"" } else { ",\"duration\":${x.duration}" }) }
+    if name == "video_generate" {
+        if host == "api.openai.com" { body.push(",\"size\":\"${video_size(x.aspect_ratio, x.resolution)}\"") }
+        else {
+            if !x.aspect_ratio.is_empty() { body.push(",\"aspect_ratio\":${std.json.encode(x.aspect_ratio)}") }
+            if !x.resolution.is_empty() { body.push(",\"resolution\":${std.json.encode(x.resolution)}") }
+        }
+        if !x.image_url.is_empty() {
+            let link = if x.image_url.starts_with("https://") { web_url(x.image_url)?.text } else { a.data_url(x.image_url, watch)? }
+            let part = "{\"url\":${std.json.encode(link)}}"
+            body.push(if xai { ",\"image\":$part" } else { ",\"frame_images\":[{\"type\":\"image_url\",\"image_url\":$part,\"frame_type\":\"first_frame\"}]" })
+        }
+    }
+    let step = if !xai { "" } else { match name { "xai_video_edit" => "/edits", "xai_video_extend" => "/extensions", _ => "/generations" } }
+    a.order_video(f, step, "$body}", path, watch)?
+}
+
+/// A picture on this PC as a data: address, after the question reading it may need.
+fn Agent.data_url(mut a: Agent, file: str, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    let path = full_path(file, a.cwd)
+    a.check_read(path, watch)?
+    picture_url(path)?
+}
+
+fn picture_url(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_IMAGE)? } catch { _ => fail Failed { msg: "$path isn't a file, or is over 5 MB" } }
+    let mime = image_type(bytes)
+    if mime.is_empty() { fail Failed { msg: "$path isn't a PNG, JPEG, GIF or WebP image" } }
+    "data:$mime;base64,${std.enc.base64_str(bytes, .Standard)}"
+}
+
+/// The video type by content. "" for everything else.
+pub fn video_type(b: [u8]) -> str {
+    if b.len < 12 { return "" }
+    if b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p' { return "video/mp4" }
+    if b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 { return "video/webm" }
+    ""
+}
+
+pub fn Agent.watch_video(mut a: Agent, x: WatchArgs, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("video_analyze", x.video_path)
+    if is_claude_api(a.cfg.base_url) { fail Failed { msg: "Anthropic's models take no video. Use a terminal command such as ffmpeg to take pictures out of it, and vision_analyze for those" } }
+    let path = full_path(x.video_path, a.cwd)
+    a.check_read(path, watch)?
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, 15_000_000)? } catch { _ => fail Failed { msg: "$path isn't a file, or is over 15 MB" } }
+    let mime = video_type(bytes)
+    if mime.is_empty() { fail Failed { msg: "$path isn't an MP4 or WebM video" } }
+    let ask = "{\"model\":${std.json.encode(a.cfg.model)},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(x.question)}},{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:$mime;base64,${std.enc.base64_str(bytes, .Standard)}\"}}]}]}"
+    let f = Fallback { provider: a.cfg.provider.clone(), model: a.cfg.model.clone() }
+    // curl takes no config line this long, so the body goes through a file.
+    let part = path_join(a.home, "video-${unix_now()}.json")
+    save(part, ask)?
+    let v = try a.ask_media(f, "/chat/completions", "data-binary = \"@${curl_quote(part)}\"\n", watch)
+    std.sys.Fs.remove(part) ?? ()
+    let said = field(dig(dig(v?, ["choices"]).at(0) ?? fail Failed { msg: "the model said nothing" }, ["message"]), "content")
+    if said.is_empty() { fail Failed { msg: "the model said nothing about it" } }
+    said
+}
+
+/// The text of an answer from the Responses API, with the addresses it names.
+pub fn response_text(v: std.json.Value) -> str {
+    let out: str = ""
+    let links: Vec<str> = []
+    let items = dig(v, ["output"])
+    for i in 0..items.len() {
+        let parts = dig(items.at(i) ?? .Null, ["content"])
+        for k in 0..parts.len() {
+            let p = parts.at(k) ?? .Null
+            if field(p, "type") != "output_text" { continue }
+            out.push(field(p, "text"))
+            let notes = dig(p, ["annotations"])
+            for n in 0..notes.len() { let u = field(notes.at(n) ?? .Null, "url"); if !u.is_empty() && !links.contains(u) { links.push(u) } }
+        }
+    }
+    let cited = dig(v, ["citations"])
+    for i in 0..cited.len() { if (cited.at(i) ?? .Null).as_str() is .Some(u) { if !links.contains(u) { links.push(u.clone()) } } }
+    if links.is_empty() { out } else { "$out\n\nSources:\n${std.text.join(links, "\n")}" }
+}
+
+/// One question to a model that searches by itself. `tool` is its search tool, as JSON.
+fn Agent.ask_searcher(mut a: Agent, f: Fallback, query: str, tool: str, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let v = a.ask_media(f, "/responses", json_lines("{\"model\":${std.json.encode(f.model)},\"input\":[{\"role\":\"user\",\"content\":${std.json.encode(query)}}],\"tools\":[$tool],\"store\":false}"), watch)?
+    let text = response_text(v)
+    if text.trim().is_empty() { fail Failed { msg: "nothing came back" } }
+    text
+}
+
+pub fn Agent.search_posts(mut a: Agent, x: PostArgs, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark_sent("x_search", x.query)
+    if x.query.trim().is_empty() { fail Failed { msg: "the query is empty" } }
+    let .Some(p) = a.providers.find({ p => host_of(p.base_url) == "api.x.ai" }) else { fail Failed { msg: "this needs xAI as a saved provider: hermes setup" } }
+    if !x.allowed_x_handles.is_empty() && !x.excluded_x_handles.is_empty() { fail Failed { msg: "give accounts to take or accounts to leave out, not both" } }
+    let tool = "{\"type\":\"x_search\""
+    for (k, list) in [("allowed_x_handles", x.allowed_x_handles.clone()), ("excluded_x_handles", x.excluded_x_handles.clone())] {
+        if list.len() > 10 { fail Failed { msg: "10 accounts at most" } }
+        if !list.is_empty() { tool.push(",\"$k\":${std.json.encode([h.trim_matches("@ ") for h in list])}") }
+    }
+    for (k, v) in [("from_date", x.from_date.clone()), ("to_date", x.to_date.clone())] {
+        if v.is_empty() { continue }
+        if !whole_match("[0-9]{4}-[0-9]{2}-[0-9]{2}", v) { fail Failed { msg: "$k must look like 2026-01-31" } }
+        tool.push(",\"$k\":\"$v\"")
+    }
+    if x.enable_image_understanding { tool.push(",\"enable_image_understanding\":true") }
+    if x.enable_video_understanding { tool.push(",\"enable_video_understanding\":true") }
+    let model = if p.model.starts_with("grok") { p.model.clone() } else { "grok-4.5" }
+    untrusted("Posts on X, as xAI found and described them", a.ask_searcher(Fallback { provider: p.name.clone(), model }, x.query, "$tool}", watch)?)
+}

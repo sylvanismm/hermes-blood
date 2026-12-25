@@ -4,12 +4,15 @@ namespace hermes
 
 @derive(std.Json)
 pub struct Gateway {
-    /// "Discord", "Slack" or "Telegram".
+    /// "Discord", "Slack", "Teams" and "Google Chat" are webhooks; the others are in platforms.blood.
     pub kind: str
     /// The webhook's address or the bot's token. Whoever has it can post as hermes.
     pub secret: str
-    /// Telegram only: the chat to write to.
+    /// The chat to write to.
     pub chat: str = ""
+    /// The app's server, or what else it calls the place, and who may command hermes there.
+    pub url: str = ""
+    pub user: str = ""
 }
 
 @derive(std.Json)
@@ -17,7 +20,9 @@ struct TgChat { id: i64, title: str = "", first_name: str = "", username: str = 
 @derive(std.Json)
 struct TgUser { id: i64 }
 @derive(std.Json)
-struct TgMessage { chat: TgChat, text: str = "", @std.Json(rename: "from") sender: Option<TgUser> = .None }
+struct TgFile { file_id: str, file_name: str = "" }
+@derive(std.Json)
+struct TgMessage { chat: TgChat, text: str = "", caption: str = "", @std.Json(rename: "from") sender: Option<TgUser> = .None, photo: Vec<TgFile> = [], document: Option<TgFile> = .None, voice: Option<TgFile> = .None, audio: Option<TgFile> = .None }
 @derive(std.Json)
 struct TgUpdate { update_id: i64 = 0, message: Option<TgMessage> = .None }
 @derive(std.Json)
@@ -40,6 +45,9 @@ pub fn gateway_kind(secret: str) -> str {
     for (start, kind) in [("https://discord.com/api/webhooks/", "Discord"), ("https://discordapp.com/api/webhooks/", "Discord"), ("https://ptb.discord.com/api/webhooks/", "Discord"), ("https://canary.discord.com/api/webhooks/", "Discord"), ("https://hooks.slack.com/services/", "Slack"), ("https://hooks.slack-gov.com/services/", "Slack")] {
         if secret.starts_with(start) && secret.len() > start.len() + 20 && is_token(secret[start.len()..].clone().replace("/", "")) { return kind.clone() }
     }
+    let host = if secret.starts_with("https://") { host_of(secret) } else { "" }
+    if host == "chat.googleapis.com" && secret.contains("/v1/spaces/") && secret.contains("token=") { return "Google Chat" }
+    if host.ends_with(".webhook.office.com") || host.ends_with(".logic.azure.com") || host.ends_with(".api.powerplatform.com") { return "Teams" }
     let parts = secret.split(":")
     let digits = std.text.skip_bytes(parts[0], 0) { b => b >= '0' && b <= '9' }
     if parts.len() == 2 && digits > 0 && digits == parts[0].len() && parts[1].len() >= 30 && is_token(parts[1]) { "Telegram" } else { "" }
@@ -87,9 +95,9 @@ fn Gateway.hide(g: Gateway, s: str) -> str {
 
 fn Gateway.call(g: Gateway, url: str, more: str, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    let at = if test_port() > 0 { url.replace("https://", "http://127.0.0.1:${test_port()}/") } else { url.clone() }
+    let at = if test_port() > 0 { "http://127.0.0.1:${test_port()}/${url[(url.find("://") ?? 0) + 3..]}" } else { url.clone() }
     let stop = false
-    let got = try { curl_fetch("url = \"${curl_quote(at)}\"\n$more$CURL_LIMITS", watch, mut stop)? } catch { Failed { msg } => fail Failed { msg: g.hide(msg) } }
+    let got = try { curl_fetch("url = \"${curl_quote(at)}\"\n$more$CURL_LIMITS", watch, mut stop) { false }? } catch { Failed { msg } => fail Failed { msg: g.hide(msg) } }
     let body = std.text.from_utf8_lossy(got.body)
     if got.status < 200 || got.status >= 300 { fail Failed { msg: "${g.kind} answered HTTP ${got.status}: ${one_line(g.hide(body), 200)}" } }
     body
@@ -97,35 +105,40 @@ fn Gateway.call(g: Gateway, url: str, more: str, watch: std.sys.SignalWatcher) -
 
 pub fn Gateway.send(g: Gateway, text: str, watch: std.sys.SignalWatcher)
     needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if g.kind == "Email" { g.mail(clean(text), watch)?; return }
+    let n: u64 = 0
     // Telegram takes 4096 UTF-16 units and Discord 2000 characters. Bytes are never fewer than either.
-    for part in message_parts(clean(text), if g.kind == "Discord" { 1900 } else { 3900 }) {
-        let (url, body) = gateway_post(g, part)
-        let _ = g.call(url, "retry = 2\nretry-max-time = 8\nheader = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote(body)}\"\n", watch)?
+    for part in message_parts(clean(text), g.room()) {
+        n += 1
+        let (url, more) = app_post(g, part, "hermes-${std.sys.Clock.now()}-$n")
+        let said = g.call(url, "retry = 2\nretry-max-time = 8\n$more", watch)?
+        // Slack says no with a yes.
+        if g.kind == "Slack bot" && !said.contains("\"ok\":true") { fail Failed { msg: "Slack said: ${one_line(g.hide(said), 200)}" } }
     }
 }
 
 /// `hermes gateway` and `hermes gateway off`.
 pub fn gateway_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Tty } fails { Failed } {
     if w.len() == 1 && w[0] == "off" {
         try { std.sys.Fs.remove(gateway_path(home))? } catch { std.sys.IoError { kind: .NotFound, .. } => {}, e => fail Failed { msg: io_text(e) } }
-        say("${ui.dim("off: results are only saved here")}\n")
+        ui.tell("${ui.dim("off: results are only saved here")}\n")
         return
     }
-    if !w.is_empty() { fail Failed { msg: "use hermes gateway, hermes gateway run or hermes gateway off" } }
+    if w.len() >= 2 && w[0] == "set" { setup_app(ui, home, std.text.join([w[i].clone() for i in 1..w.len()], " "), watch)?; return }
+    if !w.is_empty() { fail Failed { msg: "use hermes gateway, hermes gateway set APP, hermes gateway run or hermes gateway off" } }
     let old = load_gateway(home) ?? .None
-    say(if old is .Some(g) { "Results of scheduled jobs go to ${clean(g.kind)}.\n" } else { "Results of scheduled jobs are only saved here.\n" })
-    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return }
-    say("${ui.dim("To send them to a chat app, paste a Discord or Slack webhook address, or the token of a Telegram bot from @BotFather.\nEmpty changes nothing. It isn't shown while you paste.")}\n")
-    let bytes = try { std.sys.Tty.prompt_no_echo("address or token: ", 4096)? } catch { e => fail Failed { msg: "couldn't read it: ${io_text(e)}" } }
+    ui.tell(if old is .Some(g) { "Results of scheduled jobs go to ${clean(g.kind)}.\n" } else { "Results of scheduled jobs are only saved here.\n" })
+    if !std.sys.Stdio.is_tty(0) || !is_seen() { return }
+    ui.tell("${ui.dim("To send them to a chat app, paste a webhook address of Discord, Slack, Teams or Google Chat, or the token of a Telegram bot from @BotFather.\nFor another app: hermes gateway set APP, with ${std.text.join([a.0.clone() for a in APPS], ", ")}.\nEmpty changes nothing. It isn't shown while you paste.")}\n")
+    let secret = ask_hidden("address or token: ")?.trim()
     say("\n")
-    let secret = std.text.from_utf8_lossy(bytes).trim()
     if secret.is_empty() { return }
     let g = Gateway { kind: gateway_kind(secret), secret }
-    if g.kind.is_empty() { fail Failed { msg: "that's no Discord or Slack webhook address and no Telegram token. Nothing saved." } }
+    if g.kind.is_empty() { fail Failed { msg: "that's no webhook address of these apps and no Telegram token. Nothing saved." } }
     if g.kind == "Telegram" {
         let input = Input { buf: std.bytes.Bytes.new() }
-        say("Now write anything to your bot in Telegram, then press Enter here: ")
+        ui.tell("Now write anything to your bot in Telegram, then press Enter here: ")
         if !(input.line(watch) is .Text { .. }) { say("\n"); return }
         let text = g.call("https://api.telegram.org/bot${g.secret}/getUpdates", "", watch)?
         let news = try { std.json.decode<TgUpdates>(text)? } catch { _ => fail Failed { msg: "Telegram sent something unexpected. Nothing saved." } }
@@ -133,11 +146,11 @@ pub fn gateway_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatc
         for u in news.result { if u.message is .Some(m) { found = .Some(m.chat.clone()) } }
         let .Some(c) = found else { fail Failed { msg: "your bot has no new message. Write to it, then run this again. Nothing saved." } }
         // Anyone can write to a bot, so the last message may be a stranger's.
-        say("Send results to ${reveal(one_line("${c.title}${c.first_name} @${c.username}", 100))}? ${ui.dim("[y/N]")} ")
-        if !(input.line(watch) is .Text { s } && std.text.ascii_lower_str(s) == "y") { say("nothing saved\n"); return }
+        ui.tell("Send results to ${reveal(one_line("${c.title}${c.first_name} @${c.username}", 100))}? ${ui.dim("[y/N]")} ")
+        if !(input.line(watch) is .Text { s } && std.text.ascii_lower_str(s) == "y") { ui.tell("nothing saved\n"); return }
         g.chat = "${c.id}"
     }
     g.send("hermes is connected. Results of scheduled jobs will come here.", watch)?
     save(gateway_path(home), std.json.encode(g))?
-    say("${ui.dim("sent a test message to ${g.kind}. Saved in ${gateway_path(home)} as plain text; hermes gateway off removes it")}\n")
+    ui.tell("${ui.dim("sent a test message to ${g.kind}. Saved in ${gateway_path(home)} as plain text; hermes gateway off removes it")}\n")
 }

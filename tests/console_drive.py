@@ -2,7 +2,7 @@
 
 Usage: console_drive.py EXE [ARGS...] -- STEP...
 Steps: "wait:SECONDS", "type:TEXT" (then Enter), "key:TEXT" (no Enter), "ctrlc" (the real key), "close" (the window).
-DRIVE_COLUMNS sets the width of the window (120).
+DRIVE_COLUMNS sets the width of the window (120), DRIVE_ROWS its height (60).
 Prints everything the program drew, with escapes shown as \\e, then "[exit CODE]" ("running" if it had to be killed).
 """
 import ctypes as C, os, re, subprocess, sys, threading, time
@@ -38,7 +38,7 @@ def pipe():
 
 cut = sys.argv.index("--")
 in_r, in_w = pipe(); out_r, out_w = pipe(); pc = W.HANDLE()
-assert k.CreatePseudoConsole(W._COORD(int(os.environ.get("DRIVE_COLUMNS", 120)), 60), in_r, out_w, 0, C.byref(pc)) == 0
+assert k.CreatePseudoConsole(W._COORD(int(os.environ.get("DRIVE_COLUMNS", 120)), int(os.environ.get("DRIVE_ROWS", 60))), in_r, out_w, 0, C.byref(pc)) == 0
 size = C.c_size_t(); k.InitializeProcThreadAttributeList(None, 1, 0, C.byref(size))
 attrs = C.create_string_buffer(size.value)
 check(k.InitializeProcThreadAttributeList(attrs, 1, 0, C.byref(size)))

@@ -6,7 +6,7 @@ namespace hermes
 @derive(std.Json)
 struct BrowserArgs { action: str, url: str = "", ref: u64 = 0, text: str = "", submit: bool = false, key: str = "", question: str = "", script: str = "", offset: u64 = 0 }
 
-const BROWSER_TOOL: str = r#"{"type":"function","function":{"name":"browser","description":"A real browser, for pages that need JavaScript, clicking or forms, and for trying out local web apps such as http://localhost:3000 or an HTML file (url: its path). For plain reading, web_extract is quicker. open, back and read return the page as text with numbered things to use, like [3] button \"Search\"; click, type and press return the page after them. Numbers count until the next result. The user is asked for each new site, and before you click or type on one. The user logs in themselves, with: hermes browser","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["open","read","click","type","press","back","scroll","look","script","close"],"description":"look answers a question about a screenshot; script runs JavaScript in the page and always asks the user."},"url":{"type":"string","description":"For open."},"ref":{"type":"integer","description":"For click and type: the number of the thing."},"text":{"type":"string","description":"For type: replaces what is in the field; for a list, the option. For scroll: up or down."},"submit":{"type":"boolean","description":"For type: press Enter afterwards."},"key":{"type":"string","description":"For press: Enter, Tab, Escape, Backspace, Space, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft or ArrowRight."},"question":{"type":"string","description":"For look."},"script":{"type":"string","description":"For script: an expression; its value is returned."},"offset":{"type":"integer","description":"For read: where to go on in a long page."}},"required":["action"]}}}"#
+const BROWSER_TOOL: str = r#"{"type":"function","function":{"name":"browser","description":"A real browser, for pages that need JavaScript, clicking or forms, and for trying out local web apps such as http://localhost:3000 or an HTML file (url: its path). For plain reading, web_extract is quicker. open, back and read return the page as text with numbered things to use, like [3] button \"Search\"; click, type and press return the page after them. Numbers count until the next result. The user is asked for each new site, and before you click or type on one. The user logs in themselves, with: hermes browser","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["open","read","click","type","press","back","scroll","look","script","dialog","cdp","close"],"description":"look answers a question about a screenshot; script runs JavaScript in the page and always asks the user; dialog says how to answer the next message box of the page, which is otherwise dismissed; cdp sends a raw DevTools command and always asks the user."},"url":{"type":"string","description":"For open."},"ref":{"type":"integer","description":"For click and type: the number of the thing."},"text":{"type":"string","description":"For type: replaces what is in the field; for a list, the option. For scroll: up or down. For dialog: accept or dismiss. For cdp: the method, such as Page.printToPDF."},"submit":{"type":"boolean","description":"For type: press Enter afterwards."},"key":{"type":"string","description":"For press: Enter, Tab, Escape, Backspace, Space, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft or ArrowRight."},"question":{"type":"string","description":"For look. For dialog: what to type into the box."},"script":{"type":"string","description":"For script: an expression; its value is returned. For cdp: the parameters, as JSON."},"offset":{"type":"integer","description":"For read: where to go on in a long page."}},"required":["action"]}}}"#
 
 /// Runs in a world of its own inside the page, whose scripts can't see or change it. Lists text and things to use.
 const PAGE_SCRIPT: str = r#"
@@ -84,6 +84,9 @@ pub struct Browser {
     loading: bool = false
     /// What happened that the model should know: refused addresses, dialogs.
     notes: Vec<str>
+    /// How the next message box is answered, and what goes into it.
+    accepts: bool = false
+    reply: str = ""
 }
 
 /// Edge or Chrome, where they install themselves.
@@ -102,7 +105,7 @@ fn browser_args(home: str) -> Vec<str> { ["--user-data-dir=${profile_dir(home)}"
 pub fn open_profile(ui: Ui, home: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let cmd = std.sys.command(find_browser()?)
     cmd.args = browser_args(home)
-    say("${ui.dim("Log in to the sites hermes should use, then close the window. Its browser keeps the logins; your own browser isn't touched.")}\n")
+    ui.tell("${ui.dim("Log in to the sites hermes should use, then close the window. Its browser keeps the logins; your own browser isn't touched.")}\n")
     try { let _ = run_child(cmd, "", 86400, watch) { _ => }? } catch { e => fail Failed { msg: "couldn't start the browser: ${io_text(e)}" } }
 }
 
@@ -195,8 +198,10 @@ fn Agent.browser_event(mut a: Agent, v: std.json.Value, watch: std.sys.SignalWat
             }
         }
         "Page.javascriptDialogOpening" => {
-            a.browser[0].tell("Page.handleJavaScriptDialog", "{\"accept\":false}")?
-            a.browser[0].notes.push("the page showed a message, which was closed: ${one_line(field(p, "message"), 300)}")
+            let (yes, word) = (a.browser[0].accepts, a.browser[0].reply.clone())
+            a.browser[0].accepts = false
+            a.browser[0].tell("Page.handleJavaScriptDialog", "{\"accept\":$yes,\"promptText\":${std.json.encode(word)}}")?
+            a.browser[0].notes.push("the page showed a message, which was ${if yes { "accepted" } else { "closed" }}: ${one_line(field(p, "message"), 300)}")
         }
         "Runtime.exceptionThrown" => if a.browser[0].notes.len() < 10 {
             let d = dig(p, ["exceptionDetails"])
@@ -207,10 +212,11 @@ fn Agent.browser_event(mut a: Agent, v: std.json.Value, watch: std.sys.SignalWat
         "Target.targetCreated" => {
             let t = dig(p, ["targetInfo"])
             // Another tab would be out of reach of the question above.
-            if field(t, "type") == "page" && field(t, "targetId") != a.browser[0].target && !a.browser[0].target.is_empty() {
+            // In a browser of the user's own, only tabs this one opened count.
+            if !a.browser[0].child.is_empty() || field(t, "openerId") == a.browser[0].target { if field(t, "type") == "page" && field(t, "targetId") != a.browser[0].target && !a.browser[0].target.is_empty() {
                 a.browser[0].tell_all("Target.closeTarget", "{\"targetId\":${std.json.encode(field(t, "targetId"))}}")?
                 a.browser[0].notes.push("the page tried to open another tab, which was closed")
-            }
+            } }
         }
         _ => {}
     }
@@ -235,7 +241,7 @@ fn Agent.cdp(mut a: Agent, method: str, params: str, watch: std.sys.SignalWatche
     let left: u64 = 300
     while left > 0 {
         let s = a.browser[0].next(100)?
-        if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(_)) { a.stop = true }
+        if a.live.tick(watch) || (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { a.stop = true }
         if a.stop { fail Failed { msg: "interrupted by the user" } }
         if s.is_empty() { left -= 1; continue }
         let v = std.json.Value.parse(s) ?? continue
@@ -253,7 +259,7 @@ fn Agent.settle(mut a: Agent, ms: u64, watch: std.sys.SignalWatcher)
     let (quiet, all) = (0u64, 0u64)
     while all < 20_000 && (quiet < ms || a.browser[0].loading) {
         let s = a.browser[0].next(50)?
-        if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(_)) { a.stop = true }
+        if a.live.tick(watch) || (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { a.stop = true }
         if a.stop { fail Failed { msg: "interrupted by the user" } }
         all += 50
         quiet = if a.browser[0].loading { 0 } else { quiet + 50 }
@@ -312,25 +318,60 @@ fn Agent.start_browser(mut a: Agent, watch: std.sys.SignalWatcher)
     }
     let b = Browser { child: kids, link: Vec.new_linear<std.os.Fd>(), rx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), notes: [] }
     a.browser.push_linear(move b)
-    try { a.connect_browser(port_file, watch)? } catch { Failed { msg } => { a.stop_browser(); fail Failed { msg } } }
+    try { a.await_browser(port_file, watch)? } catch { Failed { msg } => { a.stop_browser(); fail Failed { msg } } }
 }
 
-fn Agent.connect_browser(mut a: Agent, port_file: str, watch: std.sys.SignalWatcher)
+fn Agent.await_browser(mut a: Agent, port_file: str, watch: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if a.browser[0].child.is_empty() { fail Failed { msg: "couldn't start the browser" } }
     let where: Vec<str> = []
     for _ in 0..200 {
         where = (read_if_exists(port_file) ?? "").lines()
         if where.len() >= 2 { break }
-        if !wait_tick(watch) { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+        if !a.pause(watch) { fail Failed { msg: "interrupted by the user" } }
     }
     if where.len() < 2 { fail Failed { msg: "the browser didn't start. If another hermes, or a window from 'hermes browser', is using it, close that first" } }
-    let port = (std.text.parse_u64(where[0].trim()) ?? 0).to_u16()
+    a.connect_browser((std.text.parse_u64(where[0].trim()) ?? 0).to_u16(), where[1].trim(), watch)?
+}
+
+/// `/browser connect [PORT]`: a tab of its own in a browser that is open already, with the user's logins.
+pub fn Agent.browser_command(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let w = std.text.split_whitespace(rest)
+    if w.is_empty() || w[0] == "status" {
+        a.ui.tell("${a.ui.dim(if a.browser.is_empty() { "no browser is open. /browser connect uses one of yours" } else if a.browser[0].child.is_empty() { "connected to your browser. /browser disconnect ends it" } else { "hermes's own browser is open" })}\n")
+        return
+    }
+    if w[0] == "disconnect" || w[0] == "close" { a.stop_browser(); a.ui.tell("${a.ui.dim("disconnected")}\n"); return }
+    if w[0] != "connect" { fail Failed { msg: "use /browser connect [PORT], /browser disconnect or /browser status" } }
+    let port = if w.len() > 1 { std.text.parse_u64(w[1]) ?? 0 } else { 9222 }
+    if port == 0 || port > 65535 { fail Failed { msg: "the port is a number, usually 9222" } }
+    a.stop_browser()
+    let path = ""
+    if (try a.fetch("url = \"http://127.0.0.1:$port/json/version\"\nnoproxy = \"*\"\n$CURL_LIMITS", watch)) is .Ok(got) {
+        let link = field(std.json.Value.parse(std.text.from_utf8_lossy(got.body)) ?? .Null, "webSocketDebuggerUrl")
+        path = link[std.num.min((std.text.find(link, "/devtools") ?? link.len()), link.len())..].clone()
+    }
+    // A browser whose own settings allowed this writes its address here instead.
+    for f in ["Google\\Chrome\\User Data", "Microsoft\\Edge\\User Data"] {
+        let l = (read_if_exists(path_join(path_join(std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "", f), "DevToolsActivePort")) ?? "").lines()
+        if path.is_empty() && l.len() >= 2 && l[0].trim() == "$port" { path = l[1].trim() }
+    }
+    if path.is_empty() { fail Failed { msg: "no browser answers at port $port. Start one with: chrome.exe --remote-debugging-port=$port --user-data-dir=%TEMP%\\hermes-chrome, or switch on remote debugging at chrome://inspect/#remote-debugging" } }
+    a.approve("  use your open browser at port $port, with everything you're logged in to there. Each site is still asked about", watch)?
+    a.browser.push_linear(Browser { child: Vec.new_linear<std.sys.IoChild>(), link: Vec.new_linear<std.os.Fd>(), rx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), notes: [] })
+    try { a.connect_browser(port.to_u16(), path, watch)? } catch { Failed { msg } => { a.stop_browser(); fail Failed { msg } } }
+    a.ui.tell("${a.ui.dim("connected. hermes works in a tab of its own there")}\n")
+}
+
+/// Joins a browser's debugging connection and opens a tab for hermes.
+fn Agent.connect_browser(mut a: Agent, port: u16, path: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let failed = Failed { msg: "couldn't connect to the browser" }
     let fd = try { std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { _ => fail failed }
     a.browser[0].link.push_linear(move fd)
     let key = std.enc.base64_str(try { std.sys.Random.bytes(16)? } catch { _ => fail failed }, .Standard)
-    try { std.sys.Net.send(a.browser[0].link[0], "GET ${where[1].trim()} HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")? } catch { _ => fail failed }
+    try { std.sys.Net.send(a.browser[0].link[0], "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")? } catch { _ => fail failed }
     for _ in 0..500 {
         let n = std.sys.Net.readable(a.browser[0].link[0]) ?? 0
         if n > 0 {
@@ -353,7 +394,7 @@ fn Agent.connect_browser(mut a: Agent, port_file: str, watch: std.sys.SignalWatc
     a.browser[0].target = target.clone()
     // A page's frame has the name of its tab.
     a.browser[0].frame = target
-    let _ = a.cdp("Browser.setDownloadBehavior", "{\"behavior\":\"deny\"}", watch)?
+    if !a.browser[0].child.is_empty() { let _ = a.cdp("Browser.setDownloadBehavior", "{\"behavior\":\"deny\"}", watch)? }
     let _ = a.cdp("Target.setDiscoverTargets", "{\"discover\":true}", watch)?
     a.browser[0].session = field(on, "sessionId")
     a.browser[0].notes = []
@@ -368,7 +409,7 @@ pub fn Agent.stop_browser(mut a: Agent) needs { std.sys.Net, std.sys.Random, std
 pub fn close_browser(mut list: Vec<Browser>) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
     let b = try { list.pop_linear()? } catch { std.NotFound { .. } => return }
     // Asked to close, it saves its logins first.
-    b.tell_all("Browser.close", "{}") ?? ()
+    if b.child.is_empty() { b.tell_all("Target.closeTarget", "{\"targetId\":${std.json.encode(b.target)}}") ?? () } else { b.tell_all("Browser.close", "{}") ?? () }
     if !b.child.is_empty() && !b.link.is_empty() { let _ = b.child[0].wait_within(3_000_000_000) ?? .None }
     let Browser { child, link, .. } = move b
     link.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
@@ -396,7 +437,7 @@ fn Agent.show_page(mut a: Agent, offset: u64, watch: std.sys.SignalWatcher) -> s
     let to = text.floor_char_boundary(std.num.min(from + PAGE_PART, text.len()))
     let notes = std.text.join(["[${clean(n)}]\n" for n in a.browser[0].notes], "")
     a.browser[0].notes = []
-    say("  ${a.ui.dim(clean("${one_line(p.title, 80)}  ${one_line(p.url, 200)}"))}\n")
+    a.ui.tell("  ${a.ui.dim(clean("${one_line(p.title, 80)}  ${one_line(p.url, 200)}"))}\n")
     let more = if to < text.len() { "\n[bytes $from to $to of ${text.len()}; read with offset=$to gives the next part]" } else { "" }
     "$notes${untrusted("Page ${one_line(p.url, 500)}, title: ${one_line(clean(p.title), 200)}", if text.is_empty() { "(nothing to read here)" } else { text[from..to].clone() })}$more"
 }
@@ -496,6 +537,20 @@ pub fn Agent.browse(mut a: Agent, args: BrowserArgs, watch: std.sys.SignalWatche
             a.press_key(x.key, watch)?
             a.settle(700, watch)?
         }
+        "dialog" => {
+            if x.text != "accept" && x.text != "dismiss" { fail Failed { msg: "text must be accept or dismiss" } }
+            if x.text == "accept" { a.may_act("say yes to the page's next message box${if x.question.is_empty() { "" } else { ", with: ${x.question}" }}", watch)? }
+            a.browser[0].accepts = x.text == "accept"
+            a.browser[0].reply = x.question.clone()
+            return "The next message box of the page will be ${if x.text == "accept" { "accepted" } else { "dismissed" }}. Now do what makes it appear."
+        }
+        "cdp" => {
+            if !whole_match("[A-Z][A-Za-z]+\\.[a-zA-Z]+", x.text) { fail Failed { msg: "text must be a method such as Page.printToPDF" } }
+            let params = if x.script.trim().is_empty() { "{}" } else { x.script.clone() }
+            if !is_json_object(params) { fail Failed { msg: "script must hold the parameters as a JSON object" } }
+            a.approve("  send this DevTools command to the browser: ${x.text}\n  $params", watch)?
+            return untrusted("What the browser answered", squeeze(clean(a.cdp(x.text, params, watch)?.encode()), 30000))
+        }
         "script" => {
             if x.script.trim().is_empty() { fail Failed { msg: "the script is empty" } }
             a.approve("  run this in the page ${one_line(a.in_tab("location.href", true, watch)?, 300)}\n  ${x.script.replace("\n", "\n  ")}", watch)?
@@ -514,7 +569,7 @@ pub fn Agent.browse(mut a: Agent, args: BrowserArgs, watch: std.sys.SignalWatche
             }
             return untrusted("What the page looks like, as another look at a screenshot described it", r.content)
         }
-        _ => fail Failed { msg: "action must be open, read, click, type, press, back, scroll, look, script or close" }
+        _ => fail Failed { msg: "action must be open, read, click, type, press, back, scroll, look, script, dialog, cdp or close" }
     }
     a.show_page(if x.action == "read" { x.offset } else { 0 }, watch)?
 }

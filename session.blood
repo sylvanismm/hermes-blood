@@ -89,6 +89,8 @@ pub fn session_title(msgs: Vec<Msg>) -> str {
 
 fn title_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.title") }
 
+pub fn has_title(home: str, id: str) -> bool needs { std.sys.Fs } { !(read_if_exists(title_path(home, id)) ?? "x").trim().is_empty() }
+
 pub fn set_title(home: str, id: str, title: str) needs { std.sys.Fs } fails { Failed } {
     save(title_path(home, id), one_line(title, 70))?
 }

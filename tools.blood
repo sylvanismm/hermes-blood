@@ -40,6 +40,7 @@ const CORE_TOOLS: str = r#"
 /// Everything one chat needs.
 pub struct Agent {
     pub ui: Ui
+    pub live: Live
     pub home: str
     pub cwd: str
     pub cfg: Config
@@ -94,10 +95,34 @@ pub struct Agent {
     pub tasks: Vec<(str, str)>
     /// The Telegram chat this session is held in.
     pub phone: Option<Phone> = .None
+    /// The editor that started this with `hermes acp`.
+    pub editor: Option<Editor> = .None
+    /// When that chat was last looked at.
+    pub heard_at: u64 = 0
     /// The tools that worked in this turn, for the line that ends it.
     pub done: Vec<str> = []
+    /// Lines its edits added and removed.
+    pub came: u64 = 0
+    pub gone: u64 = 0
     /// Replies are read aloud.
     pub speaks: bool = false
+    /// A worker of the kanban board.
+    pub on_card: bool = false
+    /// Lines typed while a reply was running, for after it.
+    pub queue: Vec<str> = []
+    /// What the next summary must keep, from /compress TEXT.
+    pub focus: str = ""
+    /// Requests beside the chat, and how much of the last one the server had at hand.
+    pub asides: Vec<Aside>
+    pub cached: u64 = 0
+    /// The last turn has just ended with an answer.
+    pub answered: bool = false
+    /// What the user ran with `!`, for the model to see with the next message.
+    pub ran: Vec<str> = []
+    pub plugins: Vec<Plugin> = []
+    /// Voice input ends by itself after a silence.
+    pub hands_free: bool = false
+    pub desk: Desk = Desk {}
     /// The open browser, if there is one.
     pub browser: Vec<Browser>
 }
@@ -124,10 +149,19 @@ pub fn tool_names(list: str) -> Vec<str> {
 /// Every tool there is, also those turned off. A feature adds its own definitions here.
 pub fn Agent.all_tools(a: Agent) -> str {
     let groups: Vec<str> = [CORE_TOOLS.trim(), JOB_TOOLS.trim(), WEB_TOOLS.trim(), VISION_TOOL]
+    if has_toolset(a.cfg, "kanban") || a.on_card { groups.push(BOARD_TOOLS.trim()) }
     if !a.is_child { groups.push(DELEGATE_TOOLS.trim()); groups.push(CRON_TOOL.clone()); groups.push(CODE_TOOL.clone()); groups.push(BROWSER_TOOL.clone()) }
     groups.push(SPEECH_TOOL.clone())
     if a.cfg.image_model is .Some(_) { groups.push(IMAGE_TOOL.clone()) }
-    for t in a.mcp_tools() { groups.push(t.clone()) }
+    if has_toolset(a.cfg, "video") {
+        groups.push(VIDEO_TOOLS.trim())
+        if a.cfg.video_model is .Some(f) && a.host_of_provider(f) == "api.x.ai" { groups.push(XAI_VIDEO_TOOLS.trim()) }
+    }
+    if has_toolset(a.cfg, "vault") && !a.is_child { groups.push(VAULT_TOOL.clone()) }
+    if has_toolset(a.cfg, "discord") { groups.push(discord_tools()) }
+    if has_toolset(a.cfg, "computer_use") && a.can_ask { groups.push(DESK_TOOL.clone()) }
+    if has_toolset(a.cfg, "x_search") { groups.push(X_TOOL.clone()) }
+    for t in a.offered_tools() { groups.push(t.clone()) }
     "[${std.text.join(groups, ",\n")}]"
 }
 
@@ -159,10 +193,17 @@ pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWa
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
     // Bad JSON goes to the hook as text; the tool itself refuses it.
     let input = "\"tool_input\":${if is_json_object(raw) { raw } else { std.json.encode(raw) }}"
+    let call = a.tool_starts(name, raw)
+    let start = std.sys.Clock.now()
+    let edits = a.edits.len()
+    // A script's own row waits while it calls other tools.
+    let outer = std.mem.replace(mut a.live.rows, [])
+    a.live.wipe()
     let why = if a.cfg.hooks.is_empty() { "" } else { a.run_hooks("pre_tool_call", name, input, watch).0 }
     let out = try { if !why.is_empty() { fail Failed { msg: "a hook of the user's refused this $name call: $why" } }; a.dispatch(name, raw, watch)? } catch {
         Failed { msg } => {
-            say("${a.ui.red("✗")} ${a.ui.dim(clean(one_line(msg, 200)))}\n")
+            if !a.ui.color { say("✗ ${clean(one_line(msg, 200))}\n") }
+            a.live.pet.sad = true
             "error: $msg"
         }
     }
@@ -170,37 +211,79 @@ pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWa
     // Secrets must not reach the chat or the session file, however a tool came across them.
     if a.key.len() >= 8 { out = out.replace(a.key, "[api key hidden]") }
     for s in a.secrets { out = out.replace(s, "[secret hidden]") }
+    a.tool_ends(call, out)
+    a.live.wipe()
+    if a.ui.color { a.show_done(name, out, (std.sys.Clock.now() - start) / 1_000_000, a.edits.len() > edits) }
+    a.live.rows = outer
+    if a.cfg.verbose == "all" { a.ui.tell("${a.ui.dim(clean(squeeze(out, 3000)))}\n") }
     if !a.cfg.hooks.is_empty() && !a.stop { let _ = a.run_hooks("post_tool_call", name, "$input,\"extra\":{\"result\":${std.json.encode(out)}}", watch) }
     out
 }
 
-fn Agent.mark(a: Agent, name: str, detail: str) needs { std.sys.Stdio } {
-    say(tool_row(a.ui, name, clean(one_line(detail, 100))))
+/// Says what a tool is about to do.
+fn Agent.mark(mut a: Agent, name: str, detail: str) needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } { a.marks(name, detail, detail) }
+
+/// The same, with `nice` as the words for a color terminal.
+fn Agent.marks(mut a: Agent, name: str, detail: str, nice: str) needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if a.cfg.verbose == "off" { a.live.doing = tool_doing(name, nice); return }
+    if a.ui.color { a.show_doing(name, nice) } else { say(tool_row(name, clean(one_line(detail, 100)))) }
+}
+
+/// A color terminal shows this while the tool runs, and its row once it's done.
+fn Agent.show_doing(mut a: Agent, name: str, detail: str) needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    a.live.rows.push((name.clone(), detail.clone()))
+    if a.live.full.on { a.live.full_doing(name, detail) }
+    a.live.doing = tool_doing(name, detail)
+}
+
+fn tool_doing(name: str, detail: str) -> str { "${tool_word(name).0} ${clean(one_line(detail, 200))}" }
+
+/// A line under a tool's row. The look of a color terminal has none.
+fn Agent.note(a: Agent, s: str) needs { std.sys.Stdio } { if !a.ui.color { say("  $s\n") } }
+
+fn Agent.show_done(mut a: Agent, name: str, out: str, ms: u64, edited: bool) needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // A no of the user's has been told already, and is no failure of the tool.
+    let failed = out.starts_with("error: ") && !out.starts_with("error: the user said no")
+    // The row names the file already, so its whole path would only push the reason out.
+    let why = if failed { short_error(out[7..].clone().replace("${a.cwd}\\", "")) } else { "" }
+    if name == "terminal" && !failed {
+        let last = std.text.rfind(out, "[exit code ") ?? out.len()
+        if last < out.len() && !out[last..].starts_with("[exit code 0") { failed = true; why = "exit ${std.text.splitn(out[last + 11..].clone(), "]", 2)[0]}" }
+    }
+    let rows = std.mem.replace(mut a.live.rows, [])
+    if a.live.full.on { a.live.full_done(rows.len(), name, ms, why, failed); rows = [] }
+    if rows.is_empty() && failed && !a.live.full.on { rows.push((name.clone(), "")) }
+    if !rows.is_empty() { a.live.pay() }
+    for i in 0..rows.len() { let last = i + 1 == rows.len(); say(done_row(a.ui, rows[i].0, rows[i].1, if last { ms } else { 0 }, last && failed, if last { why } else { "" })) }
+    if !a.live.after.is_empty() { say(std.mem.replace(mut a.live.after, "")); a.live.owed = true }
+    if edited && !failed && (name == "patch" || name == "write_file") { a.show_edit(a.edits[a.edits.len() - 1].clone(), name == "patch") }
 }
 
 /// Asks for a yes. Shows all of `what`, with anything invisible made visible.
-fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+fn Agent.approve(mut a: Agent, what: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     let _ = a.approve_or_always(what, "", watch)?
 }
 
 /// The same, also offering to stop asking about `always` this session. True when the user takes that.
-fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+fn Agent.approve_or_always(mut a: Agent, what: str, always: str, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     a.ask_user(what, always, "", watch)? is .Session
 }
 
 /// A yes, and for how long. `.Saved` is only offered with `forever`, which says what saving it would mean.
-fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     if !a.can_ask { fail Failed { msg: "this needs the user's approval, and nobody can be asked in this mode. Not done." } }
     // Only what an answer could cover for longer: secrets, .git and hermes's own folder offer none.
-    if a.yolo && (!always.is_empty() || !forever.is_empty()) && !is_ruinous(what) { return .Once }
-    let choices = "[y/N${if always.is_empty() { "" } else { ", a = always this session: ${reveal(always)}" }}${if forever.is_empty() { "" } else { ", s = save it: ${reveal(forever)}" }}]"
+    if (a.yolo || a.cfg.approvals == "off") && (!always.is_empty() || !forever.is_empty()) && !is_ruinous(what) { return .Once }
+    if a.editor is .Some(_) { return a.ask_editor(what, always, forever, watch)? }
     if a.phone is .Some(_) {
         let yes = std.text.ascii_lower_str(a.ask_phone("${reveal(what)}\n\nAllow? Answer yes or no${if always.is_empty() { "" } else { ", or always for this session: ${reveal(always)}" }}", watch)?)
         if yes == "y" || yes == "yes" { return .Once }
         if !always.is_empty() && yes == "always" { return .Session }
         fail Failed { msg: "the user didn't say yes but: $yes. Don't try another way around it." }
     }
-    let .Some(yes) = read_answer(a.ui, mut a.input, "${reveal(what)}\n${a.ui.red("allow?")} ${a.ui.dim(choices)} ", watch)? else {
+    if a.live.on { return a.ask_in_box(what, always, forever, watch)? }
+    let more = "${if always.is_empty() { "" } else { ", a = always this session: ${reveal(always)}" }}${if forever.is_empty() { "" } else { ", s = save it: ${reveal(forever)}" }}"
+    let .Some(yes) = read_answer(a.ui, mut a.input, "${reveal(what)}\nallow? [y/N$more] ", watch)? else {
         a.stop = true
         fail Failed { msg: "interrupted by the user. Not done." }
     }
@@ -208,6 +291,26 @@ fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, watch: std
     if !always.is_empty() && (yes == "a" || yes == "always") { return .Session }
     if !forever.is_empty() && (yes == "s" || yes == "save") { return .Saved }
     fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." }
+}
+
+fn Agent.ask_in_box(mut a: Agent, what: str, always: str, forever: str, watch: std.sys.SignalWatcher) -> Yes needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+    // What was typed before the question was seen is no answer to it.
+    a.input.forget()
+    let choices: Vec<(u32, str)> = [('y', "Allow once")]
+    let about: Vec<str> = []
+    if !always.is_empty() { choices.push(('a', "Allow for this session")); about.push("This session: ${reveal(always)}") }
+    if !forever.is_empty() { choices.push(('s', "Add to permanent allowlist")); about.push("Allowlist: ${reveal(forever)}") }
+    choices.push(('n', "Deny"))
+    let text = reveal(what).trim()
+    let .Some(n) = a.live.approve(text, std.text.join(about, "\n"), choices, watch) else {
+        a.stop = true
+        fail Failed { msg: "interrupted by the user. Not done." }
+    }
+    let said = match choices[n].0 { 'y' => "allowed once", 'a' => "allowed for session", 's' => "added to allowlist", _ => "denied" }
+    a.live.owed = false
+    a.live.tell("\n${a.ui.paint("\u{1b}[2;3m", "⚠ Approval: ${one_line(text, 200)} → $said")}\n")
+    a.live.owed = true
+    match choices[n].0 { 'y' => .Once, 'a' => .Session, 's' => .Saved, _ => fail Failed { msg: "the user said no. Don't try another way around it; ask what they want instead." } }
 }
 
 fn Agent.check_read(mut a: Agent, path: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
@@ -223,7 +326,7 @@ fn Agent.remember_file(mut a: Agent, path: str) needs { std.sys.Fs } {
 
 fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob" || name == "execute_code" || name == "browser") { fail Failed { msg: "a subagent can't use $name" } }
+    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob" || name == "cronjob_manage" || name == "execute_code" || name == "browser") { fail Failed { msg: "a subagent can't use $name" } }
     if a.cfg.disabled_tools.contains(name) { fail Failed { msg: "the user turned $name off" } }
     match name {
         "read_file" => {
@@ -237,7 +340,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         }
         "write_file" => {
             let x = decode_args<WriteArgs>(raw)?
-            a.mark(name, "${x.path} (${count_lines(x.content)} lines)")
+            a.marks(name, "${x.path} (${count_lines(x.content)} lines)", x.path)
             let path = full_path(x.path, a.cwd)
             a.check_read(path, watch)?
             if (try std.sys.Fs.stat(path)) is .Ok(now) {
@@ -248,7 +351,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  write $path\n${squeeze(x.content, 20000)}", watch)? }
             a.save_edit(path, x.content)?
             a.remember_file(path)
-            "Wrote $path (${x.content.len()} bytes)."
+            "Wrote $path (${x.content.len()} bytes).${if a.cfg.security_guidance { security_notes(path, x.content) } else { "" }}"
         }
         "patch" => {
             let x = decode_args<PatchArgs>(raw)?
@@ -257,10 +360,10 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             a.check_read(path, watch)?
             let text = replace_text(read_text_file(path)?, x.old_string, x.new_string, x.replace_all)?
             let change = "${marked(x.old_string, "  - ")}${marked(x.new_string, "  + ")}"
-            if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  change $path\n${squeeze(change, 20000)}", watch)? } else { say(a.ui.dim(clean(clip(change, 1200)))) }
+            if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  change $path\n${squeeze(change, 20000)}", watch)? } else if !a.ui.color { say(clean(clip(change, 1200))) }
             a.save_edit(path, text)?
             a.remember_file(path)
-            "Changed $path."
+            "Changed $path.${if a.cfg.security_guidance { security_notes(path, x.new_string) } else { "" }}"
         }
         "search_files" => {
             let x = decode_args<SearchArgs>(raw)?
@@ -273,28 +376,31 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         "process_manage" => a.manage_jobs(decode_args<ProcessArgs>(raw)?, watch)?
         "delegate_task" => a.delegate(decode_args<DelegateArgs>(raw)?, watch)?
         "todo_list" => {
-            a.mark(name, "")
             let x = decode_args<TodoArgs>(raw)?
             a.set_todos(x.todos, x.merge)
+            let ended = [1u8 for t in a.todos if t.status == "completed"].len()
+            a.marks(name, "", if x.todos.is_empty() { "reading tasks" } else if ended > 0 { "$ended/${a.todos.len()} task(s)" } else { "${a.todos.len()} task(s)" })
             let list = show_todos(a.todos)
-            say(a.ui.dim(clean(list)))
+            if !a.ui.color { say(clean(list)) }
             if list.is_empty() { "The list is empty." } else { list }
         }
+        "tool_search" | "tool_describe" | "tool_call" => a.use_finder(name, raw, watch)?
         "clarify" => a.clarify(decode_args<ClarifyArgs>(raw)?, watch)?
         "memory" => {
             let x = decode_args<MemArgs>(raw)?
-            a.mark(name, x.target)
-            for op in x.operations { say("  ${a.ui.dim(clean(one_line("${op.action}: ${if op.content.is_empty() { op.old_text } else { op.content }}", 200)))}\n") }
+            a.marks(name, x.target, std.text.join(["${match op.action { "add" => "+", "remove" => "-", _ => "~" }}${x.target}: \"${one_line(if op.content.is_empty() { op.old_text } else { op.content }, 40)}\"" for op in x.operations], ", "))
+            if a.cfg.memory_approval { return hold_write(a.home, "memory", raw)? }
+            for op in x.operations { a.note(clean(one_line("${op.action}: ${if op.content.is_empty() { op.old_text } else { op.content }}", 200))) }
             run_memory(a.home, x)?
         }
         "session_search" => {
             let x = decode_args<SessionArgs>(raw)?
-            a.mark(name, if x.query.is_empty() { x.session_id } else { x.query })
+            a.marks(name, if x.query.is_empty() { x.session_id } else { x.query }, if x.query.is_empty() { if x.session_id.is_empty() { "recent" } else { x.session_id } } else { "\"${x.query}\"" })
             search_sessions(a.home, x.query, x.session_id, x.limit)?
         }
         "skills_list" => {
             let x = decode_args<ListArgs>(raw)?
-            a.mark(name, x.category)
+            a.marks(name, x.category, if x.category.is_empty() { "all" } else { x.category })
             let out: str = ""
             for s in find_skills(a.home) {
                 if x.category.is_empty() || s.category == x.category { out.push("${s.name}: ${s.description}\n") }
@@ -304,19 +410,30 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         "skill_view" => {
             let x = decode_args<ViewArgs>(raw)?
             a.mark(name, "${x.name} ${x.file_path}")
-            view_skill(a.home, x.name, x.file_path)?
+            let text = view_skill(a.home, x.name, x.file_path)?
+            if x.file_path.is_empty() { note_skill(a.home, x.name, false) }
+            text
         }
         "skill_manage" => {
             let x = decode_args<SkillOps>(raw)?
             for op in x.operations { a.mark(name, "${op.action} ${op.name} ${op.file_path}") }
+            if a.cfg.skill_approval { return hold_write(a.home, "skill", raw)? }
             for op in x.operations { if op.action == "delete" { a.approve("  delete the skill ${op.name}", watch)? } }
-            manage_skills(a.home, x.operations)?
+            let said = manage_skills(a.home, x.operations)?
+            for op in x.operations { if op.action == "create" { note_skill(a.home, op.name, true) } }
+            said
         }
         "execute_code" => a.run_code(decode_args<CodeArgs>(raw)?, watch)?
         "image_generate" => a.make_image(decode_args<ImageArgs>(raw)?, watch)?
+        "video_generate" | "xai_video_edit" | "xai_video_extend" => a.make_video(name, decode_args<VideoArgs>(raw)?, watch)?
+        "video_analyze" => a.watch_video(decode_args<WatchArgs>(raw)?, watch)?
+        "browser_vault" => a.use_vault(decode_args<VaultArgs>(raw)?, watch)?
+        "discord" | "discord_admin" => a.use_discord(name, decode_args<DiscordArgs>(raw)?, watch)?
+        "computer_use" => a.use_computer(decode_args<DeskArgs>(raw)?, watch)?
+        "x_search" => a.search_posts(decode_args<PostArgs>(raw)?, watch)?
         "text_to_speech" => a.speech(decode_args<SpeechArgs>(raw)?, watch)?
         "browser" => a.browse(decode_args<BrowserArgs>(raw)?, watch)?
-        "cronjob" => a.cronjob(decode_args<CronArgs>(raw)?, watch)?
+        "cronjob" | "cronjob_manage" => a.cronjob(decode_args<CronArgs>(raw)?, watch)?
         "web_search" => a.web_search(decode_args<WebSearchArgs>(raw)?, watch)?
         "web_extract" => a.web_extract(decode_args<ExtractArgs>(raw)?, watch)?
         "vision_analyze" => {
@@ -324,6 +441,13 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             a.mark(name, x.image_path)
             a.look_at(x, watch)?
         }
+        _ if name.starts_with("kanban_") => {
+            if !a.on_card && !has_toolset(a.cfg, "kanban") { fail Failed { msg: "the board's tools are off. The user can turn them on with /tools on kanban" } }
+            // Cards wait for people and other cards, which is for the orchestrator to settle, not for a worker.
+            if a.on_card && name == "kanban_unblock" { fail Failed { msg: "a worker can't unblock cards" } }
+            a.kanban(name, decode_args<BoardArgs>(raw)?, watch)?
+        }
+        _ if name.starts_with("plugin_") => a.run_plugin(name, raw, watch)?
         _ if name.starts_with("mcp_") => a.run_mcp(name, raw, watch)?
         _ => fail Failed { msg: "there's no tool named '$name'" }
     }
@@ -356,9 +480,22 @@ pub fn show_todos(list: Vec<Todo>) -> str {
     out
 }
 
-fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
-    if !a.can_ask { fail Failed { msg: "nobody can be asked in this mode. Decide yourself, or say what you'd need to know." } }
+fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+    if !a.can_ask || a.editor is .Some(_) { fail Failed { msg: "nobody can be asked in this mode. Decide yourself, or say what you'd need to know." } }
     let out: str = ""
+    if a.live.on && a.phone is .None && !x.questions.is_empty() {
+        a.input.forget()
+        let .Some(answers) = a.live.question(x.questions, watch) else { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+        let told: str = "\n"
+        for i in 0..answers.len() {
+            let said = if answers[i].is_empty() { "(skipped)" } else { answers[i].clone() }
+            out.push("Q: ${x.questions[i].question}\nA: $said\n")
+            told.push("${a.ui.paint("\u{1b}[2;3m", "? Clarify: ${reveal(one_line(x.questions[i].question, 200))} → ${clean(one_line(said, 200))}")}\n")
+        }
+        if a.live.full.on { for i in 0..answers.len() { a.live.add_block(Part { kind: "reply", text: "${reveal(x.questions[i].question)} → ${if answers[i].is_empty() { "(skipped)" } else { clean(answers[i]) }}" }) } } else { a.live.after = told }
+        a.show_doing("clarify", one_line(x.questions[0].question, 100))
+        return out
+    }
     for q in x.questions {
         if a.phone is .Some(_) {
             let list = std.text.join(["\n${i + 1}. ${q.choices[i]}" for i in 0..q.choices.len()], "")
@@ -367,11 +504,11 @@ fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> 
             out.push("Q: ${q.question}\nA: ${if n >= 1 && n <= q.choices.len() { q.choices[n - 1].clone() } else { said }}\n")
             continue
         }
-        say("${a.ui.red("?")} ${a.ui.white(clean(q.question))}\n")
+        say("? ${clean(q.question)}\n")
         for i in 0..q.choices.len() { say("  ${i + 1}. ${clean(q.choices[i])}\n") }
-        if !q.choices.is_empty() { say(a.ui.dim(if q.multi_select { "  numbers, or your own words\n" } else { "  a number, or your own words\n" })) }
+        if !q.choices.is_empty() { say("  ${if q.multi_select { "numbers, or your own words" } else { "a number, or your own words" }}\n") }
         a.input.forget()
-        say(a.ui.red("❯ "))
+        say("❯ ")
         match a.input.message(a.ui, watch) {
             .Text { s } => {
                 let answer = s.clone()

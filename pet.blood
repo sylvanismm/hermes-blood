@@ -1,0 +1,532 @@
+/// The mascot above the prompt: it walks, waits and waves with what goes on. Pets come from the public gallery at
+/// petdex.dev or are drawn by the user's image model, and are kept in `pets`, each with one sheet of pictures.
+namespace hermes
+
+const PET_HELP: str = "use hermes pets [list [WORD] [--installed] [--limit N]|install NAME [--force] [--select]|select [NAME]|show [NAME] [--state NAME|--cycle] [--once]|off|scale N|remove NAME|doctor]"
+const PET_GALLERY: str = "https://petdex.dev/api/manifest"
+/// How long one picture stands, and how long a wave or a sulk lasts, in ms.
+const PET_STEP_MS: u64 = 160
+const PET_BEAT_MS: u64 = 1600
+/// What the image model draws for each row of the sheet: (row, poses, what it does). The words are the original's.
+const PET_ROWS: [(str, u64, str); 8] = [
+    ("idle", 6, "a calm idle loop: subtle breathing, a tiny blink or gentle bob, no big gestures"),
+    ("running-right", 8, "a sideways walk/run locomotion cycle moving to the RIGHT: the character faces and travels right with clear directional steps, a smooth gait loop"),
+    ("waving", 4, "a friendly greeting: raising a paw/hand/limb to wave, clear up-and-down gesture"),
+    ("jumping", 5, "a happy celebration jump: anticipation, lift off the ground, peak, and land"),
+    ("failed", 8, "a sad or deflated reaction: slumped, dejected, small frown — readable but not noisy"),
+    ("waiting", 6, "an expectant 'waiting on you' pose: looking up/out as if asking for input or approval — distinct from idle and review"),
+    ("running", 6, "focused active work, staying IN PLACE (NOT walking or foot-running): leaning in, concentrating, busy 'thinking / processing / typing' energy"),
+    ("review", 6, "careful inspection: a focused lean, head tilt, studying something intently")
+]
+const PET_BACK: str = "Center the character on a SINGLE flat, uniform, high-contrast chroma-key background — pure hot magenta #FF00FF (only if magenta appears on the character, use pure green #00FF00 instead). The background is ONE continuous even color that completely surrounds the character with NO gradient, vignette, texture, pattern, scenery, shadow, ground line, frame, border, panel, comic cell, gutter line, grid, or divider of any kind, so it keys out cleanly. The background color must not appear anywhere on the character. No text, no labels, no speech bubbles, no UI. Style: crisp 16-bit PIXEL-ART game sprite — visible square pixels, a small limited palette, clean dark outline, flat cel shading, chunky chibi proportions, like a classic SNES/JRPG party member or a petdex.dev mascot. Absolutely NOT 3D-rendered, NOT a smooth painted or vector illustration, NOT photorealistic — no soft gradients, no realistic lighting, no figurine look."
+
+/// The pictures of a pet, small enough for the terminal: for each state, frames of 6 hex digits a pixel, or 6 dots.
+@derive(std.Json)
+pub struct PetArt { pub cols: u64 = 0, pub rows: u64 = 0, pub states: Map<str, Vec<str>> = Map.new() }
+
+/// The pet on screen. `worn` is the name and width it was loaded for.
+pub struct Pet { pub art: PetArt = PetArt {}, pub worn: str = "", beat: str = "", until: u64 = 0, pub musing: bool = false, pub sad: bool = false }
+
+pub struct PetCard { pub slug: str, pub name: str, kind: str = "", sheet: str = "", card: str = "" }
+
+fn pets_dir(home: str) -> str { path_join(home, "pets") }
+
+/// One plain folder name, or "".
+pub fn pet_slug(s: str) -> str {
+    let t = std.text.ascii_lower_str(s.trim())
+    let plain = std.text.skip_bytes(t, 0) { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' }
+    if t.starts_with(".") || t.len() > 80 || plain != t.len() { "" } else { t }
+}
+
+/// A name made into such a folder name: `Tiny Cyber Fox!` is tiny-cyber-fox.
+pub fn slug_of(name: str) -> str {
+    let out: str = ""
+    for c in std.text.ascii_lower_str(name).chars() { if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { let _ = out.push_scalar(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") } }
+    let t = out.trim_matches("-").trim()
+    if t.is_empty() { "pet" } else { t }
+}
+
+/// The columns a pet takes at a size in percent. Below 16 it would be a blob.
+pub fn pet_cols(percent: u64) -> u64 { std.num.max(16, (24 * percent + 50) / 100) }
+
+fn percent_text(n: u64) -> str { let s = "${n / 100}.${n / 10 % 10}${n % 10}"; if n % 100 == 0 { "${n / 100}" } else if n % 10 == 0 { s[0..s.len() - 1].clone() } else { s } }
+
+/// The sheet of an installed pet, or "".
+fn pet_sheet(home: str, slug: str) -> str needs { std.sys.Fs } {
+    for f in ["spritesheet.webp", "spritesheet.png"] { let p = path_join(path_join(pets_dir(home), slug), f); if !slug.is_empty() && (std.sys.Fs.exists(p) ?? false) { return p } }
+    ""
+}
+
+fn pet_name(home: str, slug: str) -> str needs { std.sys.Fs } {
+    let name = field(std.json.Value.parse(read_if_exists(path_join(path_join(pets_dir(home), slug), "pet.json")) ?? "") ?? .Null, "displayName")
+    if name.is_empty() { slug.clone() } else { clean(one_line(name, 60)) }
+}
+
+pub fn installed_pets(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(pets_dir(home)) ?? [] if e.kind is .Dir && !pet_slug(e.name).is_empty() && !pet_sheet(home, e.name).is_empty()]
+    out.sort()
+    out
+}
+
+/// The chosen pet, or else the first one there is, or "".
+fn active_pet(home: str, cfg: Config) -> str needs { std.sys.Fs } {
+    if !pet_sheet(home, pet_slug(cfg.pet)).is_empty() { return cfg.pet.clone() }
+    let all = installed_pets(home)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+fn is_petdex(u: std.url.Url) -> bool needs { std.sys.Env } { u.scheme == "https" && (u.host == "petdex.dev" || u.host.ends_with(".petdex.dev")) || u.host == "petdex.test" && test_port() > 0 }
+
+/// Reads an address of the gallery, or saves what is there as `file`. Nothing leads it to another site.
+fn from_petdex(url: str, file: str, watch: std.sys.SignalWatcher) -> Vec<u8>
+    needs { std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let u = web_url(url)?
+    for _ in 0..4 {
+        if !is_petdex(u) { fail Failed { msg: "refusing non-petdex host ${u.host}" } }
+        let stop = false
+        let more = if file.is_empty() { "" } else { "output = \"${curl_quote(file)}\"\nmax-filesize = 30000000\n" }
+        let got = curl_fetch("${page_config(u, public_addresses(u)?)}$more", watch, mut stop) { false }?
+        if got.status == 200 && !got.cut { return got.body.clone() }
+        if got.cut || got.status < 300 || got.status >= 400 || got.next.is_empty() { fail Failed { msg: if got.cut { "${u.host} sent too much" } else { "${u.host} answered HTTP ${got.status}" } } }
+        u = try { u.resolve(got.next)? } catch { std.Malformed { .. } => fail Failed { msg: "${u.host} leads to a broken address" } }
+    }
+    fail Failed { msg: "${u.host} leads in circles" }
+}
+
+/// The pets of the gallery.
+fn pet_gallery(watch: std.sys.SignalWatcher) -> Vec<PetCard> needs { std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let port = test_port()
+    let text = std.text.from_utf8_lossy(from_petdex(if port > 0 { "http://petdex.test:$port/api/manifest" } else { PET_GALLERY }, "", watch)?)
+    let out: Vec<PetCard> = []
+    if dig(std.json.Value.parse(text) ?? .Null, ["pets"]) is .List { items } {
+        for i in 0..items.len() {
+            let v = items[i]
+            let (slug, name) = (pet_slug(field(v, "slug")), clean(one_line(field(v, "displayName"), 60)))
+            if !slug.is_empty() { out.push(PetCard { name: if name.is_empty() { slug.clone() } else { name }, slug, kind: clean(one_line(field(v, "kind"), 30)), sheet: field(v, "spritesheetUrl"), card: field(v, "petJsonUrl") }) }
+        }
+    }
+    if out.is_empty() { fail Failed { msg: "the gallery's list made no sense" } }
+    out
+}
+
+/// Runs the helper below. `what` is the last line of its script, which reads HERMES_IN, HERMES_OUT and HERMES_COLS.
+fn pet_art(what: str, from: str, to: str, cols: u64, watch: std.sys.SignalWatcher) -> str needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    powershell("Add-Type -TypeDefinition ([Console]::In.ReadToEnd()) -ReferencedAssemblies PresentationCore,WindowsBase,System.Xaml,System.Core; $what", ["HERMES_IN=$from", "HERMES_OUT=$to", "HERMES_COLS=$cols"], PET_ART, 60, watch)?
+}
+
+/// The pictures of an installed pet at this width. They are made once and kept next to its sheet.
+pub fn load_pet(home: str, slug: str, cols: u64, watch: std.sys.SignalWatcher) -> PetArt needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let sheet = pet_sheet(home, slug)
+    if sheet.is_empty() { fail Failed { msg: "pet '$slug' has no sheet" } }
+    let kept = path_join(path_parent(sheet), "frames-$cols.json")
+    if (try std.json.decode<PetArt>(read_if_exists(kept)?)) is .Ok(art) && art.fits() { return art }
+    let _ = pet_art("[IO.File]::WriteAllText($$env:HERMES_OUT, [Pet]::Frames($$env:HERMES_IN, [int]$$env:HERMES_COLS))", sheet, kept, cols, watch)?
+    let art = try { std.json.decode<PetArt>(read_if_exists(kept)?)? } catch { _ => fail Failed { msg: "the sheet of '$slug' can't be read" } }
+    if !art.fits() { fail Failed { msg: "the sheet of '$slug' has no pictures" } }
+    art
+}
+
+/// Whether every frame has as many pixels as it should, so drawing never looks past the end.
+fn PetArt.fits(p: PetArt) -> bool {
+    if p.cols == 0 || p.rows == 0 || (p.states.get("idle") ?? []).is_empty() { return false }
+    for (_, list) in p.states.entries() { for f in list { if f.len() != p.cols * p.rows * 6 { return false } } }
+    true
+}
+
+/// Fetches a pet from the gallery unless it's here already. Returns its name.
+fn install_pet(home: str, slug: str, force: bool, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if slug.is_empty() { fail Failed { msg: "invalid pet slug" } }
+    if !force && !pet_sheet(home, slug).is_empty() { return pet_name(home, slug) }
+    let found = [c.clone() for c in pet_gallery(watch)? if c.slug == slug]
+    if found.is_empty() { fail Failed { msg: "pet '$slug' is not in the petdex manifest" } }
+    let dir = path_join(pets_dir(home), slug)
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Failed { msg: io_text(e) } }
+    let part = path_join(dir, "download.part")
+    let _ = from_petdex(found[0].sheet, part, watch)?
+    let head = try { std.sys.Fs.read_regular_bounded(part, 30_000_000)? } catch { _ => fail Failed { msg: "no sheet came back" } }
+    let kind = image_type(head)
+    if kind != "image/webp" && kind != "image/png" { std.sys.Fs.remove(part) ?? (); fail Failed { msg: "what came back isn't a WebP or PNG picture" } }
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.starts_with("frames-") || e.name.starts_with("spritesheet.") { std.sys.Fs.remove(path_join(dir, e.name)) ?? () } }
+    let name = if kind == "image/png" { "spritesheet.png" } else { "spritesheet.webp" }
+    try { std.sys.Fs.rename(part, path_join(dir, name))? } catch { e => fail Failed { msg: io_text(e) } }
+    let about = if found[0].card.is_empty() { "" } else { field(std.json.Value.parse(std.text.from_utf8_lossy(from_petdex(found[0].card, "", watch) ?? [])) ?? .Null, "description") }
+    save_pet_card(home, slug, found[0].name, clean(one_line(about, 400)), name, "")?
+    found[0].name.clone()
+}
+
+fn save_pet_card(home: str, slug: str, name: str, about: str, sheet: str, more: str) needs { std.sys.Fs } fails { Failed } {
+    save(path_join(path_join(pets_dir(home), slug), "pet.json"), "{\"id\":${std.json.encode(slug)},\"displayName\":${std.json.encode(name)},\"description\":${std.json.encode(about)},\"spritesheetPath\":${std.json.encode(sheet)}$more}\n")?
+}
+
+fn choose_pet(home: str, slug: str) needs { std.sys.Fs } fails { Failed } { change_config(home) { mut c => c.pet = slug.clone(); c.pet_on = true }? }
+
+fn set_pet_size(home: str, said: str) -> u64 needs { std.sys.Fs } fails { Failed } {
+    let x = std.num.parse_f64(said) ?? fail Failed { msg: "not a number: '${clean(said)}' — try a value like 0.5" }
+    if !(x > -1000.0 && x < 1000.0) { fail Failed { msg: "not a number: '${clean(said)}' — try a value like 0.5" } }
+    let n = if x <= 0.1 { 10u64 } else if x >= 3.0 { 300u64 } else { (x * 100.0 + 0.5).to_u64() }
+    change_config(home) { mut c => c.pet_size = n }?
+    n
+}
+
+// ---- hermes pets
+
+pub fn pets_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let words: Vec<str> = []
+    let (state, limit) = ("", 40u64)
+    let i: u64 = 1
+    while i < w.len() {
+        if w[i] == "--state" || w[i] == "--limit" || w[i] == "--query" {
+            if i + 1 == w.len() { fail Failed { msg: PET_HELP } }
+            i += 1
+            if w[i - 1] == "--state" { state = w[i].clone() } else if w[i - 1] == "--query" { words.push(w[i].clone()) } else { limit = std.text.parse_u64(w[i]) ?? fail Failed { msg: PET_HELP } }
+        } else if !w[i].starts_with("--") { words.push(w[i].clone()) }
+        i += 1
+    }
+    let cfg = load_config(home)?
+    let slug = if words.is_empty() { "" } else { pet_slug(words[0]) }
+    match if w.is_empty() { "list" } else { w[0].clone() } {
+        "list" if w.contains("--installed") => {
+            let all = installed_pets(home)
+            if all.is_empty() { ui.tell("No pets installed. Try: hermes pets install boba\n"); return }
+            ui.tell("Installed pets (${all.len()}):\n")
+            for p in all { ui.tell("  ${pad(p, 24)} ${pet_name(home, p)}\n") }
+        }
+        "list" => {
+            let query = std.text.ascii_lower_str(std.text.join(words, " "))
+            let list = [c.clone() for c in pet_gallery(watch)? if query.is_empty() || c.slug.contains(query) || std.text.ascii_lower_str(c.name).contains(query)]
+            let have = installed_pets(home)
+            ui.tell("petdex gallery — ${list.len()} pet(s)${if query.is_empty() { "" } else { " matching '${clean(query)}'" }}:\n")
+            let shown = if limit == 0 { list.len() } else { std.num.min(limit, list.len()) }
+            for i in 0..shown { ui.tell("  ${if have.contains(list[i].slug) { "✓" } else { " " }} ${pad(list[i].slug, 28)} ${list[i].name}  (${list[i].kind})\n") }
+            if shown < list.len() { ui.tell("  … ${list.len() - shown} more (use --limit 0 or --query to filter)\n") }
+            ui.tell("\nInstall one with: hermes pets install <slug>\n")
+        }
+        "install" if words.len() == 1 => {
+            let name = try { install_pet(home, slug, w.contains("--force"), watch)? } catch { Failed { msg } => fail Failed { msg: "install failed: $msg" } }
+            ui.tell("✓ installed $name → ${path_join(pets_dir(home), slug)}\n")
+            if w.contains("--select") || !cfg.pet_on || cfg.pet.is_empty() { choose_pet(home, slug)?; ui.tell("✓ $name is now the active pet\n") } else { ui.tell("  Make it active with: hermes pets select $slug\n") }
+        }
+        "select" if words.len() < 2 => {
+            let all = installed_pets(home)
+            if all.is_empty() { fail Failed { msg: "no pets installed. Try: hermes pets install boba" } }
+            let pick = slug.clone()
+            if words.is_empty() {
+                ui.tell("Installed pets:\n")
+                for i in 0..all.len() { ui.tell("  ${i + 1}. ${pad(all[i], 24)} ${pet_name(home, all[i])}\n") }
+                ui.tell("Select a pet [1]: ")
+                let input = Input { buf: std.bytes.Bytes.new() }
+                let .Text { s } = input.line(watch) else { say("\n"); fail Failed { msg: "cancelled" } }
+                let n = if s.trim().is_empty() { 1 } else { std.text.parse_u64(s.trim()) ?? 0 }
+                if n == 0 || n > all.len() { fail Failed { msg: "invalid selection" } }
+                pick = all[n - 1].clone()
+            }
+            if !all.contains(pick) { fail Failed { msg: "'${clean(words[0])}' is not installed. Try: hermes pets install ${clean(words[0])}" } }
+            choose_pet(home, pick)?
+            ui.tell("✓ active pet set to ${pet_name(home, pick)}\n")
+        }
+        "show" if words.len() < 2 => {
+            let who = if slug.is_empty() { active_pet(home, cfg) } else { slug.clone() }
+            if pet_sheet(home, who).is_empty() { fail Failed { msg: if who.is_empty() { "no pets installed. Try: hermes pets install boba" } else { "'$who' is not installed" } } }
+            if !ui.color { fail Failed { msg: "a pet needs a color terminal" } }
+            let pet = Pet { art: load_pet(home, who, pet_cols(cfg.pet_size), watch)? }
+            let states: Vec<str> = if w.contains("--cycle") { ["idle", "wave", "run", "review", "jump", "failed", "waiting"] } else { [if state.is_empty() { "idle" } else { state }] }
+            if (pet.art.states.get(states[0]) ?? []).is_empty() { fail Failed { msg: "there's no state '${clean(states[0])}'. Use idle, wave, run, review, jump, failed or waiting" } }
+            say("\u{1b}[?25l")
+            let first = true
+            while first || !w.contains("--once") {
+                for s in states {
+                    for f in pet.art.states.get(s) ?? [] {
+                        say("${if first { "" } else { "\u{1b}[${pet.art.rows / 2}A" }}${std.text.join(pet.art.lines(f), "\n")}\n")
+                        first = false
+                        std.sys.Clock.sleep(std.time.millis(PET_STEP_MS.to_i64()))
+                        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { say("\u{1b}[?25h"); return }
+                    }
+                }
+            }
+            say("\u{1b}[?25h")
+        }
+        "off" => { change_config(home) { mut c => c.pet_on = false }?; ui.tell("✓ pet disabled\n") }
+        "scale" if words.len() == 1 => ui.tell("✓ pet scale set to ${percent_text(set_pet_size(home, words[0])?)}\n")
+        "remove" if words.len() == 1 => {
+            if slug.is_empty() || !installed_pets(home).contains(slug) { fail Failed { msg: "'${clean(words[0])}' is not installed" } }
+            try { std.sys.Fs.remove_tree(path_join(pets_dir(home), slug))? } catch { e => fail Failed { msg: io_text(e) } }
+            if cfg.pet == slug { change_config(home) { mut c => c.pet = ""; c.pet_on = false }? }
+            ui.tell("✓ removed $slug\n")
+        }
+        "doctor" => {
+            let all = installed_pets(home)
+            let who = active_pet(home, cfg)
+            ui.tell("petdex doctor\n  pets dir:        ${pets_dir(home)}\n  installed:       ${all.len()} (${if all.is_empty() { "none" } else { std.text.join(all, ", ") }})\n  shown:           ${if cfg.pet_on { "yes" } else { "no" }}\n  active:          ${if who.is_empty() { "(none)" } else { who.clone() }}\n  size:            ${percent_text(cfg.pet_size)} (${pet_cols(cfg.pet_size)} columns)\n")
+            if all.is_empty() { ui.tell("  → no pets installed. Run: hermes pets install boba\n"); return }
+            if !cfg.pet_on { ui.tell("  → pet display is disabled. Run: hermes pets select $who\n") }
+            let _ = load_pet(home, who, pet_cols(cfg.pet_size), watch)?
+            ui.tell(if cfg.pet_on { "  ✓ ready\n" } else { "  (run the suggestions above to finish setup)\n" })
+        }
+        _ => fail Failed { msg: PET_HELP }
+    }
+}
+
+fn pad(s: str, width: u64) -> str { "$s${" ".repeat(width - std.num.min(std.text.str_width(s), width))}" }
+
+// ---- /pet and /hatch
+
+/// Puts on the pet the settings name, or takes it off.
+pub fn Agent.wear_pet(mut a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let who = if a.live.on && a.cfg.pet_on { active_pet(a.home, a.cfg) } else { "" }
+    let cols = pet_cols(a.cfg.pet_size)
+    let want = if who.is_empty() { "" } else { "$who $cols" }
+    if a.live.pet.worn == want { return }
+    // Set first, so a pet that can't be shown is told of once.
+    a.live.pet = Pet { worn: want }
+    if !who.is_empty() { a.live.pet.art = try { load_pet(a.home, who, cols, watch)? } catch { Failed { msg } => { a.ui.tell("(x_x) ${clean(msg)}\n"); return } } }
+}
+
+pub fn Agent.pet_command(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let w = std.text.split_whitespace(rest)
+    let word = if w.is_empty() { "" } else { std.text.ascii_lower_str(w[0]) }
+    let told = try { match word {
+        "" | "toggle" => {
+            let who = active_pet(a.home, a.cfg)
+            if a.cfg.pet_on { change_config(a.home) { mut c => c.pet_on = false }?; if who.is_empty() { "(-_-)zzZ Pet put away." } else { "(-_-)zzZ ${pet_name(a.home, who)} put away." } }
+            else if who.is_empty() { "(x_x) no pets installed — /pet list to browse, or /pet <slug> to adopt" }
+            else { choose_pet(a.home, who)?; "(^_^)b ${pet_name(a.home, who)} is out — it'll pop in shortly." }
+        }
+        "list" | "gallery" | "browse" | "all" => {
+            let list = try { pet_gallery(watch)? } catch { Failed { msg } => { a.ui.tell("(._.) Couldn't reach the petdex gallery: ${clean(msg)}\n"); return } }
+            let have = installed_pets(a.home)
+            let n = std.num.min(20, list.len())
+            a.ui.tell("(^o^)/ petdex gallery — first $n of ${list.len()}:\n")
+            for i in 0..n { a.ui.tell("  ${if have.contains(list[i].slug) { "●" } else { "○" }} ${pad(list[i].slug, 24)} ${list[i].name}\n") }
+            "  /pet <slug> to adopt · /pet to toggle"
+        }
+        "scale" => if w.len() == 1 { "(o_o) Usage: /pet scale <factor>  (e.g. /pet scale 0.5)" } else { "(^_^) Pet scale → ${percent_text(set_pet_size(a.home, w[1])?)}." }
+        "off" => { change_config(a.home) { mut c => c.pet_on = false }?; "(-_-)zzZ Pet put away." }
+        "hatch" => { a.hatch(rest.trim()[5..].trim(), watch)?; return }
+        _ => {
+            a.ui.tell("(o_o) Fetching '${clean(rest)}' from petdex…\n")
+            let name = try { install_pet(a.home, pet_slug(rest), false, watch)? } catch { Failed { msg } => { a.ui.tell("(x_x) Couldn't adopt '${clean(rest)}': ${clean(msg)}\n"); return } }
+            choose_pet(a.home, pet_slug(rest))?
+            "(^_^)b $name is out — it'll pop in shortly."
+        }
+    } } catch { Failed { msg } => "(x_x) ${clean(msg)}" }
+    a.ui.tell("$told\n")
+    a.reload_settings()?
+}
+
+fn base_ask(concept: str) -> str { "A stylized mascot pet character: $concept. Honor the requested tone and mood exactly (cute, eerie, scary, menacing, whimsical, etc.) while staying non-graphic. Compact, whole-body silhouette that reads clearly at small size, clear readable facial features, simple consistent palette. Neutral front-facing standing pose, upright and symmetric, arms/limbs relaxed at the sides, feet together on the ground, any cape/accessories hanging straight and still. $PET_BACK" }
+
+fn row_ask(n: u64, action: str) -> str {
+    let slot = 1536 / n
+    let (wide, gap) = (slot * 7 / 10, std.num.max(48u64, slot * 3 / 10))
+    "Using the attached reference image as the exact same character (same species, face, colors, markings, proportions, and props), preserving the same emotional tone/mood (e.g., scary stays scary, cute stays cute), draw a single WIDE horizontal strip of $n animation frames showing $action. LAYOUT: arrange $n poses in ONE horizontal row at equal spacing, each pose centered in its own imaginary equal region. Draw NO panel borders, NO comic cells, NO boxes, NO vertical divider/gutter lines, NO grid, NO frame outlines between poses — the backdrop is one unbroken flat field behind all of them. Fill the WHOLE strip with the SAME single flat chroma-key color as the attached reference image's background (identical hue in every frame, no per-pose color shifts). SPACING (critical): draw each pose at a consistent, healthy, clearly visible size (roughly ${wide}px wide on a 1536px strip) — do NOT shrink it tiny — but keep its ENTIRE silhouette (wings, tail, halo, horns, cape, every appendage) fully INSIDE its own cell. Leave at least ${gap}px of empty chroma-key background between neighboring silhouettes at their closest point (wingtip to wingtip), and the same empty margin before the first pose and after the last. If a wing, cape, or tail would reach into a neighbor, FOLD or angle it inward rather than letting it cross the gap. Silhouettes must NEVER touch, overlap, share a shadow, share a ground line, share motion trails, or merge into one connected shape. REGISTRATION (critical): the character is the SAME height and SAME width in every frame, drawn at the SAME scale, centered over the SAME point, with all feet aligned to the SAME invisible horizontal baseline across the whole strip — this baseline is conceptual ONLY: draw NO ground line, floor, platform, horizon, or contact shadow beneath the feet. Keep the body's center, size, and stance fixed frame to frame — ONLY the limbs/features the action needs may move. Capes, cloaks, bags, and scarves stay in the SAME place and shape every frame (no swinging, flowing, or drifting) unless the action itself requires it. No pose is cropped at the strip edges. $PET_BACK"
+}
+
+/// The strips of poses, one file each. One that fails is left out; returns why the last of those did.
+fn Agent.draw_strips(mut a: Agent, temp: str, base: str, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let last = ""
+    for (state, poses, action) in PET_ROWS {
+        if a.stop { break }
+        a.ui.tell("  ┊ drawing $state…\n")
+        last = try { save_bytes(path_join(temp, "$state.png"), a.draw_picture(row_ask(poses, action), "landscape", [base.clone()], watch)?)?; last } catch { Failed { msg } => msg }
+    }
+    last
+}
+
+fn capital(w: str) -> str { let at = after(w, 0); "${std.text.ascii_upper_str(w[0..at].clone())}${std.text.ascii_lower_str(w[at..].clone())}" }
+
+/// Has the image model draw a new pet: once as it stands, then a strip of poses for each thing it does.
+// shortcut: one strip after the other, so it takes some minutes; ask for them side by side if that annoys.
+pub fn Agent.hatch(mut a: Agent, concept: str, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if concept.is_empty() { a.ui.tell("(o_o) Usage: /pet hatch <description>  (e.g. /pet hatch a tiny cyber fox)\n"); return }
+    let words = std.text.split_whitespace(clean(concept))
+    let name = std.text.join([capital(words[i]) for i in 0..std.num.min(3, words.len())], " ")
+    if std.text.str_width(name) > 28 { name = fit(name, 28).trim_matches("…").trim() }
+    let (slug, n) = (slug_of(name), 2u64)
+    while std.sys.Fs.exists(path_join(pets_dir(a.home), slug)) ?? true { slug = "${slug_of(name)}-$n"; n += 1 }
+    a.ui.tell("(o_o) Designing '${clean(concept)}'… (some minutes of image-model calls)\n")
+    let temp = path_join(pets_dir(a.home), ".egg-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}")
+    let base = path_join(temp, "base.png")
+    try { save_bytes(base, a.draw_picture(base_ask(concept), "square", [], watch)?)? } catch { Failed { msg } => { a.ui.tell("(x_x) Couldn't generate a base look: ${clean(msg)}\n"); return } }
+    let r = try {
+        let last = a.draw_strips(temp, base, watch)
+        if a.stop { fail Failed { msg: "interrupted" } }
+        a.ui.tell("  ┊ composing spritesheet…\n")
+        let sheet = path_join(temp, "spritesheet.png")
+        let done = std.text.split_whitespace(pet_art("[Pet]::Sheet($$env:HERMES_IN, $$env:HERMES_OUT)", temp, sheet, 0, watch)?)
+        for need in ["idle", "running-right", "waving"] { if !done.contains(need) { fail Failed { msg: "missing required animation row(s): $need${if last.is_empty() { "" } else { " ($last)" }}" } } }
+        if done.len() < 6 { fail Failed { msg: "only ${done.len()}/9 animation rows were usable; regenerate" } }
+        a.ui.tell("  ┊ saving…\n")
+        let dir = path_join(pets_dir(a.home), slug)
+        try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.rename(sheet, path_join(dir, "spritesheet.png"))? } catch { e => fail Failed { msg: io_text(e) } }
+        save_pet_card(a.home, slug, name, clean(one_line(concept, 400)), "spritesheet.png", ",\"createdBy\":\"generator\"")?
+        choose_pet(a.home, slug)?
+    }
+    std.sys.Fs.remove_tree(temp) ?? ()
+    a.live.wipe()
+    a.ui.tell(if r is .Err(Failed { msg }) { "(x_x) Hatch failed: ${clean(msg)}\n" } else { "(^_^)b $name hatched and adopted — it'll pop in shortly!\n" })
+    a.reload_settings()?
+}
+
+// ---- on screen
+
+/// A moment's joy or grief, which goes before what else it would do.
+pub fn Live.pet_beat(mut l: Live, beat: str) needs { std.sys.Clock } { l.pet.beat = beat.clone(); l.pet.until = std.sys.Clock.now() + PET_BEAT_MS * 1_000_000 }
+
+/// What it does now, by the original's order.
+pub fn Live.pet_state(l: Live, now: u64) -> str {
+    if now < l.pet.until { l.pet.beat.clone() } else if !l.asks.is_empty() { "waiting" } else if l.busy { if l.pet.musing { "review" } else { "run" } } else { "idle" }
+}
+
+/// Its rows, at the right edge of `w` columns.
+fn Live.pet_rows(l: Live, now: u64, w: u64) -> Vec<str> {
+    let art = l.pet.art
+    if art.cols == 0 || art.cols > w { return [] }
+    let list = art.states.get(l.pet_state(now)) ?? []
+    if list.is_empty() { list = art.states.get("idle") ?? [] }
+    if list.is_empty() { return [] }
+    ["${" ".repeat(w - art.cols)}$r" for r in art.lines(list[now / 1_000_000 / PET_STEP_MS % list.len()])]
+}
+
+/// A frame in rows of half blocks: one character is two pixels, one above the other.
+pub fn PetArt.lines(p: PetArt, frame: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in 0..p.rows / 2 {
+        let row = std.text.Builder.new()
+        for x in 0..p.cols {
+            let (a, b) = ((y * 2 * p.cols + x) * 6, ((y * 2 + 1) * p.cols + x) * 6)
+            let (top, low) = (hex_color(frame[a..a + 6]), hex_color(frame[b..b + 6]))
+            row.push_str(if top is .Some(t) { if low is .Some(u) { "${color_code(t, 38)}${color_code(u, 48)}▀$RESET" } else { "${color_code(t, 38)}▀$RESET" } } else if low is .Some(u) { "${color_code(u, 38)}▄$RESET" } else { " " })
+        }
+        out.push(row.finish())
+    }
+    out
+}
+
+/// `ff8800` as a number. None for the dots of an empty pixel.
+fn hex_color(s: str) -> Option<u64> {
+    let n: u64 = 0
+    for c in s.chars() { n = n << 4 | if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() } else { return .None } }
+    .Some(n)
+}
+
+/// The helper that reads the sheets: it cuts one into small frames, and makes one out of strips of poses.
+const PET_ART: str = r#"using System; using System.Collections.Generic; using System.IO; using System.Linq; using System.Text; using System.Windows; using System.Windows.Media; using System.Windows.Media.Imaging;
+public class Pic {
+  public int W, H; public byte[] P; // blue, green, red, alpha
+  public Pic(int w, int h) { W = w; H = h; P = new byte[w * h * 4]; }
+  public static Pic Load(string file) {
+    using (var s = File.OpenRead(file)) {
+      var f = BitmapDecoder.Create(s, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames[0];
+      if ((long)f.PixelWidth * f.PixelHeight > 40000000) throw new Exception("the picture is too large");
+      var c = new FormatConvertedBitmap(f, PixelFormats.Bgra32, null, 0);
+      var o = new Pic(c.PixelWidth, c.PixelHeight); c.CopyPixels(o.P, o.W * 4, 0); return o;
+    }
+  }
+  public void Save(string file) {
+    var e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(BitmapSource.Create(W, H, 96, 96, PixelFormats.Bgra32, null, P, W * 4)));
+    using (var s = File.Create(file)) e.Save(s);
+  }
+  public Pic Cut(int x, int y, int w, int h) { var o = new Pic(w, h); for (int r = 0; r < h; r++) Buffer.BlockCopy(P, ((y + r) * W + x) * 4, o.P, r * w * 4, w * 4); return o; }
+  public bool Blank() { for (int i = 3; i < P.Length; i += 4) if (P[i] > 8) return false; return true; }
+  static double L(double x) { x = Math.Abs(x); if (x < 1e-9) return 1; if (x >= 3) return 0; double a = Math.PI * x; return 3 * Math.Sin(a) * Math.Sin(a / 3) / (a * a); }
+  // One direction of a Lanczos resize, on colors already multiplied by their alpha.
+  static double[] Pass(double[] s, int w, int h, int n) {
+    var o = new double[n * h * 4]; double k = (double)w / n, f = Math.Max(k, 1);
+    for (int x = 0; x < n; x++) {
+      double mid = (x + .5) * k; int a = Math.Max(0, (int)Math.Round(mid - 3 * f)), b = Math.Min(w, (int)Math.Round(mid + 3 * f)); var t = new double[b - a]; double sum = 0;
+      for (int i = a; i < b; i++) sum += t[i - a] = L((i + .5 - mid) / f);
+      for (int y = 0; y < h; y++) for (int c = 0; c < 4; c++) { double v = 0; for (int i = a; i < b; i++) v += s[(y * w + i) * 4 + c] * t[i - a]; o[(x * h + y) * 4 + c] = v / sum; }
+    }
+    return o; // turned on its side, so the next pass does the rows
+  }
+  static byte B(double v) { return (byte)Math.Max(0, Math.Min(255, Math.Round(v))); }
+  public Pic Size(int w, int h) {
+    var s = new double[P.Length];
+    for (int i = 0; i < P.Length; i += 4) { double a = P[i + 3] / 255.0; s[i] = P[i] * a; s[i + 1] = P[i + 1] * a; s[i + 2] = P[i + 2] * a; s[i + 3] = P[i + 3]; }
+    s = Pass(Pass(s, W, H, w), H, w, h); var o = new Pic(w, h);
+    for (int i = 0; i < s.Length; i += 4) { double a = Math.Min(255, s[i + 3]) / 255; o.P[i + 3] = B(s[i + 3]); if (a > 0) for (int c = 0; c < 3; c++) o.P[i + c] = B(s[i + c] / a); }
+    return o;
+  }
+}
+public static class Pet {
+  const int FW = 192, FH = 208;
+  static readonly string[] States = { "idle", "wave", "run", "failed", "review", "jump", "waiting" };
+  static readonly int[] New = { 0, 3, 7, 5, 8, 4, 6 }, Old = { 0, 1, 2, 3, 4, 5, 0 };
+  // The frames of each state as text: 6 hex digits for a pixel, or 6 dots where nothing is.
+  public static string Frames(string file, int cols) {
+    var s = Pic.Load(file); int n = Math.Max(1, s.H / FH); if (s.W < FW || s.H < FH) throw new Exception("the sheet is too small");
+    int rows = Math.Max(2, (int)Math.Round(cols * ((double)FH / FW) * .5) * 2);
+    var o = new StringBuilder("{\"cols\":" + cols + ",\"rows\":" + rows + ",\"states\":{");
+    for (int i = 0; i < States.Length; i++) {
+      o.Append((i > 0 ? "," : "") + "\"" + States[i] + "\":[");
+      int top = Math.Min((n >= 9 ? New[i] : Old[i]) * FH, s.H - FH);
+      for (int x = 0; x < Math.Min(6, s.W / FW); x++) {
+        var f = s.Cut(x * FW, top, FW, FH); if (f.Blank()) break;
+        f = f.Size(cols, rows); o.Append(x > 0 ? ",\"" : "\"");
+        for (int p = 0; p < f.P.Length; p += 4) o.Append(f.P[p + 3] < 32 ? "......" : f.P[p + 2].ToString("x2") + f.P[p + 1].ToString("x2") + f.P[p].ToString("x2"));
+        o.Append("\"");
+      }
+      o.Append("]");
+    }
+    return o.Append("}}").ToString();
+  }
+  // Takes the flat background out: a loud color everywhere, a quiet one only from the edges inward, as the figure may have it too.
+  static void Key(Pic p) {
+    int n = p.W * p.H, clear = 0; for (int i = 0; i < n; i++) if (p.P[i * 4 + 3] <= 16) clear++;
+    if (clear > n / 20) return;
+    var at = new[] { 0, p.W - 1, n - p.W, n - 1 }.GroupBy(i => BitConverter.ToInt32(p.P, i * 4)).OrderByDescending(g => g.Count()).First().First() * 4;
+    int b = p.P[at], g2 = p.P[at + 1], r = p.P[at + 2]; bool loud = Math.Max(r, Math.Max(g2, b)) - Math.Min(r, Math.Min(g2, b)) >= 120;
+    Func<int, bool> back = i => { int x = Math.Abs(p.P[i * 4] - b), y = Math.Abs(p.P[i * 4 + 1] - g2), z = Math.Abs(p.P[i * 4 + 2] - r); return loud ? x <= 48 && y <= 48 && z <= 48 : x * x + y * y + z * z <= 8100; };
+    var gone = new bool[n];
+    if (loud) for (int i = 0; i < n; i++) gone[i] = back(i);
+    else {
+      var q = new Stack<int>(); for (int x = 0; x < p.W; x++) { q.Push(x); q.Push(n - 1 - x); } for (int y = 0; y < p.H; y++) { q.Push(y * p.W); q.Push(y * p.W + p.W - 1); }
+      while (q.Count > 0) { int i = q.Pop(); if (gone[i] || !back(i)) continue; gone[i] = true; int x = i % p.W; if (x > 0) q.Push(i - 1); if (x < p.W - 1) q.Push(i + 1); if (i >= p.W) q.Push(i - p.W); if (i < n - p.W) q.Push(i + p.W); }
+    }
+    // One pixel more: the figure's edge is mixed with the background.
+    for (int i = 0; i < n; i++) { int x = i % p.W; if (gone[i] || x > 0 && gone[i - 1] || x < p.W - 1 && gone[i + 1] || i >= p.W && gone[i - p.W] || i < n - p.W && gone[i + p.W]) p.P[i * 4 + 3] = 0; }
+  }
+  // The columns each pose takes, left to right.
+  static List<int[]> Poses(Pic p, int count) {
+    var runs = new List<int[]>(); int from = -1;
+    for (int x = 0; x <= p.W; x++) {
+      int mass = 0; if (x < p.W) for (int y = 0; y < p.H; y++) if (p.P[(y * p.W + x) * 4 + 3] > 16) mass++;
+      if (mass > 2 && from < 0) from = x; else if (mass <= 2 && from >= 0) { if (x - from > 6) runs.Add(new[] { from, x }); from = -1; }
+    }
+    // A cape or a hat may stand apart from its pose, so the nearest ones are joined.
+    while (runs.Count > count) { int k = 1; for (int i = 2; i < runs.Count; i++) if (runs[i][0] - runs[i - 1][1] < runs[k][0] - runs[k - 1][1]) k = i; runs[k - 1][1] = runs[k][1]; runs.RemoveAt(k); }
+    if (runs.Count < count) runs = Enumerable.Range(0, count).Select(i => new[] { p.W * i / count, p.W * (i + 1) / count }).ToList();
+    return runs;
+  }
+  // Puts strips of poses, one picture for each state, into a sheet. Says which states have one.
+  public static string Sheet(string folder, string file) {
+    var names = new[] { "idle", "running-right", "running-left", "waving", "jumping", "failed", "waiting", "running", "review" }; var counts = new[] { 6, 8, 8, 4, 5, 8, 6, 6, 6 };
+    var sheet = new Pic(8 * FW, 9 * FH); var done = new List<string>();
+    for (int row = 0; row < 9; row++) {
+      bool turn = names[row] == "running-left"; string from = Path.Combine(folder, (turn ? "running-right" : names[row]) + ".png"); int count = counts[row];
+      if (!File.Exists(from) && row == 0) { from = Path.Combine(folder, "base.png"); count = 1; }
+      if (!File.Exists(from)) continue;
+      var p = Pic.Load(from); Key(p); var boxes = new List<int[]>();
+      foreach (var r in Poses(p, count)) {
+        int l = r[1], t = p.H, e = 0, b = 0; for (int y = 0; y < p.H; y++) for (int x = r[0]; x < r[1]; x++) if (p.P[(y * p.W + x) * 4 + 3] > 16) { l = Math.Min(l, x); e = Math.Max(e, x + 1); t = Math.Min(t, y); b = Math.Max(b, y + 1); }
+        if (e > l && b - t > 8) boxes.Add(new[] { l, t, e, b });
+      }
+      if (boxes.Count == 0) continue;
+      // Every pose keeps its height above the common floor, so a jump stays one.
+      int floor = boxes.Max(x => x[3]), tall = boxes.Select(x => x[3] - x[1]).OrderBy(x => x).ElementAt(boxes.Count / 2);
+      double k = Math.Min(180.0 / tall, 184.0 / boxes.Max(x => x[2] - x[0])), lift = boxes.Max(x => floor - x[3]) * k; if (lift > 20) { k *= .8; lift *= .8; }
+      k = Math.Min(k, 200.0 / boxes.Max(x => x[3] - x[1])); double soft = Math.Min(1, (200 - boxes.Max(x => x[3] - x[1]) * k) / Math.Max(1, lift));
+      for (int i = 0; i < boxes.Count; i++) {
+        var x = boxes[i]; var c = p.Cut(x[0], x[1], x[2] - x[0], x[3] - x[1]); int w = Math.Max(1, (int)(c.W * k)), h = Math.Max(1, (int)(c.H * k)), left = i * FW + (FW - w) / 2, up = row * FH + FH - 4 - (int)((floor - x[3]) * k * soft) - h;
+        for (int yy = 0; yy < h; yy++) for (int xx = 0; xx < w; xx++) { int sx = Math.Min(c.W - 1, (int)((xx + .5) / k)), sy = Math.Min(c.H - 1, (int)((yy + .5) / k)); if (turn) sx = c.W - 1 - sx; Buffer.BlockCopy(c.P, (sy * c.W + sx) * 4, sheet.P, ((up + yy) * sheet.W + left + xx) * 4, 4); }
+      }
+      done.Add(names[row]);
+    }
+    sheet.Save(file); return string.Join(" ", done);
+  }
+}"#

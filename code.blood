@@ -59,7 +59,7 @@ fn plain_env() -> Vec<str> needs { std.sys.Env } {
 pub fn Agent.run_code(mut a: Agent, x: CodeArgs, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if x.code.trim().is_empty() { fail Failed { msg: "the code is empty" } }
-    a.mark("execute_code", "${count_lines(x.code)} lines of Python")
+    a.marks("execute_code", "${count_lines(x.code)} lines of Python", x.code.trim().split("\n")[0])
     let python = find_python(a.cwd)?
     let grant = "python\n${a.cwd}\n${x.code}"
     if !a.grants.commands.contains(grant) {
@@ -74,10 +74,11 @@ pub fn Agent.run_code(mut a: Agent, x: CodeArgs, watch: std.sys.SignalWatcher) -
     let out = std.bytes.Bytes.new()
     let tools = std.json.encode([t.clone() for t in CODE_TOOLS])
     let start = "{\"mark\":${std.json.encode(mark)},\"tools\":$tools,\"code\":${std.json.encode(x.code)}}\n"
-    let how = try { a.drive_code(mut c, start, mark, watch, mut out)? } catch { Failed { msg } => { c.abort(); fail Failed { msg } } }
+    let how = try { a.drive_code(mut c, start, mark, watch, mut out)? } catch { Failed { msg } => { c.abort(); a.live.wipe(); fail Failed { msg } } }
     c.abort()
+    a.live.wipe()
     let text = squeeze(std.text.from_utf8_lossy(out).replace("\r\n", "\n").trim(), 50000)
-    say("  ${a.ui.dim("$how, ${count_lines(text)} lines of output")}\n")
+    a.note("$how, ${count_lines(text)} lines of output")
     if text.is_empty() { "[$how, no output. Print what you want to see]" } else { "$text\n[$how]" }
 }
 
@@ -103,13 +104,14 @@ fn Agent.drive_code(mut a: Agent, mut c: std.sys.IoChild, start: str, mark: str,
             let call = try { std.json.decode<CodeCall>(s[mark.len()..].trim())? } catch { _ => fail Failed { msg: "the script sent a broken tool call" } }
             calls += 1
             let before = std.sys.Clock.now()
+            a.live.wipe()
             let answer = if !CODE_TOOLS.any({ t => t == call.tool }) { "error: scripts can't call ${call.tool}" } else if calls > CODE_CALLS { "error: the limit of $CODE_CALLS tool calls is used up" } else { a.run_tool(call.tool, call.args, watch) }
             // Time spent on tools and on the user's answers isn't the script's.
             waited += std.sys.Clock.now() - before
             if a.stop { return "interrupted by the user" }
             c.write_all("${std.json.encode(answer)}\n") ?? ()
         }
-        if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(_)) { a.stop = true; return "interrupted by the user" }
+        if a.live.tick(watch) || (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { a.stop = true; return "interrupted by the user" }
         if quiet || closed {
             let done = if closed { c.wait_within(1_000_000_000) ?? .None } else { c.try_wait() ?? .None }
             if done is .Some(e) { let _ = push_newest(mut out, line, 1_000_000); return if e is .Code { code } { "exit code $code" } else { "ended abnormally" } }

@@ -2,7 +2,14 @@
 namespace hermes
 
 /// Typed input, kept between reads because one read can hold several lines.
-pub struct Input { pub buf: std.bytes.Bytes }
+pub struct Input {
+    pub buf: std.bytes.Bytes
+    /// The column the next message starts at, and how many rows the last one took. 0 rows: not known.
+    pub indent: u64 = 0
+    pub rows: u64 = 0
+    /// Rows the prompt drew above the row typed in.
+    pub above: u64 = 0
+}
 
 @derive(Eq)
 pub enum Line { Text { s: str }, End, CtrlC }
@@ -17,12 +24,19 @@ fn ctrl_c_arrived(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals,
 }
 
 /// One line of input, without its ending and the spaces around it.
-pub fn Input.line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+pub fn Input.line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
     let got = inp.raw_line(watch)
     if got is .Text { s } { .Text { s: s.trim() } } else { got }
 }
 
-pub fn Input.raw_line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+pub fn Input.raw_line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+    let window = step_out()
+    let got = inp.read_line(watch)
+    step_in(window)
+    got
+}
+
+fn Input.read_line(mut inp: Input, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
     try {
         let from: u64 = 0
         while true {
@@ -145,7 +159,19 @@ pub extern service ConsoleInput {
     fn module_file(module: u64, mut path: [u16]) -> u32 = "GetModuleFileNameW";
     fn peek(handle: u64, @ptr mut records: [std.sys.WinInputRecord], len: u32, mut got: u32) -> i32 = "PeekConsoleInputW";
     fn take(handle: u64, @ptr mut records: [std.sys.WinInputRecord], len: u32, mut got: u32) -> i32 = "ReadConsoleInputW";
+    fn set_std_handle(id: i32, handle: u64) -> i32 = "SetStdHandle";
+    fn write_file(handle: u64, bytes: [u8], mut done: u32, none: u64) -> i32 = "WriteFile";
+    fn pipe_size(handle: u64, to: u64, len: u32, got: u64, mut waiting: u32, left: u64) -> i32 = "PeekNamedPipe";
     fn screen(handle: u64, @ptr mut info: [u16]) -> i32 = "GetConsoleScreenBufferInfo";
+    fn write_console(handle: u64, @ptr text: [u16], len: u32, mut done: u32, none: u64) -> i32 = "WriteConsoleW";
+    fn file_type(handle: u64) -> u32 = "GetFileType";
+    fn create_file(@ptr path: [u16], access: u32, share: u32, none: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW";
+    fn read_file(handle: u64, @ptr mut bytes: [u8], len: u32, mut got: u32, none: u64) -> i32 = "ReadFile";
+    fn seek(handle: u64, to: i64, mut now: i64, from: u32) -> i32 = "SetFilePointerEx";
+    fn cut_file(handle: u64) -> i32 = "SetEndOfFile";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn get_mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode";
+    fn set_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode";
 }
 
 /// Forgets what was typed or pasted before now, so it can't answer a question nobody has seen yet.

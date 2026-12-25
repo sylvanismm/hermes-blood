@@ -63,6 +63,23 @@ test "/cron add takes the schedule in quotes" {
     assert cron_words("add 1h say hi") == ["add"] && cron_words("show  x") == ["show", "x"] && cron_words("").is_empty()
 }
 
+test "options of a job change it, and silence is known" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cronset")?
+        defer t.close()?
+        let j = test_job("a", 60, false)
+        let w = cron_words("edit a --name \"my job\" --skill x --skill y --script \"echo 1\" --monitor --repeat 3")
+        let x = cron_options([w[i].clone() for i in 2..w.len()])?
+        j.set(x, t.path())?
+        assert j.name == "my job" && j.skills == ["x", "y"] && j.script == "echo 1" && j.monitor && j.repeat == 3 && j.schedule == "1h"
+        j.set(cron_options(["--skill", "", "--no-monitor"])?, t.path())?
+        assert j.skills.is_empty() && !j.monitor && std.json.decode<CronJob>(std.json.encode(j))?.script == "echo 1"
+        for bad in [["--after", "zz"].to_vec(), ["--script", "", "--monitor"].to_vec(), ["--folder", "nowhere"].to_vec(), ["--task", " "].to_vec()] { let k = j.clone(); assert (try k.set(cron_options(bad)?, t.path())) is .Err(_) }
+        for bad in [["--nope", "1"].to_vec(), ["--name"].to_vec(), ["--repeat", "x"].to_vec()] { assert (try cron_options(bad)) is .Err(_) }
+    }
+    assert is_silent("[SILENT]") && is_silent("Nothing new.\n\n[silent]\n") && is_silent("NO_REPLY") && is_silent("") && !is_silent("it said [SILENT] once") && !is_silent("a\n[SILENT]\nb")
+}
+
 test "the task for Windows is valid XML around any path" {
     provide { std.sys.Host } {
         let x = task_xml("C:\\a&b\\hermes.exe", "C:\\it's <x>")

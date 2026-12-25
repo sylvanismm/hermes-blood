@@ -52,6 +52,7 @@ pub fn front_field(text: str, field: str) -> str {
 pub fn find_skills(home: str) -> Vec<Skill> needs { std.sys.Fs } {
     let out: Vec<Skill> = []
     collect_skills(skills_dir(home), "", 0, mut out)
+    for p in load_plugins(home) { collect_skills(path_join(plugin_dir(home, p.name), "skills"), p.name, 0, mut out) }
     out
 }
 

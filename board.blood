@@ -1,0 +1,572 @@
+/// The kanban board: cards that profiles of hermes work on by themselves, each worker a `hermes --task` of its own.
+/// All profiles share the board, in the data folder's `kanban`.
+namespace hermes
+
+@derive(std.Json)
+pub struct Note { pub at: i64, pub who: str, pub text: str }
+
+@derive(std.Json)
+pub struct Card {
+    pub id: str
+    pub title: str
+    pub body: str = ""
+    /// The profile that does it.
+    pub assignee: str = "default"
+    /// triage, todo, scheduled, ready, running, blocked, review, done or archived.
+    pub status: str = "todo"
+    @std.Json(omit_empty: true) pub parents: Vec<str> = []
+    pub priority: i64 = 0
+    @std.Json(omit_empty: true) pub tenant: str = ""
+    /// "scratch" is a folder of its own, "dir" works in `folder`, "worktree" in a git worktree of `folder`.
+    pub workspace: str = "scratch"
+    @std.Json(omit_empty: true) pub folder: str = ""
+    @std.Json(omit_empty: true) pub skills: Vec<str> = []
+    /// PROVIDER MODEL, or "" for the profile's own.
+    @std.Json(omit_empty: true) pub model: str = ""
+    pub max_seconds: u64 = 0
+    /// How often a worker that stops early is told to go on.
+    pub turns: u64 = 2
+    @std.Json(omit_empty: true) pub key: str = ""
+    @std.Json(omit_empty: true) pub reviewer: str = ""
+    /// Why it's blocked: dependency, needs_input, capability or transient.
+    @std.Json(omit_empty: true) pub kind: str = ""
+    /// When a scheduled card goes on.
+    pub wake: i64 = 0
+    /// The current run: when it began, its last sign of life, and a name nobody else has.
+    pub running: i64 = 0
+    pub beat: i64 = 0
+    @std.Json(omit_empty: true) pub claim: str = ""
+    /// Whether this run reviews.
+    pub reviewing: bool = false
+    /// Runs in a row that ended without a word.
+    pub lost: u64 = 0
+    @std.Json(omit_empty: true) pub summary: str = ""
+    @std.Json(omit_empty: true) pub facts: str = ""
+    @std.Json(omit_empty: true) pub artifacts: Vec<str> = []
+    @std.Json(omit_empty: true) pub comments: Vec<Note> = []
+    @std.Json(omit_empty: true) pub events: Vec<Note> = []
+    pub made: i64 = 0
+}
+
+@derive(std.Json)
+pub struct BoardArgs {
+    task_id: str = "", title: str = "", assignee: str = "", body: str = "", @std.Json(omit_empty: true) parents: Vec<str> = [], tenant: str = "", priority: i64 = 0
+    workspace_kind: str = "", workspace_path: str = "", triage: bool = false, idempotency_key: str = "", max_runtime_seconds: u64 = 0, initial_status: str = ""
+    @std.Json(omit_empty: true) skills: Vec<str> = [], goal_mode: bool = false, goal_max_turns: u64 = 20, model: str = "", provider: str = "", status: str = "", include_archived: bool = false, limit: u64 = 50
+    kind: str = "", reason: str = "", until: str = "", summary: str = "", result: str = "", reviewer: str = "", @std.Json(raw: true, omit_empty: true) metadata: str = "", @std.Json(omit_empty: true) artifacts: Vec<str> = []
+    note: str = "", parent_id: str = "", child_id: str = "", filename: str = "", content_base64: str = "", url: str = ""
+}
+
+const BOARD_STATES: [str; 9] = ["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"]
+const MAX_CARDS: u64 = 500
+const CARD_SECONDS: u64 = 3600
+const MAX_ATTACHMENT: u64 = 25_000_000
+
+const BOARD_TOOLS: str = r#"
+{"type":"function","function":{"name":"kanban_show","description":"Read a card of the kanban board: text, parents' results, comments and events. Do this first when you work on one.","parameters":{"type":"object","properties":{"task_id":{"type":"string","description":"Your own card when left out."}}}}},
+{"type":"function","function":{"name":"kanban_list","description":"List the cards of the board.","parameters":{"type":"object","properties":{"assignee":{"type":"string"},"status":{"type":"string","enum":["triage","todo","scheduled","ready","running","blocked","review","done","archived"]},"tenant":{"type":"string"},"include_archived":{"type":"boolean"},"limit":{"type":"integer"}}}}},
+{"type":"function","function":{"name":"kanban_create","description":"Add a card that another worker does on its own. It knows only what the card says and is refused whatever needs approval. Cards wait until all their parents are done, so chain them with parents.","parameters":{"type":"object","properties":{"title":{"type":"string"},"assignee":{"type":"string","description":"The profile that does it; 'default' is always there."},"body":{"type":"string","description":"Everything the worker needs: the goal, paths, limits, and how to tell it's done."},"parents":{"type":"array","items":{"type":"string"}},"tenant":{"type":"string"},"priority":{"type":"integer","description":"Higher goes first."},"workspace_kind":{"type":"string","enum":["scratch","dir","worktree"],"description":"An empty folder of its own (the default), the folder in workspace_path, or a new git worktree of the repository there."},"workspace_path":{"type":"string"},"triage":{"type":"boolean","description":"Leave it in triage, where nobody starts it."},"idempotency_key":{"type":"string","description":"With a key that an open card has already, that one is returned."},"max_runtime_seconds":{"type":"integer"},"initial_status":{"type":"string","enum":["running","blocked"]},"skills":{"type":"array","items":{"type":"string"}},"goal_mode":{"type":"boolean","description":"Keep the worker going, turn after turn, until the card is finished."},"goal_max_turns":{"type":"integer"},"model":{"type":"string"},"provider":{"type":"string"}},"required":["title","assignee"]}}},
+{"type":"function","function":{"name":"kanban_complete","description":"Finish your card. summary says what was done, for people and for the cards that wait for it.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"summary":{"type":"string"},"metadata":{"type":"object","description":"Facts such as changed_files, tests_run and findings."},"artifacts":{"type":"array","items":{"type":"string"},"description":"Full paths of files you made, which are kept with the card."},"result":{"type":"string"}}}}},
+{"type":"function","function":{"name":"kanban_block","description":"Stop work on your card because something is missing.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"reason":{"type":"string"},"kind":{"type":"string","enum":["dependency","needs_input","capability","transient"],"description":"dependency goes on by itself once the card it was linked to is done; the others wait for the user."}},"required":["reason"]}}},
+{"type":"function","function":{"name":"kanban_unblock","description":"Let a blocked card go on.","parameters":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}}},
+{"type":"function","function":{"name":"kanban_schedule","description":"Park your card until a time.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"until":{"type":"string","description":"Such as 2027-02-03T14:00, local time, or with an offset."},"reason":{"type":"string"}}}}},
+{"type":"function","function":{"name":"kanban_request_review","description":"Hand your finished and checked card to a reviewer: a profile, or the user when none is named.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"summary":{"type":"string"},"reviewer":{"type":"string"},"metadata":{"type":"object"},"artifacts":{"type":"array","items":{"type":"string"}}},"required":["summary"]}}},
+{"type":"function","function":{"name":"kanban_request_changes","description":"As the reviewer: send the card back with what must change.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"reason":{"type":"string"}},"required":["reason"]}}},
+{"type":"function","function":{"name":"kanban_heartbeat","description":"Say that you're still at work, every few minutes of a long job.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"note":{"type":"string"}}}}},
+{"type":"function","function":{"name":"kanban_comment","description":"Add a note to a card that outlives this run.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"body":{"type":"string"}},"required":["task_id","body"]}}},
+{"type":"function","function":{"name":"kanban_link","description":"Make one card wait for another.","parameters":{"type":"object","properties":{"parent_id":{"type":"string"},"child_id":{"type":"string"}},"required":["parent_id","child_id"]}}},
+{"type":"function","function":{"name":"kanban_attach","description":"Keep a file with a card, from its bytes. 25 MB at most.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"filename":{"type":"string"},"content_base64":{"type":"string"}},"required":["filename","content_base64"]}}},
+{"type":"function","function":{"name":"kanban_attach_url","description":"Keep a file from the web with a card. 5 MB at most.","parameters":{"type":"object","properties":{"task_id":{"type":"string"},"url":{"type":"string"},"filename":{"type":"string"}},"required":["url"]}}},
+{"type":"function","function":{"name":"kanban_attachments","description":"List a card's files with their full paths.","parameters":{"type":"object","properties":{"task_id":{"type":"string"}}}}}
+"#
+
+const WORKER_PROMPT: str = "You are a worker on a kanban board. Nobody is there: no one can answer questions, and whatever needs approval is refused. Do the card below in the working folder. Check your work, then end with exactly one of: kanban_complete (done, with a summary), kanban_request_review (someone should look first), kanban_block (something is missing) or kanban_schedule (it has to wait). Use kanban_heartbeat during long jobs."
+const REVIEW_PROMPT: str = "You are a reviewer on a kanban board. Nobody is there: no one can answer questions, and whatever needs approval is refused. Review the finished card below in the working folder: read the files yourself and don't trust the summary. End with kanban_complete when it's right, or kanban_request_changes with exactly what must change."
+const SPLIT_PROMPT: str = "You are the planner of a kanban board. Don't do the work of the card below. Split it into two to eight cards with kanban_create, each complete in itself and small enough for one worker, with parents where one needs another's result. Then finish this card with kanban_complete and a summary that names them. Nobody can answer questions."
+
+fn board_dir(home: str) -> str { path_join(root_dir(home), "kanban") }
+
+/// The board in use: the worker's, or the one picked with `kanban boards use`.
+fn board_name(home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = std.sys.Env.var_non_empty("HERMES_KANBAN_BOARD") ?? (read_if_exists(path_join(board_dir(home), "current")) ?? "").trim()
+    if valid_skill_name(name) { name } else { "default" }
+}
+
+fn board_file(home: str, board: str) -> str { path_join(board_dir(home), "$board.json") }
+fn board_names(home: str) -> Vec<str> needs { std.sys.Fs } { [e.name[0..e.name.len() - 5].clone() for e in std.sys.Fs.list(board_dir(home)) ?? [] if e.name.ends_with(".json")] }
+fn files_dir(home: str, board: str, id: str) -> str { path_join(path_join(path_join(board_dir(home), "files"), board), id) }
+
+pub fn load_board(home: str, board: str) -> Vec<Card> needs { std.sys.Fs } fails { Failed } {
+    let text = read_if_exists(board_file(home, board))?
+    if text.is_empty() { return [] }
+    try { std.json.decode<Vec<Card>>(text)? } catch { b => fail Failed { msg: "${board_file(home, board)}: $b" } }
+}
+
+/// Changes the board with `f` while no other hermes can.
+fn change_board<R>(home: str, board: str, f: |mut Vec<Card>| -> R from { f } fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { Failed, E } {
+    try { std.sys.Fs.make_dir_all(board_dir(home))? } catch { e => fail Failed { msg: io_text(e) } }
+    let fd = try { std.sys.Fs.open(path_join(board_dir(home), "board.lock"), std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch { e => fail Failed { msg: io_text(e) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .Exclusive)? } catch { e => fail Failed { msg: io_text(e) } }
+    let cards = load_board(home, board)?
+    let r = f(mut cards)?
+    promote(mut cards, unix_now())
+    save(board_file(home, board), std.json.encode(cards))?
+    r
+}
+
+fn card_at(cards: Vec<Card>, id: str) -> u64 fails { Failed } { cards.find_index({ c => c.id == id }) ?? fail Failed { msg: "there's no card '$id'" } }
+
+fn Card.note(mut c: Card, at: i64, who: str, text: str) {
+    c.events.push(Note { at, who: who.clone(), text: one_line(text, 2000) })
+    if c.events.len() > 100 { let _ = c.events.try_remove(0) }
+}
+
+fn is_over(status: str) -> bool { status == "done" || status == "archived" }
+
+/// Whether everything the card waits for is done.
+fn is_free(cards: Vec<Card>, c: Card) -> bool { c.parents.all({ p => !cards.any({ x => x.id == p && !is_over(x.status) }) }) }
+
+/// Moves the cards whose time has come, and gives up on runs whose hermes is gone.
+pub fn promote(mut cards: Vec<Card>, now: i64) {
+    for i in 0..cards.len() {
+        let c = cards[i].clone()
+        if c.status == "running" && c.running > 0 && now - c.running > limit_of(c).to_i64() + 120 { end_run(mut cards, i, c.claim, "the worker is gone", now) }
+        if c.status == "scheduled" && c.wake > 0 && c.wake <= now { cards[i].status = "todo"; cards[i].wake = 0; cards[i].note(now, "board", "its time has come") }
+        if c.status == "ready" && !is_free(cards, c) { cards[i].status = "todo" }
+        if cards[i].status == "todo" && is_free(cards, c) { cards[i].status = "ready" }
+    }
+}
+
+fn limit_of(c: Card) -> u64 { if c.max_seconds == 0 { CARD_SECONDS } else { std.num.min(c.max_seconds, 86400) } }
+
+/// A worker is over. When it left its card running it gets one more try, then the card waits for the user.
+fn end_run(mut cards: Vec<Card>, i: u64, claim: str, why: str, now: i64) {
+    if cards[i].status != "running" || cards[i].claim != claim { return }
+    cards[i].lost += 1
+    cards[i].running = 0
+    cards[i].claim = ""
+    let again = cards[i].lost < 2
+    cards[i].status = if cards[i].reviewing { "review" } else if again { "ready" } else { "blocked" }
+    if !again { cards[i].status = "blocked"; cards[i].kind = "capability" }
+    cards[i].note(now, "board", "the run ended without a result: $why${if again { ". Trying once more" } else { "" }}")
+}
+
+/// Takes the next card for a worker. None when there's none, or enough are at work.
+pub fn claim_card(mut cards: Vec<Card>, claim: str, most: u64, now: i64) -> Option<Card> {
+    promote(mut cards, now)
+    if [1u8 for c in cards if c.status == "running"].len() >= std.num.max(most, 1) { return .None }
+    let best: Option<u64> = .None
+    for i in 0..cards.len() {
+        if cards[i].status != "ready" && !(cards[i].status == "review" && !cards[i].reviewer.is_empty()) { continue }
+        if best is .Some(b) && cards[b].priority >= cards[i].priority { continue }
+        best = .Some(i)
+    }
+    let i = best?
+    cards[i].reviewing = cards[i].status == "review"
+    cards[i].status = "running"
+    cards[i].running = now
+    cards[i].beat = now
+    cards[i].claim = claim.clone()
+    let who = if cards[i].reviewing { cards[i].reviewer.clone() } else { cards[i].assignee.clone() }
+    cards[i].note(now, who, if cards[i].reviewing { "review started" } else { "started" })
+    .Some(cards[i].clone())
+}
+
+/// Whether `id` is the card or one that it waits for, however far up.
+fn waits_for(cards: Vec<Card>, card: str, id: str) -> bool {
+    let todo: Vec<str> = [card.clone()]
+    let seen: Vec<str> = []
+    while !todo.is_empty() {
+        let at = todo[todo.len() - 1].clone()
+        todo.truncate(todo.len() - 1)
+        if at == id { return true }
+        if seen.contains(at) { continue }
+        seen.push(at.clone())
+        for c in cards { if c.id == at { for p in c.parents { todo.push(p.clone()) } } }
+    }
+    false
+}
+
+pub fn link_cards(mut cards: Vec<Card>, parent: str, child: str) fails { Failed } {
+    let _ = card_at(cards, parent)?
+    let i = card_at(cards, child)?
+    if waits_for(cards, parent, child) { fail Failed { msg: "$parent waits for $child already, so they'd wait for each other" } }
+    if !cards[i].parents.contains(parent) { cards[i].parents.push(parent.clone()) }
+}
+
+fn new_card(home: str, cards: Vec<Card>, x: BoardArgs, cwd: str, now: i64) -> Card needs { std.sys.Random, std.sys.Fs, std.sys.Env } fails { Failed } {
+    if x.title.trim().is_empty() { fail Failed { msg: "the title is empty" } }
+    if x.title.len() + x.body.len() > 100_000 { fail Failed { msg: "the card is over 100 KB. Put the details in a file" } }
+    if [1u8 for c in cards if !is_over(c.status)].len() >= MAX_CARDS { fail Failed { msg: "the board has $MAX_CARDS open cards, which is the limit" } }
+    let who = if x.assignee.is_empty() { "default" } else { x.assignee.clone() }
+    if !profile_names(root_dir(home)).contains(who) { fail Failed { msg: "there's no profile '$who'. There are: ${std.text.join(profile_names(root_dir(home)), ", ")}" } }
+    for p in x.parents { let _ = card_at(cards, p)? }
+    let kind = if !x.workspace_kind.is_empty() { x.workspace_kind.clone() } else if x.workspace_path.is_empty() { "scratch" } else { "dir" }
+    if !["scratch", "dir", "worktree"].any({ k => k == kind }) { fail Failed { msg: "workspace_kind must be scratch, dir or worktree" } }
+    let folder = if kind == "scratch" { "" } else { full_path(if x.workspace_path.is_empty() { cwd } else { x.workspace_path }, cwd) }
+    if !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) { fail Failed { msg: "there's no folder $folder" } }
+    Card {
+        id: "t_${new_mark()?[1..9]}", title: one_line(x.title, 300), body: x.body.clone(), assignee: who, parents: x.parents.clone(), priority: x.priority, tenant: x.tenant.clone(), workspace: kind, folder,
+        skills: x.skills.clone(), model: "${x.provider} ${x.model}".trim(), max_seconds: x.max_runtime_seconds, turns: if x.goal_mode { std.num.clamp(x.goal_max_turns, 1, 100) } else { 2 }, key: x.idempotency_key.clone(), made: now,
+        status: if x.triage { "triage" } else if x.initial_status == "blocked" { "blocked" } else { "todo" }
+    }
+}
+
+/// Everything a worker needs to know about a card.
+fn card_text(cards: Vec<Card>, c: Card, files: Vec<str>) -> str needs { std.sys.Clock } {
+    let out: str = "${c.id}: ${c.title}\nstatus: ${c.status}${if c.kind.is_empty() { "" } else { " (${c.kind})" }}, for ${c.assignee}, priority ${c.priority}\n"
+    if !c.reviewer.is_empty() { out.push("reviewer: ${c.reviewer}\n") }
+    if c.wake > 0 { out.push("goes on: ${show_time(c.wake)}\n") }
+    if !c.body.is_empty() { out.push("\n${c.body}\n") }
+    for p in c.parents { for x in cards { if x.id == p { out.push("\nwaits for ${x.id} (${x.status}): ${x.title}\n${if x.summary.is_empty() { "" } else { "its result: ${clip(x.summary, 4000)}\n" }}${if x.facts.is_empty() { "" } else { "${clip(x.facts, 4000)}\n" }}") } } }
+    if !c.summary.is_empty() { out.push("\nresult: ${c.summary}\n${c.facts}\n") }
+    for f in files { out.push("file: $f\n") }
+    for n in c.comments { out.push("\n[${show_time(n.at)}, ${n.who}] ${n.text}\n") }
+    let from = std.num.max(c.events.len(), 12) - 12
+    if !c.events.is_empty() { out.push("\nevents:\n") }
+    for i in from..c.events.len() { out.push("  ${show_time(c.events[i].at)} ${c.events[i].who}: ${c.events[i].text}\n") }
+    squeeze(out, 40000)
+}
+
+fn attached(home: str, board: str, id: str) -> Vec<str> needs { std.sys.Fs } { [path_join(files_dir(home, board, id), e.name) for e in std.sys.Fs.list(files_dir(home, board, id)) ?? [] if e.kind is .File] }
+
+/// Keeps bytes with a card, under a name that holds no folder and isn't taken.
+fn attach(home: str, board: str, id: str, name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { Failed } {
+    let parts = name.replace("\\", "/").split("/")
+    let plain = parts[parts.len() - 1].replace(":", "_").trim_matches(". ")
+    if plain.is_empty() || bytes.is_empty() { fail Failed { msg: "the file has no name or is empty" } }
+    if bytes.len() > MAX_ATTACHMENT { fail Failed { msg: "the file is over 25 MB" } }
+    let to = path_join(files_dir(home, board, id), plain)
+    let n: u64 = 2
+    while std.sys.Fs.exists(to) ?? false { to = path_join(files_dir(home, board, id), "$n-$plain"); n += 1 }
+    save_bytes(to, bytes)?
+    to
+}
+
+fn keep_artifacts(home: str, board: str, id: str, cwd: str, list: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for f in list {
+        let path = full_path(f, cwd)
+        // Only files of the worker's own folder: a card is no way around the question that reading elsewhere needs.
+        if read_needs_ok(path, cwd, home) { continue }
+        if (try std.sys.Fs.read_regular_bounded(path, MAX_ATTACHMENT)) is .Ok(b) { if (try attach(home, board, id, path_relative(path_parent(path), path), b.view_of().to_vec())) is .Ok(p) { out.push(p.clone()) } }
+    }
+    out
+}
+
+/// The kanban_ tools.
+pub fn Agent.kanban(mut a: Agent, name: str, x: BoardArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let own = std.sys.Env.var_non_empty("HERMES_KANBAN_TASK") ?? ""
+    let claim = std.sys.Env.var_non_empty("HERMES_KANBAN_CLAIM") ?? ""
+    let id = if x.task_id.is_empty() { own.clone() } else { x.task_id.clone() }
+    let board = board_name(a.home)
+    let me = profile_name(a.home)
+    let now = unix_now()
+    a.mark(name, "$id ${x.title}${x.reason}${x.summary}${x.child_id}")
+    match name {
+        "kanban_show" => { let cards = load_board(a.home, board)?; return card_text(cards, cards[card_at(cards, id)?], attached(a.home, board, id)) }
+        "kanban_attachments" => return std.text.join(attached(a.home, board, id), "\n")
+        "kanban_list" => {
+            let rows = [card_row(c) for c in load_board(a.home, board)? if (x.assignee.is_empty() || c.assignee == x.assignee) && (if x.status.is_empty() { x.include_archived || c.status != "archived" } else { c.status == x.status }) && (x.tenant.is_empty() || c.tenant == x.tenant)]
+            let n = rows.len()
+            rows.truncate(std.num.min(n, std.num.max(x.limit, 1)))
+            return if rows.is_empty() { "No cards." } else { "${std.text.join(rows, "\n")}${if n > rows.len() { "\n(${n - rows.len()} more)" } else { "" }}" }
+        }
+        "kanban_create" => {
+            // Its worker goes on alone, so a chat asks first. A worker's own cards can do no more than it can.
+            if own.is_empty() { a.approve("  add a card to the board: ${x.title}, for ${if x.assignee.is_empty() { "default" } else { x.assignee }}${if x.workspace_path.is_empty() { "" } else { ", in ${x.workspace_path}" }}\n  ${x.body.replace("\n", "\n  ")}", watch)? }
+            if !own.is_empty() && !x.workspace_path.is_empty() && write_needs_ok(full_path(x.workspace_path, a.cwd), a.cwd, a.home) { fail Failed { msg: "a worker's cards can only use folders inside its own" } }
+            return change_board(a.home, board) { mut cards =>
+                if !x.idempotency_key.is_empty() { for c in cards { if c.key == x.idempotency_key && c.status != "archived" { return "${c.id} is there already." } } }
+                let c = new_card(a.home, cards, x, a.cwd, now)?
+                c.note(now, me, "made")
+                cards.push(c.clone())
+                "Added ${c.id}."
+            }?
+        }
+        "kanban_link" => { change_board(a.home, board) { mut cards => link_cards(mut cards, x.parent_id, x.child_id)? }?; return "${x.child_id} waits for ${x.parent_id} now." }
+        _ => {}
+    }
+    if id.is_empty() { fail Failed { msg: "name the card with task_id" } }
+    // A worker ends only its own run, and only while that run counts.
+    if !own.is_empty() && name != "kanban_comment" && id != own { fail Failed { msg: "a worker can only change its own card, $own" } }
+    if name == "kanban_attach" { let _ = card_at(load_board(a.home, board)?, id)?; return "Kept as ${attach(a.home, board, id, x.filename, std.enc.base64_decode_vec(std.bytes.of_str(x.content_base64), .Standard) ?? [])?}." }
+    if name == "kanban_attach_url" {
+        let _ = card_at(load_board(a.home, board)?, id)?
+        let u = web_url(x.url)?
+        a.check_site(u, watch)?
+        let got = a.fetch(page_config(u, public_addresses(u)?), watch)?
+        if got.status != 200 { fail Failed { msg: "${site_of(u)} answered HTTP ${got.status}" } }
+        if got.cut { fail Failed { msg: "that file is over 5 MB" } }
+        let parts = u.path.split("/")
+        return "Kept as ${attach(a.home, board, id, if x.filename.is_empty() { parts[parts.len() - 1] } else { x.filename }, got.body.clone())?}."
+    }
+    let kept = if name == "kanban_complete" || name == "kanban_request_review" { keep_artifacts(a.home, board, id, a.cwd, x.artifacts) } else { [] }
+    let said = change_board(a.home, board) { mut cards =>
+        let i = card_at(cards, id)?
+        if !own.is_empty() && name != "kanban_comment" && (cards[i].status != "running" || cards[i].claim != claim) { fail Failed { msg: "this run of $id is over: the card is ${cards[i].status} now. Stop here" } }
+        act_on_card(mut cards, i, name, x, me, now)?
+        for k in kept { cards[i].artifacts.push(k.clone()) }
+        "$id is ${cards[i].status} now."
+    }?
+    if ["kanban_block", "kanban_complete", "kanban_request_review"].any({ n => n == name }) { tell_board(a.home, board, id, watch) }
+    said
+}
+
+/// What a tool or a command does to a card.
+pub fn act_on_card(mut cards: Vec<Card>, i: u64, action: str, x: BoardArgs, me: str, now: i64) needs { std.sys.Clock } fails { Failed } {
+    let c = cards[i].clone()
+    let why = if x.reason.is_empty() { "${x.summary}${x.body}${x.note}" } else { x.reason.clone() }
+    match action {
+        "kanban_complete" => {
+            if x.summary.is_empty() && x.result.is_empty() { fail Failed { msg: "say in summary what was done" } }
+            c.status = "done"
+            c.summary = if x.summary.is_empty() { x.result.clone() } else { x.summary.clone() }
+            if !x.metadata.is_empty() { c.facts = x.metadata.clone() }
+        }
+        "kanban_block" => {
+            if why.trim().is_empty() { fail Failed { msg: "say in reason what is missing" } }
+            c.kind = if x.kind.is_empty() { "needs_input" } else { x.kind.clone() }
+            // Without a card to wait for, nothing would ever wake it.
+            c.status = if c.kind == "dependency" && !is_free(cards, c) { "todo" } else { "blocked" }
+            c.comments.push(Note { at: now, who: me.clone(), text: why.clone() })
+        }
+        "kanban_unblock" => { if c.status != "blocked" && c.status != "scheduled" && c.status != "triage" { fail Failed { msg: "${c.id} is ${c.status}, not blocked" } }; c.status = "todo"; c.kind = ""; c.lost = 0; c.wake = 0 }
+        "kanban_schedule" => {
+            c.wake = if x.until.is_empty() { 0 } else { moment_of(x.until)? }
+            if c.wake > 0 && c.wake <= now { fail Failed { msg: "that time has passed" } }
+            c.status = "scheduled"
+        }
+        "kanban_request_review" => { c.status = "review"; c.summary = x.summary.clone(); c.reviewer = if x.reviewer.is_empty() { c.reviewer.clone() } else { x.reviewer.clone() }; if !x.metadata.is_empty() { c.facts = x.metadata.clone() } }
+        "kanban_request_changes" => {
+            if why.trim().is_empty() { fail Failed { msg: "say in reason what must change" } }
+            if !c.reviewing && c.status != "review" { fail Failed { msg: "${c.id} isn't in review" } }
+            c.status = "todo"
+            c.comments.push(Note { at: now, who: me.clone(), text: "Changes needed: $why" })
+        }
+        "kanban_heartbeat" => { cards[i].beat = now; if !x.note.is_empty() { cards[i].note(now, me, x.note) }; return }
+        "kanban_comment" => { if x.body.trim().is_empty() { fail Failed { msg: "the comment is empty" } }; cards[i].comments.push(Note { at: now, who: me.clone(), text: clip(x.body, 20000) }); return }
+        "archive" => c.status = "archived"
+        _ => fail Failed { msg: "there's no tool named '$action'" }
+    }
+    c.running = 0
+    c.claim = ""
+    c.reviewing = false
+    c.lost = 0
+    c.note(now, me, "${c.status}: $why")
+    cards[i] = c
+}
+
+/// Tells the chat app about a card that needs someone, or that ends a chain.
+fn tell_board(home: str, board: str, id: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let cards = load_board(home, board) ?? []
+    let .Some(g) = load_gateway(root_dir(home)) ?? .None else { return }
+    for c in cards {
+        if c.id != id || (c.status == "review" && !c.reviewer.is_empty()) || (c.status == "done" && cards.any({ x => x.parents.contains(id) })) || c.status == "todo" { continue }
+        let last = if c.status == "blocked" && !c.comments.is_empty() { c.comments[c.comments.len() - 1].text.clone() } else { c.summary.clone() }
+        g.send("board: ${c.title} (${c.id}) is ${c.status}\n\n$last", watch) ?? ()
+    }
+}
+
+fn card_row(c: Card) -> str { "${c.id}  ${c.status}  ${c.assignee}  ${one_line(c.title, 80)}${if c.parents.is_empty() { "" } else { "  after ${std.text.join(c.parents, ", ")}" }}" }
+
+/// The folder a worker works in, made when it isn't there.
+fn workspace_of(home: str, c: Card, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if c.workspace == "dir" { return c.folder.clone() }
+    let dir = path_join(path_join(board_dir(home), "work"), c.id)
+    if std.sys.Fs.exists(dir) ?? false { return dir }
+    if c.workspace == "worktree" {
+        try { std.sys.Fs.make_dir_all(path_parent(dir))? } catch { e => fail Failed { msg: io_text(e) } }
+        run_git(["-C", c.folder.clone(), "worktree", "add", "--quiet", "-b", "hermes/${c.id}", dir.clone()], watch)?
+    } else { try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Failed { msg: io_text(e) } } }
+    dir
+}
+
+/// Runs one worker to its end.
+fn work_card(home: str, board: str, c: Card, split: bool, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let why = try {
+        let mark = new_mark()?
+        let cards = load_board(home, board)?
+        let who = if c.reviewing { c.reviewer.clone() } else { c.assignee.clone() }
+        let own_home = profile_home(root_dir(home), who)
+        let text = "${if split { SPLIT_PROMPT } else if c.reviewing { REVIEW_PROMPT } else { WORKER_PROMPT }}\n\n${card_text(cards, c, attached(home, board, c.id))}"
+        let skills = c.skills.clone()
+        if c.reviewing && !skill_dir(own_home, "sdlc-review").is_empty() { skills.push("sdlc-review") }
+        for s in skills { if (try view_skill(own_home, s, "")) is .Ok(t) { text.push("\n\n# Skill '$s'\n\n$t") } }
+        let cmd = std.sys.command(own_exe()?)
+        cmd.args = ["--task"]
+        cmd.cwd = workspace_of(home, c, watch)?
+        cmd.env = .Some(child_env(own_home, ["HERMES_KANBAN_TASK=${c.id}", "HERMES_KANBAN_BOARD=$board", "HERMES_KANBAN_CLAIM=${c.claim}", "HERMES_KANBAN_TURNS=${c.turns}", "HERMES_BLOOD_MODEL=${c.model}"]))
+        let got = std.bytes.Bytes.new()
+        let end = try { run_child(cmd, "$mark\n$text", limit_of(c), watch) { bytes => let _ = push_newest(mut got, bytes, 1_000_000) }? } catch { e => fail Failed { msg: "couldn't start: ${io_text(e)}" } }
+        let out = std.text.from_utf8_lossy(got).replace("\r\n", "\n")
+        save(path_join(path_join(board_dir(home), "logs"), "${c.id}.txt"), out.replace(mark, "")) ?? ()
+        if end is .TimedOut { "it took over ${limit_of(c)} seconds" } else if end is .Interrupted { "interrupted" } else {
+            let lines = [l.clone() for l in out.replace(mark, "").split("\n") if !l.trim().is_empty()]
+            if lines.is_empty() { "it said nothing" } else { lines[lines.len() - 1].clone() }
+        }
+    } catch { Failed { msg } => msg }
+    let now = unix_now()
+    let gave_up = change_board(home, board) { mut cards => let i = card_at(cards, c.id)?; let ran = cards[i].status == "running"; end_run(mut cards, i, c.claim, why, now); ran && cards[i].status == "blocked" }?
+    if gave_up { tell_board(home, board, c.id, watch) }
+}
+
+/// Starts what is ready on every board, one worker after the other. Windows runs this every minute, side by side.
+pub fn board_tick(home: str, cfg: Config, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    for board in board_names(home) {
+        while true {
+            let claim = new_mark()?
+            // Most minutes nothing is to be done, and then the file stays as it is.
+            let probe = load_board(home, board)?
+            if claim_card(mut probe, claim, cfg.subagents, unix_now()) is .None { break }
+            let .Some(c) = change_board(home, board) { mut cards => claim_card(mut cards, claim, cfg.subagents, unix_now()) }? else { break }
+            work_card(home, board, c, false, watch)?
+        }
+    }
+}
+
+const BOARD_USAGE: str = """
+kanban [STATUS]                      the cards
+kanban show ID, log ID               one card; what its last worker printed
+kanban add "TITLE" [--to PROFILE] [--body TEXT] [--after ID] [--in FOLDER] [--worktree FOLDER] [--priority N] [--skill NAME] [--triage] [--goal]
+kanban complete ID TEXT, block ID WHY, unblock ID, comment ID TEXT, archive ID
+kanban approve ID, changes ID TEXT   your verdict on a card in review
+kanban assign ID PROFILE, reviewer ID PROFILE, schedule ID TIME, link PARENT CHILD, unlink PARENT CHILD
+kanban split ID                      let a model split a card into smaller ones
+kanban dispatch                      work on what is ready now; with hermes cron on this happens by itself
+kanban boards [use NAME|delete NAME], stats
+The model gets its board tools with: hermes tools enable kanban
+"""
+
+pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let board = board_name(home)
+    let what = if w.is_empty() { "list" } else { w[0].clone() }
+    let rest = std.text.join([w[i].clone() for i in 2..std.num.max(w.len(), 2)], " ")
+    let now = unix_now()
+    if what == "list" || BOARD_STATES.any({ s => s == what }) {
+        let cards = load_board(home, board)?
+        for s in BOARD_STATES {
+            if if what == "list" { s == "archived" } else { s != what } { continue }
+            let mine = [c.clone() for c in cards if c.status == s]
+            if mine.is_empty() { continue }
+            ui.tell("${ui.white(s)}\n")
+            for c in mine { ui.tell("  ${c.id}  ${clean(one_line(c.title, 80))}  ${ui.dim(clean("${c.assignee}${if c.parents.is_empty() { "" } else { ", after ${std.text.join(c.parents, ", ")}" }}"))}\n") }
+        }
+        ui.tell("${ui.dim("${cards.len()} cards on the board '$board'. More: kanban help")}\n")
+        return
+    }
+    match what {
+        "help" => { ui.tell("${BOARD_USAGE.trim()}\n"); return }
+        "stats" => { let cards = load_board(home, board)?; for s in BOARD_STATES { let n = [1u8 for c in cards if c.status == s].len(); if n > 0 { ui.tell("$n  $s\n") } }; return }
+        "boards" => {
+            if w.len() == 3 && !valid_skill_name(w[2]) { fail Failed { msg: "a board's name has lowercase letters, digits, - and _" } }
+            if w.len() == 3 && w[1] == "use" { save(path_join(board_dir(home), "current"), w[2])?; ui.tell("${ui.dim("the board is ${w[2]} now")}\n"); return }
+            if w.len() == 3 && w[1] == "delete" {
+                yes_or_fail(ui, "delete the board '${w[2]}' with all its cards and files?", watch)?
+                try { std.sys.Fs.remove(board_file(home, w[2]))? } catch { e => fail Failed { msg: io_text(e) } }
+                std.sys.Fs.remove_tree(path_parent(files_dir(home, w[2], "x"))) ?? ()
+                return
+            }
+            for b in board_names(home) { ui.tell("${if b == board { ui.red("● ") } else { "  " }}$b\n") }
+            return
+        }
+        "dispatch" => {
+            if !paused_why(home).is_empty() { fail Failed { msg: "everything is paused: ${paused_why(home)}. Go on with: hermes pause off" } }
+            ui.tell("${ui.dim("working on what is ready. Ctrl+C stops")}\n")
+            board_tick(home, load_config(home)?, watch)?
+            kanban_command(ui, home, cwd, [], watch)?
+            return
+        }
+        "add" | "create" => {
+            let x = BoardArgs {}
+            let i: u64 = 1
+            while i < w.len() {
+                let v = if i + 1 < w.len() { w[i + 1].clone() } else { "" }
+                i += 2
+                match w[i - 2] {
+                    "--to" => x.assignee = v
+                    "--body" => x.body = v
+                    "--after" => x.parents.push(v)
+                    "--in" => { x.workspace_kind = "dir"; x.workspace_path = v }
+                    "--worktree" => { x.workspace_kind = "worktree"; x.workspace_path = v }
+                    "--priority" => x.priority = (std.text.parse_u64(v) ?? 0).to_i64()
+                    "--skill" => x.skills.push(v)
+                    "--triage" => { x.triage = true; i -= 1 }
+                    "--goal" => { x.goal_mode = true; i -= 1 }
+                    _ => { x.title = "${x.title} ${w[i - 2]}".trim(); i -= 1 }
+                }
+            }
+            let c = change_board(home, board) { mut cards => let c = new_card(home, cards, x, cwd, now)?; c.note(now, "user", "made"); cards.push(c.clone()); c }?
+            ui.tell("${clean(card_row(c))}\n")
+            if !cron_is_on(home, watch) { ui.tell("${ui.dim("start it with: hermes kanban dispatch, or let Windows do that: hermes cron on")}\n") }
+            return
+        }
+        _ => {}
+    }
+    if w.len() < 2 { ui.tell("${BOARD_USAGE.trim()}\n"); return }
+    let id = w[1].clone()
+    if what == "show" { let cards = load_board(home, board)?; ui.tell("${clean(card_text(cards, cards[card_at(cards, id)?], attached(home, board, id)).trim())}\n"); return }
+    if what == "log" { let _ = card_at(load_board(home, board)?, id)?; ui.tell("${clean(read_if_exists(path_join(path_join(board_dir(home), "logs"), "$id.txt"))?)}\n"); return }
+    if what == "split" {
+        let claim = new_mark()?
+        let c = change_board(home, board) { mut cards =>
+            let i = card_at(cards, id)?
+            if !["triage", "todo", "ready", "blocked"].any({ s => s == cards[i].status }) { fail Failed { msg: "$id is ${cards[i].status}" } }
+            cards[i].status = "running"
+            cards[i].running = now
+            cards[i].claim = claim.clone()
+            cards[i].clone()
+        }?
+        ui.tell("${ui.dim("splitting it. Ctrl+C stops")}\n")
+        work_card(home, board, c, true, watch)?
+        kanban_command(ui, home, cwd, [], watch)?
+        return
+    }
+    let said = change_board(home, board) { mut cards =>
+        match what {
+            "link" => link_cards(mut cards, id, rest)?
+            "unlink" => { let i = card_at(cards, rest)?; cards[i].parents = [p.clone() for p in cards[i].parents if p != id] }
+            "assign" | "reviewer" => {
+                if !profile_names(root_dir(home)).contains(rest) { fail Failed { msg: "there's no profile '$rest'" } }
+                let i = card_at(cards, id)?
+                if what == "assign" { cards[i].assignee = rest.clone() } else { cards[i].reviewer = rest.clone() }
+            }
+            _ => {
+                let i = card_at(cards, id)?
+                let (tool, x) = match what {
+                    "complete" => ("kanban_complete", BoardArgs { summary: if rest.is_empty() { "Done by the user." } else { rest.clone() } })
+                    "approve" => ("kanban_complete", BoardArgs { summary: if cards[i].summary.is_empty() { "Approved by the user." } else { cards[i].summary.clone() } })
+                    "changes" => ("kanban_request_changes", BoardArgs { reason: rest.clone() })
+                    "block" => ("kanban_block", BoardArgs { reason: rest.clone() })
+                    "unblock" => ("kanban_unblock", BoardArgs {})
+                    "comment" => ("kanban_comment", BoardArgs { body: rest.clone() })
+                    "schedule" => ("kanban_schedule", BoardArgs { until: rest.clone() })
+                    "archive" => ("archive", BoardArgs {})
+                    _ => fail Failed { msg: "there's no 'kanban $what'. See: kanban help" }
+                }
+                act_on_card(mut cards, i, tool, x, "user", now)?
+            }
+        }
+        "saved"
+    }?
+    ui.tell("${ui.dim(said)}\n")
+}
+
+/// Tells a worker that stopped with its card still open to go on, as often as the card allows.
+pub fn Agent.finish_card(mut a: Agent, first: bool, watch: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let id = std.sys.Env.var_non_empty("HERMES_KANBAN_TASK") ?? ""
+    let claim = std.sys.Env.var_non_empty("HERMES_KANBAN_CLAIM") ?? ""
+    let ok = first
+    for _ in 1..std.num.max(std.text.parse_u64(std.sys.Env.var_non_empty("HERMES_KANBAN_TURNS") ?? "") ?? 2, 2) {
+        let open = (load_board(a.home, board_name(a.home)) ?? []).any({ c => c.id == id && c.status == "running" && c.claim == claim })
+        if !ok || !open || a.stop { break }
+        ok = a.turn("The card $id is still open. Go on with it if work is left. End with kanban_complete, kanban_request_review, kanban_block or kanban_schedule.", watch)
+    }
+    ok
+}

@@ -1,0 +1,384 @@
+/// What hermes has learned and how it's kept in order: bundles of skills, the curator, the journey, writes that wait
+/// for a yes, and ready-made scheduled jobs.
+namespace hermes
+
+@derive(std.Json)
+pub struct Bundle { pub skills: Vec<str>, pub description: str = "", pub instruction: str = "" }
+
+fn bundle_path(home: str, name: str) -> str { path_join(path_join(home, "bundles"), "$name.json") }
+
+pub fn find_bundle(home: str, name: str) -> Option<Bundle> needs { std.sys.Fs } {
+    if !valid_skill_name(name) { return .None }
+    let text = read_if_exists(bundle_path(home, name)) ?? ""
+    if (try std.json.decode<Bundle>(text)) is .Ok(b) { .Some(b.clone()) } else { .None }
+}
+
+fn bundle_names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    [e.name[0..e.name.len() - 5].clone() for e in std.sys.Fs.list(path_join(home, "bundles")) ?? [] if e.name.ends_with(".json")]
+}
+
+/// The text of all its skills, for one message.
+pub fn Bundle.text(b: Bundle, home: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let out = b.instruction.clone()
+    for s in b.skills { out.push("\n\n# Skill '$s'\n\n${view_skill(home, s, "")?}") }
+    out.trim()
+}
+
+pub fn bundles_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if w.is_empty() || w[0] == "list" {
+        for n in bundle_names(home) { if find_bundle(home, n) is .Some(b) { ui.tell("/$n  ${ui.dim(clean("${std.text.join(b.skills, ", ")}${if b.description.is_empty() { "" } else { ": ${b.description}" }}"))}\n") } }
+        ui.tell("${ui.dim("a bundle loads several skills with one /name. Make one with: hermes bundles create NAME SKILL SKILL...")}\n")
+        return
+    }
+    if w.len() < 2 || !valid_skill_name(w[1]) { fail Failed { msg: "use hermes bundles list, show NAME, create NAME SKILL..., or delete NAME" } }
+    match w[0] {
+        "create" => {
+            if w.len() < 3 { fail Failed { msg: "name the skills too" } }
+            if !skill_dir(home, w[1]).is_empty() { fail Failed { msg: "there's a skill '${w[1]}' already, and /${w[1]} would mean both" } }
+            let list = [w[i].clone() for i in 2..w.len()]
+            for s in list { if skill_dir(home, s).is_empty() { fail Failed { msg: "there's no skill '$s'" } } }
+            save(bundle_path(home, w[1]), std.json.encode(Bundle { skills: list }))?
+            ui.tell("${ui.dim("/${w[1]} loads them all now")}\n")
+        }
+        "show" | "delete" => {
+            let .Some(b) = find_bundle(home, w[1]) else { fail Failed { msg: "there's no bundle '${w[1]}'" } }
+            if w[0] == "show" { ui.tell("${clean(std.text.join(b.skills, "\n"))}\n${ui.dim(clean("${b.description} ${b.instruction}".trim()))}\n"); return }
+            try { std.sys.Fs.remove(bundle_path(home, w[1]))? } catch { e => fail Failed { msg: io_text(e) } }
+            ui.tell("${ui.dim("deleted /${w[1]}. Its skills stay")}\n")
+        }
+        _ => fail Failed { msg: "use hermes bundles list, show NAME, create NAME SKILL..., or delete NAME" }
+    }
+}
+
+// ---- how often skills are used, and the curator
+
+@derive(std.Json)
+pub struct SkillUse { pub uses: u64 = 0, pub last: i64 = 0, pub made: bool = false, pub pinned: bool = false }
+@derive(std.Json)
+struct Uses { skills: Map<str, SkillUse> = Map.new(), checked: i64 = 0, paused: bool = false }
+
+const STALE_DAYS: i64 = 30
+const ARCHIVE_DAYS: i64 = 90
+
+fn uses_path(home: str) -> str { path_join(home, "skill_uses.json") }
+
+fn load_uses(home: str) -> Uses needs { std.sys.Fs } { std.json.decode<Uses>(read_if_exists(uses_path(home)) ?? "{}") ?? Uses {} }
+
+fn change_uses(home: str, f: |mut Uses| from { f }) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(home) ?? ()
+    // Losing a count is no reason to stop what the user asked for.
+    std.sys.Fs.with_lock("${uses_path(home)}.lock", .Exclusive) { =>
+        let u = load_uses(home)
+        f(mut u)
+        save(uses_path(home), std.json.encode(u)) ?? ()
+    } ?? ()
+}
+
+/// Counts a use. `made` marks one hermes wrote itself: only those does the curator ever put away.
+pub fn note_skill(home: str, name: str, made: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now()
+    change_uses(home) { mut u =>
+        let s = u.skills.get(name) ?? SkillUse {}
+        if made { s.made = true } else { s.uses += 1 }
+        s.last = now
+        u.skills.insert(name.clone(), s)
+    }
+}
+
+fn archive_dir(home: str) -> str { path_join(skills_dir(home), ".archive") }
+
+fn archived_skills(home: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in std.sys.Fs.list(archive_dir(home)) ?? [] if e.kind is .Dir] }
+
+fn archive_skill(home: str, name: str) needs { std.sys.Fs } fails { Failed } {
+    let dir = skill_dir(home, name)
+    if dir.is_empty() { fail Failed { msg: "there's no skill '$name'" } }
+    if archived_skills(home).contains(name) { fail Failed { msg: "an archived skill '$name' is there already. Restore or delete it first, in ${archive_dir(home)}" } }
+    try {
+        std.sys.Fs.make_dir_all(archive_dir(home))?
+        std.sys.Fs.rename(dir, path_join(archive_dir(home), name))?
+    } catch { e => fail Failed { msg: io_text(e) } }
+}
+
+/// Puts away what hermes wrote itself and nobody used for 90 days. Returns the names.
+fn curate(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now()
+    let u = load_uses(home)
+    let out: Vec<str> = []
+    for s in find_skills(home) {
+        let k = u.skills.get(s.name) ?? SkillUse {}
+        if k.made && !k.pinned && k.last > 0 && now - k.last > ARCHIVE_DAYS * 86400 && (try archive_skill(home, s.name)) is .Ok(_) { out.push(s.name.clone()) }
+    }
+    change_uses(home) { mut x => x.checked = now }
+    out
+}
+
+/// Once a week, at the start of a chat.
+pub fn auto_curate(ui: Ui, home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let u = load_uses(home)
+    if u.paused || u.skills.is_empty() || unix_now() - u.checked < 7 * 86400 { return }
+    let gone = curate(home)
+    if !gone.is_empty() { ui.tell("${ui.dim("put away ${gone.len()} skills nobody used for $ARCHIVE_DAYS days: ${std.text.join(gone, ", ")}. Back with: /curator restore NAME")}\n") }
+}
+
+pub fn curator_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = if w.is_empty() { "status" } else { w[0].clone() }
+    let u = load_uses(home)
+    match what {
+        "status" => {
+            let now = unix_now()
+            ui.tell("${if u.paused { "paused" } else { "on: looks once a week, and puts away skills hermes wrote itself that nobody used for $ARCHIVE_DAYS days" }}\n")
+            for s in find_skills(home) {
+                let k = u.skills.get(s.name) ?? SkillUse {}
+                let state = if k.pinned { "pinned" } else if !k.made { "" } else if k.last > 0 && now - k.last > STALE_DAYS * 86400 { "stale" } else { "in use" }
+                ui.tell("${clean(s.name)}  ${ui.dim("${if k.made { "made by hermes, " } else { "" }}used ${k.uses} times${if k.last > 0 { ", last ${show_time(k.last)}" } else { "" }}${if state.is_empty() { "" } else { ", $state" }}")}\n")
+            }
+        }
+        "run" => { let gone = curate(home); ui.tell("${ui.dim(if gone.is_empty() { "nothing to put away" } else { "put away: ${std.text.join(gone, ", ")}" })}\n") }
+        "pause" | "resume" => { change_uses(home) { mut x => x.paused = what == "pause" }; ui.tell("${ui.dim("${what}d")}\n") }
+        "list-archived" => { for n in archived_skills(home) { ui.tell("${clean(n)}\n") }; ui.tell("${ui.dim("in ${archive_dir(home)}")}\n") }
+        "pin" | "unpin" | "archive" | "restore" => {
+            if w.len() != 2 || !valid_skill_name(w[1]) { fail Failed { msg: "use /curator $what NAME" } }
+            if what == "archive" { archive_skill(home, w[1])? }
+            else if what == "restore" {
+                if !archived_skills(home).contains(w[1]) { fail Failed { msg: "there's no archived skill '${w[1]}'" } }
+                if !skill_dir(home, w[1]).is_empty() { fail Failed { msg: "there's a skill '${w[1]}' already" } }
+                try { std.sys.Fs.rename(path_join(archive_dir(home), w[1]), path_join(skills_dir(home), w[1]))? } catch { e => fail Failed { msg: io_text(e) } }
+                // Otherwise the next look would put it away again.
+                note_skill(home, w[1], true)
+            } else {
+                if skill_dir(home, w[1]).is_empty() { fail Failed { msg: "there's no skill '${w[1]}'" } }
+                change_uses(home) { mut x => let s = x.skills.get(w[1]) ?? SkillUse {}; s.pinned = what == "pin"; x.skills.insert(w[1].clone(), s) }
+            }
+            ui.tell("${ui.dim("$what: ${w[1]}")}\n")
+        }
+        _ => fail Failed { msg: "use /curator status, run, pause, resume, pin, unpin, archive, restore or list-archived" }
+    }
+}
+
+// ---- the journey
+
+/// What was learned and when: (time, id, text), oldest first.
+fn journey(home: str) -> Vec<(i64, str, str)> needs { std.sys.Fs } {
+    let out: Vec<(i64, str, str)> = []
+    for s in find_skills(home) {
+        if (try std.sys.Fs.stat(path_join(s.dir, "SKILL.md"))) is .Ok(f) { out.push((f.modified.ns / 1_000_000_000, "skill:${s.name}", s.description.clone())) }
+    }
+    for t in ["memory", "user"] {
+        let when = if (try std.sys.Fs.stat(memory_path(home, t))) is .Ok(f) { f.modified.ns / 1_000_000_000 } else { 0 }
+        let list = parse_entries(read_if_exists(memory_path(home, t)) ?? "")
+        for i in 0..list.len() { out.push((when, "$t:${i + 1}", list[i].clone())) }
+    }
+    out.sort_by({ x, y => x.0.cmp(y.0) })
+    out
+}
+
+pub fn journey_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    if w.is_empty() || w[0] == "list" {
+        let day = ""
+        for (at, id, text) in journey(home) {
+            let d = show_time(at)[0..10].clone()
+            if d != day { ui.tell("${ui.white(d)}\n"); day = d }
+            ui.tell("  ${clean(id)}  ${ui.dim(clean(one_line(text, 100)))}\n")
+        }
+        ui.tell("${ui.dim(if day.is_empty() { "nothing learned yet" } else { "/journey delete ID forgets one" })}\n")
+        return
+    }
+    if w.len() != 2 || w[0] != "delete" { fail Failed { msg: "use /journey, or /journey delete ID with an id such as memory:2 or skill:NAME" } }
+    let p = std.text.splitn(w[1], ":", 2)
+    if p.len() < 2 { fail Failed { msg: "an id looks like memory:2 or skill:NAME" } }
+    if p[0] == "skill" { archive_skill(home, p[1])?; ui.tell("${ui.dim("put away. Back with: /curator restore ${p[1]}")}\n"); return }
+    if p[0] != "memory" && p[0] != "user" { fail Failed { msg: "an id looks like memory:2 or skill:NAME" } }
+    let list = parse_entries(read_if_exists(memory_path(home, p[0]))?)
+    let n = std.text.parse_u64(p[1]) ?? 0
+    if n == 0 || n > list.len() { fail Failed { msg: "there's no ${w[1]}" } }
+    let _ = run_memory(home, MemArgs { target: p[0].clone(), operations: [MemOp { action: "remove", old_text: list[n - 1].clone() }] })?
+    ui.tell("${ui.dim(clean("forgot: ${one_line(list[n - 1], 200)}"))}\n")
+}
+
+// ---- memory and skill writes that wait for a yes
+
+@derive(std.Json)
+struct Pending { kind: str, args: str, at: i64 }
+
+fn pending_path(home: str) -> str { path_join(home, "pending.json") }
+fn load_pending(home: str) -> Vec<Pending> needs { std.sys.Fs } { std.json.decode<Vec<Pending>>(read_if_exists(pending_path(home)) ?? "[]") ?? [] }
+
+/// Keeps a tool call for later. Returns what the model is told.
+pub fn hold_write(home: str, kind: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let list = load_pending(home)
+    list.push(Pending { kind: kind.clone(), args: args.clone(), at: unix_now() })
+    save(pending_path(home), std.json.encode(list))?
+    "Not saved yet: the user looks at ${if kind == "memory" { "memory" } else { "skill" }} changes first, with ${if kind == "memory" { "/memory" } else { "/skills" }} pending. Go on without it."
+}
+
+/// `pending`, `approve N`, `reject N` and `approval on|off` of /memory and /skills. False when `w` is none of them.
+pub fn review_writes(ui: Ui, home: str, kind: str, w: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    if w.is_empty() || !["pending", "approve", "reject", "approval"].any({ x => x == w[0] }) { return false }
+    if w[0] == "approval" {
+        if w.len() == 2 && (w[1] == "on" || w[1] == "off") { change_config(home) { mut c => if kind == "memory" { c.memory_approval = w[1] == "on" } else { c.skill_approval = w[1] == "on" } }? }
+        let c = load_config(home)?
+        ui.tell("${ui.dim(if (if kind == "memory" { c.memory_approval } else { c.skill_approval }) { "$kind changes wait for your yes" } else { "$kind changes are saved at once" })}\n")
+        return true
+    }
+    let list = load_pending(home)
+    let mine = [i for i in 0..list.len() if list[i].kind == kind]
+    if w[0] == "pending" {
+        for i in 0..mine.len() { ui.tell("${i + 1}. ${ui.dim(show_time(list[mine[i]].at))}  ${reveal(squeeze(list[mine[i]].args, 3000))}\n") }
+        ui.tell("${ui.dim(if mine.is_empty() { "nothing waits" } else { "approve N, reject N, or either with all" })}\n")
+        return true
+    }
+    let n = if w.len() == 2 { std.text.parse_u64(w[1]) ?? 0 } else { 0 }
+    let all = w.len() == 2 && w[1] == "all"
+    if !all && (n == 0 || n > mine.len()) { fail Failed { msg: "use ${w[0]} N with a number from pending, or ${w[0]} all" } }
+    let done: Vec<u64> = []
+    for i in 0..mine.len() {
+        if !all && i + 1 != n { continue }
+        let p = list[mine[i]]
+        if w[0] == "approve" { ui.tell("${clean(if kind == "memory" { run_memory(home, decode_args<MemArgs>(p.args)?)? } else { manage_skills(home, decode_args<SkillOps>(p.args)?.operations)? })}\n") }
+        done.push(mine[i])
+        // Saved one by one, so a change that fails doesn't bring back those before it.
+        save(pending_path(home), std.json.encode([list[k].clone() for k in 0..list.len() if !done.contains(k)]))?
+    }
+    ui.tell("${ui.dim("${w[0]}: ${done.len()}")}\n")
+    true
+}
+
+// ---- ready-made scheduled jobs
+
+@derive(std.Json)
+struct Slot { name: str, kind: str, label: str, @std.Json(rename: "default") start: str, options: Vec<str> }
+@derive(std.Json)
+pub struct Blueprint { pub key: str, pub title: str, pub description: str, pub schedule: str, pub prompt: str, skills: Vec<str>, slots: Vec<Slot> }
+
+pub fn blueprints() -> Vec<Blueprint> { std.json.decode<Vec<Blueprint>>(BLUEPRINTS) ?? [] }
+
+/// The schedule and the task with everything filled in.
+pub fn Blueprint.fill(b: Blueprint, given: Vec<str>) -> (str, str) fails { Failed } {
+    let set: Map<str, str> = Map.new()
+    for g in given {
+        let p = std.text.splitn(g, "=", 2)
+        if p.len() < 2 || !b.slots.any({ s => s.name == p[0] }) { fail Failed { msg: "'$g' should be SLOT=VALUE with one of: ${std.text.join([s.name.clone() for s in b.slots], ", ")}" } }
+        set.insert(p[0].clone(), p[1].trim())
+    }
+    let (when, task) = (b.schedule.clone(), b.prompt.clone())
+    for s in b.slots {
+        let v = set.get(s.name) ?? s.start.clone()
+        if v.is_empty() || v.contains("\n") { fail Failed { msg: "${s.name} can't be empty" } }
+        if s.kind == "time" {
+            let .Some(t) = clock_of(v) else { fail Failed { msg: "'$v' isn't a time such as 08:00" } }
+            when = when.replace("{hour}", "${t.0}").replace("{minute}", "${t.1}")
+            continue
+        }
+        let day = std.text.ascii_lower_str(v)
+        if s.kind == "weekdays" || s.name == "day" {
+            let n = WEEKDAYS.find_index({ d => day.starts_with(d) })
+            when = when.replace("{dow}", match day { "everyday" => "*", "weekdays" => "1-5", "weekends" => "0,6", _ => if n is .Some(i) { "$i" } else { fail Failed { msg: "${s.name} must be everyday, weekdays, weekends or a day such as monday" } } })
+            continue
+        }
+        if s.kind == "enum" && !s.options.contains(v) { fail Failed { msg: "${s.name} must be one of: ${std.text.join(s.options, ", ")}" } }
+        when = when.replace("{${s.name}}", v)
+        task = task.replace("{${s.name}}", v)
+    }
+    if !b.skills.is_empty() { task = "First load ${std.text.join(["the skill '$s'" for s in b.skills], " and ")} with skill_view, if it's installed.\n\n$task" }
+    (when, task)
+}
+
+fn add_blueprint(ui: Ui, home: str, cwd: str, b: Blueprint, given: Vec<str>) needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let (when, task) = b.fill(given)?
+    let j = new_job(when, task, cwd, "")?
+    change_cron(home) { mut list => list.push(j.clone()) }?
+    ui.tell("${ui.dim("added ${j.id}: ${b.title}, first at ${show_time(j.next)}. Jobs start only while this is on: hermes cron on")}\n")
+    for s in b.skills { if skill_dir(home, s).is_empty() { ui.tell("${ui.dim("it works better with a skill: hermes skills install $s")}\n") } }
+}
+
+pub fn blueprint_command(ui: Ui, home: str, cwd: str, w: Vec<str>) needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let all = blueprints()
+    if w.is_empty() {
+        for b in all { ui.tell("${b.key}  ${ui.dim(b.description)}\n") }
+        ui.tell("${ui.dim("/blueprint NAME shows one, /blueprint NAME SLOT=VALUE... or NAME go schedules it")}\n")
+        return
+    }
+    let n = all.find_index({ b => b.key == w[0] }) ?? fail Failed { msg: "there's no blueprint '${w[0]}'. /blueprint lists them" }
+    if w.len() == 1 {
+        ui.tell("${ui.white(all[n].title)}  ${ui.dim(all[n].description)}\n")
+        for s in all[n].slots { ui.tell("  ${s.name}=\"${s.start}\"  ${ui.dim("${s.label}${if s.options.is_empty() { "" } else { " (${std.text.join(s.options, ", ")})" }}")}\n") }
+        ui.tell("${ui.dim("/blueprint ${w[0]} go takes these as they are")}\n")
+        return
+    }
+    add_blueprint(ui, home, cwd, all[n], [w[i].clone() for i in 1..w.len() if w[i] != "go"])?
+}
+
+/// The ready-made jobs that aren't scheduled and weren't turned down, for /suggestions.
+pub fn suggestions_command(ui: Ui, home: str, cwd: str, w: Vec<str>) needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let path = path_join(home, "dismissed.json")
+    let told = std.json.decode<Vec<str>>(read_if_exists(path)?) ?? []
+    if !w.is_empty() && w[0] == "clear" { save(path, "[]")?; ui.tell("${ui.dim("all of them are suggested again")}\n"); return }
+    let list = [b.clone() for b in blueprints() if !told.contains(b.key)]
+    if w.is_empty() || w[0] == "catalog" {
+        for i in 0..list.len() { ui.tell("${i + 1}. ${list[i].title}  ${ui.dim(list[i].description)}\n") }
+        ui.tell("${ui.dim(if list.is_empty() { "nothing left to suggest. /suggestions clear starts over" } else { "/suggestions accept N schedules one, dismiss N hides it" })}\n")
+        return
+    }
+    let n = if w.len() == 2 { std.text.parse_u64(w[1]) ?? 0 } else { 0 }
+    if n == 0 || n > list.len() || (w[0] != "accept" && w[0] != "dismiss") { fail Failed { msg: "use /suggestions, /suggestions accept N, dismiss N or clear" } }
+    if w[0] == "accept" { add_blueprint(ui, home, cwd, list[n - 1], [])? }
+    told.push(list[n - 1].key.clone())
+    save(path, std.json.encode(told))?
+    if w[0] == "dismiss" { ui.tell("${ui.dim("hidden")}\n") }
+}
+
+// ---- groups of tools
+
+/// (name, its tools, whether it's off until asked for, what it's for)
+const TOOLSETS: [(str, str, bool, str); 19] = [
+    ("web", "web_search web_extract", false, "search the web and read pages"),
+    ("files", "read_file write_file patch search_files", false, "read, write and search files"),
+    ("terminal", "terminal process_manage", false, "run commands"),
+    ("code", "execute_code", false, "Python scripts that call tools"),
+    ("browser", "browser", false, "drive a real browser"),
+    ("vision", "vision_analyze", false, "look at pictures"),
+    ("memory", "memory session_search", false, "remember, and find past chats"),
+    ("skills", "skills_list skill_view skill_manage", false, "read and write skills"),
+    ("todo", "todo_list", false, "a task list"),
+    ("clarify", "clarify", false, "ask you questions"),
+    ("delegation", "delegate_task", false, "subagents"),
+    ("cron", "cronjob_manage", false, "scheduled jobs"),
+    ("media", "image_generate text_to_speech", false, "pictures and speech"),
+    ("kanban", "kanban_show kanban_list kanban_create kanban_complete kanban_block kanban_unblock kanban_schedule kanban_request_review kanban_request_changes kanban_heartbeat kanban_comment kanban_link kanban_attach kanban_attach_url kanban_attachments", true, "a board of tasks for several agents"),
+    ("computer_use", "computer_use", true, "see and use the windows on your screen"),
+    ("video", "video_generate video_analyze xai_video_edit xai_video_extend", true, "make videos and look at them"),
+    ("x_search", "x_search", true, "search posts on X, with an xAI key"),
+    ("vault", "browser_vault", true, "fill in saved logins without the model seeing them"),
+    ("discord", "discord discord_admin", true, "read and manage a Discord server, with a bot's token")
+]
+
+pub fn toolset_tools(name: str) -> Vec<str> {
+    for t in TOOLSETS { if t.0 == name { return std.text.split_whitespace(t.1) } }
+    []
+}
+
+pub fn has_toolset(cfg: Config, name: str) -> bool {
+    for t in TOOLSETS { if t.0 == name { return !t.2 || cfg.enabled_tools.any({ x => x == name }) } }
+    false
+}
+
+fn show_toolsets(ui: Ui, home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let c = load_config(home)?
+    for t in TOOLSETS { ui.tell("${if has_toolset(c, t.0) { "on   " } else { ui.dim("off  ") }}${t.0}  ${ui.dim("${t.3}: ${t.1}")}\n") }
+    ui.tell("${ui.dim("/tools on NAME and /tools off NAME take these names or single tools")}\n")
+}
+
+/// Turns a toolset or a single tool on or off in config.json.
+pub fn switch_tool(home: str, name: str, on: bool) needs { std.sys.Fs } fails { Failed } {
+    let group = toolset_tools(name)
+    let names: Vec<str> = if group.is_empty() { [name.clone()] } else { group.clone() }
+    change_config(home) { mut c =>
+        c.disabled_tools = [t.clone() for t in c.disabled_tools if !names.contains(t)]
+        let opt = false
+        for t in TOOLSETS { if t.0 == name && t.2 { opt = true } }
+        if opt {
+            c.enabled_tools = [t.clone() for t in c.enabled_tools if t != name]
+            if on { c.enabled_tools.push(name.clone()) }
+        } else if !on { for n in names { c.disabled_tools.push(n.clone()) } }
+    }?
+}

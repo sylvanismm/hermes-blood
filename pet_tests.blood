@@ -1,0 +1,35 @@
+namespace hermes
+
+fn idle_only(frame: str) -> PetArt { let p = PetArt { cols: 2, rows: 2 }; p.states.insert("idle", [frame.clone()]); p }
+
+test "names of pets are plain folder names" {
+    assert pet_slug(" Boba ") == "boba" && pet_slug("a-b_c.2") == "a-b_c.2"
+    for bad in ["", "..", ".x", "a/b", "a\\b", "c:", "a b"] { assert pet_slug(bad) == "" }
+    assert slug_of("Tiny Cyber Fox!") == "tiny-cyber-fox" && slug_of("é") == "pet" && capital("fOX") == "Fox" && capital("") == ""
+    assert pet_cols(33) == 16 && pet_cols(100) == 24 && pet_cols(300) == 72
+    assert percent_text(33) == "0.33" && percent_text(50) == "0.5" && percent_text(300) == "3" && percent_text(100) == "1"
+}
+
+test "a frame is drawn in half blocks" {
+    let art = idle_only("ff0000......0000ff......")
+    assert art.fits() && art.lines("ff0000......0000ff......")[0] == "\u{1b}[38;2;255;0;0m\u{1b}[48;2;0;0;255m▀$RESET "
+    assert art.lines("......ff0000ff0000......")[0] == "\u{1b}[38;2;255;0;0m▄$RESET\u{1b}[38;2;255;0;0m▀$RESET"
+    assert !idle_only("ff00").fits() && !PetArt {}.fits()
+    assert hex_color("00ff10") == .Some(0xFF10) && hex_color("......") is .None
+}
+
+test "the pet shows what goes on, a beat first" { provide { std.sys.Host } {
+    let l = new_live(Ui { color: true }, false, "", "")
+    assert l.pet_state(5) == "idle"
+    l.busy = true
+    assert l.pet_state(5) == "run"
+    l.pet.musing = true
+    assert l.pet_state(5) == "review"
+    l.asks = "⚠"
+    assert l.pet_state(5) == "waiting"
+    l.pet_beat("wave")
+    assert l.pet_state(l.pet.until - 1) == "wave" && l.pet_state(l.pet.until) == "waiting"
+    l.pet.art = idle_only("ff0000......0000ff......")
+    // A state without pictures of its own borrows the ones at rest.
+    assert l.pet_rows(0, 9).len() == 1 && l.pet_rows(0, 9)[0].starts_with("       \u{1b}") && l.pet_rows(0, 1).is_empty()
+} }

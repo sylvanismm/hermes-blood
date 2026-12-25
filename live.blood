@@ -1,0 +1,901 @@
+/// The part of a chat that is drawn over and over: the line to type in between its two rules, the menu under it, the
+/// status line, and what asks something above it. It stands under everything printed and is wiped before the next print.
+namespace hermes
+
+/// Rows the typed text may take before it scrolls.
+const TYPE_ROWS: u64 = 8
+/// Seconds a question for a yes waits before it counts as a no.
+const ASK_SECONDS: u64 = 300
+const SPIN: str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+/// What an empty line suggests, from the original's.
+const IDEAS: [str; 9] = ["Ask anything, or type / for commands…", "Summarize what's in this folder", "Plan a feature, then build it step by step", "Find and fix a failing test", "Research this topic and write me a brief",
+    "What changed in this repo recently?", "Turn these notes into a to-do list", "Explain this error and how to fix it", "Set a reminder or schedule a recurring task"]
+
+/// What the status line says about the chat.
+pub struct Facts {
+    pub model: str = ""
+    /// Tokens in the window: 0 before the first answer. `rough` when they are partly guessed.
+    pub used: u64 = 0
+    pub most: u64 = 0
+    pub rough: bool = false
+    pub place: str = ""
+    pub title: str = ""
+    pub tasks: u64 = 0
+    pub programs: u64 = 0
+    pub squeezed: u64 = 0
+    pub goal: bool = false
+    pub yolo: bool = false
+    pub shown: bool = true
+}
+
+pub struct Live {
+    /// Whether there's a terminal to draw in and to read keys from. Without it, a wait shows no more than a spinner.
+    pub on: bool = false
+    pub ui: Ui
+    pub cwd: str = ""
+    pub home: str = ""
+    symbol: str = "❯"
+    glyph: str = "☤"
+    /// What is typed, and the byte the cursor stands at.
+    text: str = ""
+    at: u64 = 0
+    /// A backslash at the end has just become a new line. Sent like that, it was a backslash after all.
+    slashed: bool = false
+    /// Messages of before, how many steps back is shown, and what was typed before going back.
+    past: Vec<str> = []
+    back: u64 = 0
+    draft: str = ""
+    menu: Vec<(str, str, str)> = []
+    /// The row of the menu that is picked, from 1, and what follows the part it replaces.
+    pick: u64 = 0
+    tail: str = ""
+    menu_off: bool = false
+    pub more: Vec<(str, str)> = []
+    /// The first half of a character that comes as two keys.
+    high: u32 = 0
+    pub facts: Facts = Facts {}
+    idea: str = ""
+    /// A reply is being made; `doing` says what goes on.
+    pub busy: bool = false
+    pub mode: str = ""
+    pub doing: str = ""
+    /// Times in ns: the start of the chat, of the turn, its length, and when it ended.
+    pub born: u64 = 0
+    turn: u64 = 0
+    took: u64 = 0
+    ended: u64 = 0
+    /// Tokens the model wrote this turn; all it wrote, the ns that took, and the calls.
+    out: u64 = 0
+    wrote: u64 = 0
+    wrote_ns: u64 = 0
+    calls: u64 = 0
+    /// Rows above the line: jobs, or a question.
+    pub above: Vec<str> = []
+    /// What asks: "⚠" for a yes, "?" and "✎" for an answer.
+    asks: str = ""
+    /// The palette is open: what is typed to narrow it, and the entry that is picked, from 0.
+    finding: bool = false
+    find: str = ""
+    found: u64 = 0
+    /// What the model thinks comes next, and how many times in a row that wasn't taken.
+    pub guess: str = ""
+    pub untaken: u64 = 0
+    /// Esc was the last key.
+    escaped: bool = false
+    /// The earlier question that is being edited, from 1, and whether there is any to edit.
+    pub editing: u64 = 0
+    pub has_past: bool = false
+    pub pet: Pet = Pet {}
+    /// The chat in the interface that takes the whole window.
+    pub full: Full = Full {}
+    /// Widths of the rows on screen, down to the one with the cursor. Empty when nothing is drawn.
+    shape: Vec<u64> = []
+    seen: str = ""
+    drawn: u64 = 0
+    /// The blank line that belongs under the last bar printed.
+    pub owed: bool = false
+    /// What was typed while a reply ran: to go into it, and to follow it.
+    pub heard: Vec<str> = []
+    pub later: Vec<str> = []
+    /// The user wants the reply cut off for what they typed, or ended.
+    pub cut: bool = false
+    pub stopped: bool = false
+    /// The rows of the tool that runs, for when it's done: name and detail.
+    pub rows: Vec<(str, str)> = []
+    /// What is printed under them.
+    pub after: str = ""
+}
+
+@derive(Copy)
+pub struct Key { pub vk: u32, pub char: u32, pub ctrl: bool = false, pub alt: bool = false, pub shift: bool = false }
+
+pub enum Act { None, Send { s: str }, Later { s: str }, Back, Leave }
+
+/// Takes the keys pressed since the last look.
+fn keys_now() -> Vec<Key> needs { ConsoleInput, std.sys.Env, std.sys.Process } {
+    let out: Vec<Key> = []
+    let console = ConsoleInput.get_std_handle(-10)
+    while true {
+        let seen = [std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }; 128]
+        let got: u32 = 0
+        if ConsoleInput.peek(console, mut seen, 128, mut got) == 0 || got == 0 { return out }
+        if ConsoleInput.take(console, mut seen, got, mut got) == 0 { return out }
+        for i in 0..got.to_u64() {
+            let e = seen[i]
+            // The mouse wheel, which only the whole-window interface asks for: by its sign it goes up or down.
+            if e.event_type == 2 && e.d3 & 4 != 0 { out.push(Key { vk: if e.d1 >> 31 == 0 { WHEEL_UP } else { WHEEL_DOWN }, char: 0 }); continue }
+            if e.event_type != std.sys.WIN_KEY_EVENT { continue }
+            let (vk, char) = (e.d1 >> 16, e.d2 >> 16)
+            // Alt with a number typed on the keypad sends its character as Alt goes up.
+            if e.d0 == 0 && !(vk == 18 && char != 0) { continue }
+            // Shift, Ctrl, Alt, Caps Lock and the Windows keys do nothing by themselves. Ctrl+C comes as a signal.
+            if char == 0 && (vk >= 16 && vk <= 18 || vk == 20 || vk == 91 || vk == 92) || char == 3 { continue }
+            for _ in 0..std.num.max(e.d1 & 0xffff, 1) { out.push(Key { vk, char, ctrl: e.d3 & 12 != 0, alt: e.d3 & 3 != 0, shift: e.d3 & 16 != 0 }) }
+        }
+    }
+    out
+}
+
+/// Columns and rows of the window.
+fn screen_size() -> (u64, u64) needs { ConsoleInput, std.sys.Env, std.sys.Process } {
+    let info = [0u16; 11]
+    // CONSOLE_SCREEN_BUFFER_INFO: size, cursor, attributes, then the window's left, top, right and bottom.
+    if ConsoleInput.screen(ConsoleInput.get_std_handle(-11), mut info) == 0 && ConsoleInput.screen(ConsoleInput.get_std_handle(-12), mut info) == 0 || info[7] <= info[5] || info[8] < info[6] { return (80, 25) }
+    ((info[7] - info[5]).to_u64() + 1, (info[8] - info[6]).to_u64() + 1)
+}
+
+pub fn new_live(ui: Ui, on: bool, home: str, cwd: str) -> Live needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let l = Live { on, ui, cwd: cwd.clone(), home: home.clone(), born: now, ended: now, past: if on { load_past(home) } else { [] }, idea: IDEAS[now / 1_000_000 % IDEAS.len].clone() }
+    l.dress(ui)
+    l
+}
+
+/// Takes over the colors and signs of a skin.
+pub fn Live.dress(mut l: Live, ui: Ui) {
+    let s = skin_at(ui.skin)
+    l.ui = ui
+    l.symbol = s.symbol
+    l.glyph = s.brand.split(" ")[0].clone()
+}
+
+// ---- typing
+
+/// Lines typed before, oldest first, also in other chats.
+fn past_file(home: str) -> str { path_join(home, "input_history.txt") }
+
+fn load_past(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let lines = (read_if_exists(past_file(home)) ?? "").split("\n")
+    for i in lines.len() - std.num.min(lines.len(), 500)..lines.len() { if !lines[i].is_empty() { out.push(std.json.decode<str>(lines[i]) ?? continue) } }
+    out
+}
+
+/// shortcut: written anew each time and cut to 500 lines, so two chats at once keep only the last one's; append if that matters.
+fn Live.keep_past(mut l: Live, s: str) needs { std.sys.Fs } {
+    if s.is_empty() || !l.past.is_empty() && l.past[l.past.len() - 1] == s { return }
+    l.past.push(s.clone())
+    if l.past.len() > 500 { let _ = l.past.try_remove(0) }
+    save(past_file(l.home), "${std.text.join([std.json.encode(p) for p in l.past], "\n")}\n") ?? ()
+}
+
+fn Live.changed(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
+    l.pick = 0
+    l.menu_off = false
+    l.slashed = false
+    l.find_menu()
+}
+
+fn Live.find_menu(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
+    if l.menu_off || !l.asks.is_empty() { l.menu = []; return }
+    let head = l.text[0..l.at].clone()
+    l.tail = l.text[l.at..].clone()
+    l.menu = menu_for(head, l.more)
+    if l.menu.is_empty() { l.menu = menu_files(head, l.cwd) }
+}
+
+fn Live.put(mut l: Live, s: str) needs { std.sys.Env, std.sys.Fs } {
+    l.text = "${l.text[0..l.at]}$s${l.text[l.at..]}"
+    l.at += s.len()
+    l.back = 0
+    l.changed()
+}
+
+fn Live.set(mut l: Live, s: str) needs { std.sys.Env, std.sys.Fs } {
+    l.text = s.clone()
+    l.at = s.len()
+    l.changed()
+}
+
+fn Live.cut_out(mut l: Live, from: u64, to: u64) needs { std.sys.Env, std.sys.Fs } {
+    l.text = "${l.text[0..from]}${l.text[to..]}"
+    l.at = from
+    l.changed()
+}
+
+/// The place one character to the left or right.
+fn before(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+fn after(s: str, at: u64) -> u64 { if at >= s.len() { s.len() } else { at + std.text.decode_char(s, at).len } }
+
+fn word_left(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && " \n".contains(s[before(s, i)..i]) { i = before(s, i) }
+    while i > 0 && !" \n".contains(s[before(s, i)..i]) { i = before(s, i) }
+    i
+}
+
+fn word_right(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && " \n".contains(s[i..after(s, i)]) { i = after(s, i) }
+    while i < s.len() && !" \n".contains(s[i..after(s, i)]) { i = after(s, i) }
+    i
+}
+
+fn line_start(s: str, at: u64) -> u64 { let n = std.text.rfind(s[0..at], "\n") ?? s.len(); if n == s.len() { 0 } else { n + 1 } }
+fn line_end(s: str, at: u64) -> u64 { std.text.find_from(s, "\n", at) ?? s.len() }
+
+/// Puts the picked row of the menu into the line, as it would be sent.
+fn Live.take_pick(mut l: Live, n: u64) {
+    l.pick = n
+    let s = l.menu[n - 1].0.clone()
+    l.at = s.len()
+    l.text = "$s${l.tail}"
+}
+
+/// Steps through the messages of before. `older` goes back.
+fn Live.recall(mut l: Live, older: bool) needs { std.sys.Env, std.sys.Fs } {
+    if older && l.back >= l.past.len() || !older && l.back == 0 { return }
+    if l.back == 0 { l.draft = l.text.clone() }
+    let n = if older { l.back + 1 } else { l.back - 1 }
+    let s = if n == 0 { l.draft.clone() } else { l.past[l.past.len() - n].clone() }
+    l.set(s)
+    l.back = n
+    // The arrows go on through the messages, not into a menu.
+    l.menu_off = true
+    l.menu = []
+}
+
+/// Whether a guess at the next message stands in the empty line.
+fn Live.offers(l: Live) -> bool { !l.guess.is_empty() && l.text.is_empty() && !l.busy && l.asks.is_empty() }
+
+fn Live.take_guess(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
+    let s = std.mem.replace(mut l.guess, "")
+    l.untaken = 0
+    l.set(s)
+}
+
+/// Takes one key. `follows`: more text comes right behind it, which no one types that fast, so it's part of a paste.
+pub fn Live.press(mut l: Live, k: Key, follows: bool) -> Act needs { std.sys.Env, std.sys.Fs } {
+    // AltGr shows as Ctrl and Alt together, with the character it makes.
+    let ctrl = k.ctrl && !k.alt
+    if l.full.on && l.full_key(k) { return .None }
+    if l.finding { l.palette_key(k); return .None }
+    let escaped = std.mem.replace(mut l.escaped, k.vk == 27)
+    let end = l.text.len()
+    if k.vk == 13 || k.char == 10 || k.char == 13 {
+        if follows || k.char == 10 || k.shift || k.alt || k.ctrl { l.put("\n"); return .None }
+        if l.slashed { l.text = "${l.text[0..end - 1]}\\" } else if l.text.ends_with("\\") && l.at == end && !l.text.trim().starts_with("/") {
+            l.text = "${l.text[0..end - 1]}\n"
+            l.changed()
+            l.slashed = true
+            return .None
+        }
+        let s = join_lines(l.text.split("\n"))
+        l.keep_past(s)
+        l.back = 0
+        l.full.up = 0
+        l.set("")
+        return .Send { s }
+    }
+    match k.vk {
+        8 => { let from = if ctrl || k.alt { word_left(l.text, l.at) } else { before(l.text, l.at) }; let to = l.at; l.cut_out(from, to); return .None }
+        46 => { let (from, to) = (l.at, if ctrl { word_right(l.text, l.at) } else { after(l.text, l.at) }); l.cut_out(from, to); return .None }
+        9 => {
+            if follows { l.put("    "); return .None }
+            if l.offers() { l.take_guess(); return .None }
+            if !l.menu.is_empty() { l.take_pick(std.num.max(l.pick, 1)); l.changed(); return .None }
+            let s = l.text.trim()
+            if l.busy && !s.is_empty() && !s.starts_with("/") && !s.starts_with("!") { l.keep_past(s); l.set(""); return .Later { s } }
+            return .None
+        }
+        27 => {
+            l.menu_off = true
+            l.menu = []
+            l.pick = 0
+            l.guess = ""
+            if !escaped || !l.asks.is_empty() { return .None }
+            l.escaped = false
+            if l.text.is_empty() { return if l.busy { .None } else { .Back } }
+            // Twice drops what is typed; the arrow up brings it back.
+            let s = join_lines(l.text.split("\n"))
+            l.keep_past(s)
+            l.set("")
+            return if l.editing > 0 { .Back } else { .None }
+        }
+        37 => { l.at = if ctrl { word_left(l.text, l.at) } else { before(l.text, l.at) }; l.changed(); return .None }
+        39 => {
+            if l.offers() { l.take_guess(); return .None }
+            if l.at == end { let g = ghost_for(l.text, l.past, l.more); if !g.is_empty() { l.put(g) } } else { l.at = if ctrl { word_right(l.text, l.at) } else { after(l.text, l.at) }; l.changed() }
+            return .None
+        }
+        36 => { l.at = line_start(l.text, l.at); l.changed(); return .None }
+        35 => { l.at = line_end(l.text, l.at); l.changed(); return .None }
+        38 | 40 => {
+            let up = k.vk == 38
+            let n = l.menu.len()
+            if n > 0 { let to = if up { if l.pick <= 1 { n } else { l.pick - 1 } } else if l.pick >= n { 1 } else { l.pick + 1 }; l.take_pick(to); return .None }
+            let (from, to) = (line_start(l.text, l.at), line_end(l.text, l.at))
+            if up && from == 0 || !up && to == end { l.recall(up); return .None }
+            // The same place in the line above or below.
+            let col = l.at - from
+            let start = if up { line_start(l.text, from - 1) } else { to + 1 }
+            l.at = l.text.floor_char_boundary(std.num.min(start + col, line_end(l.text, start)))
+            return .None
+        }
+        _ => {}
+    }
+    if ctrl && k.char < 32 {
+        match k.char {
+            1 => { l.at = line_start(l.text, l.at); l.changed() }
+            5 => { l.at = line_end(l.text, l.at); l.changed() }
+            21 => { let (from, to) = (line_start(l.text, l.at), l.at); l.cut_out(from, to) }
+            11 => { let (from, to) = (l.at, line_end(l.text, l.at)); l.cut_out(from, to) }
+            23 => { let (from, to) = (word_left(l.text, l.at), l.at); l.cut_out(from, to) }
+            // The next message in an editor, begun with what is typed.
+            7 => { let s = "/prompt ${l.text}".trim(); l.set(""); return .Send { s } }
+            12 => l.seen = ""
+            16 => l.open_palette()
+            4 | 26 => if l.text.is_empty() { return .Leave }
+            _ => {}
+        }
+        return .None
+    }
+    // Alt+V asks about the picture in the clipboard.
+    if k.alt && !k.ctrl { if k.vk == 86 { let s = "/paste ${l.text}".trim(); l.set(""); return .Send { s } }; return .None }
+    if k.char >= 0xD800 && k.char < 0xDC00 { l.high = k.char; return .None }
+    let c = if k.char >= 0xDC00 && k.char < 0xE000 { if l.high == 0 { return .None }; 0x10000 + ((l.high - 0xD800) << 10) + (k.char - 0xDC00) } else { k.char }
+    l.high = 0
+    if c < 32 || is_hidden_char(c) { return .None }
+    let s = ""
+    let _ = s.push_scalar(c)
+    l.put(s)
+    .None
+}
+
+/// Takes the keys there are and does what they say.
+fn Live.listen(mut l: Live) -> Vec<Act> needs { std.sys.Fs, std.sys.Clock, ConsoleInput, std.sys.Env, std.sys.Process } {
+    let out: Vec<Act> = []
+    let keys = keys_now()
+    let i: u64 = 0
+    while i < keys.len() {
+        // A paste may pause between two lines.
+        if keys[i].char == 13 && i + 1 == keys.len() {
+            for _ in 0..PASTE_GAP_MS / 10 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                for k in keys_now() { keys.push(k) }
+                if i + 1 < keys.len() { break }
+            }
+        }
+        let follows = i + 1 < keys.len() && keys[i + 1].char != 0
+        match l.press(keys[i], follows) { .None => {}, act => out.push(act) }
+        i += 1
+    }
+    out
+}
+
+/// The text in rows of `width` columns, the first of which starts at column `lead`, and the row and column of byte `at`.
+pub fn lay_out(text: str, at: u64, lead: u64, width: u64) -> (Vec<str>, u64, u64) {
+    let rows: Vec<str> = []
+    let row: str = ""
+    let col = lead
+    let (r, c) = (0u64, lead)
+    let i: u64 = 0
+    for ch in text.chars() {
+        if i == at { r = rows.len(); c = col }
+        i = after(text, i)
+        if ch == '\n' { rows.push(row.clone()); row = ""; col = 0; continue }
+        let w = std.text.char_width(ch)
+        if col + w > width { rows.push(row.clone()); row = ""; col = 0; if after(text, at) == i { r = rows.len(); c = 0 } }
+        let _ = row.push_scalar(ch)
+        col += w
+    }
+    if at >= text.len() {
+        // Behind a full row, the cursor stands on the next one.
+        if col >= width { rows.push(row.clone()); row = ""; col = 0 }
+        r = rows.len()
+        c = col
+    }
+    rows.push(row)
+    (rows, r, c)
+}
+
+// ---- drawing
+
+/// Seconds as `45s`, `3m`, `1h 5m`.
+pub fn short_time(s: u64) -> str {
+    if s < 60 { return "${s}s" }
+    let m = (s + 30) / 60
+    if m < 60 { return "${m}m" }
+    if s < 86400 { return if s / 60 % 60 == 0 { "${s / 3600}h" } else { "${s / 3600}h ${s / 60 % 60}m" } }
+    "${s / 86400}.${s % 86400 / 8640}d"
+}
+
+/// The same with its seconds, so it counts evenly: `1m 59s`, `2m`.
+fn full_time(s: u64) -> str {
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return if s % 60 == 0 { "${s / 60}m" } else { "${s / 60}m ${s % 60}s" } }
+    "${s / 3600}h ${s / 60 % 60}m ${s % 60}s"
+}
+
+/// 9050 as 9.05K, 128000 as 128K.
+pub fn short_tokens(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (unit, div) = if n >= 1_000_000_000 { ("B", 1_000_000_000u64) } else if n >= 1_000_000 { ("M", 1_000_000u64) } else { ("K", 1000u64) }
+    let hundredths = (n * 100 + div / 2) / div
+    let text = if hundredths < 1000 { "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}" } else if hundredths < 10000 { "${(hundredths + 5) / 100}.${(hundredths + 5) / 10 % 10}" } else { "${(hundredths + 50) / 100}" }
+    if text.contains(".") { while text.ends_with("0") { text = text[0..text.len() - 1].clone() }; text = text.trim_matches(".") }
+    "$text$unit"
+}
+
+/// A face and a word for a model that thinks.
+fn thinking(ui: Ui, now: u64) -> str {
+    let s = skin_at(ui.skin)
+    "${s.faces[now / 7_000_000 % s.faces.len()]} ${s.verbs[now / 1_000_000 % s.verbs.len()]}..."
+}
+
+/// What goes on, for the rule above the line: `⠹ ◉_◉ pondering... · 2s · ↓ 50 tok`.
+fn Live.activity(l: Live, now: u64) -> str {
+    let ui = l.ui
+    let frame = [x for x in SPIN.chars()][now / 100_000_000 % 10]
+    let sign: str = ""
+    let _ = sign.push_scalar(frame)
+    let what = if l.doing.is_empty() { "Working…" } else { l.doing.clone() }
+    let notes = " · ${short_time((now - l.turn) / 1_000_000_000)}${if l.out > 0 { " · ↓ ${short_tokens(l.out)} tok" } else { "" }}"
+    let room = std.num.max(l.ui.width, 30) - 12 - std.num.min(std.text.str_width(notes), 16)
+    "${ui.strong(ACCENT, sign)} ${if std.text.str_width(what) > room { fit(what, room) } else { what }}${ui.ink(BAR_DIM, notes)}"
+}
+
+fn Live.top_rule(l: Live, now: u64, w: u64) -> str {
+    let ui = l.ui
+    let left = if l.busy { "${ui.ink(RULE, "── ")}${l.activity(now)} " } else { "" }
+    let used = seen_width(left)
+    let title = clean(one_line(l.facts.title, 200))
+    if std.text.str_width(title) > 48 { title = fit(title, 48) }
+    let right = if title.is_empty() { "" } else { " ${ui.ink(LABEL, title)}${ui.ink(RULE, " ─")}" }
+    if used + seen_width(right) >= w { right = "" }
+    if used >= w { return cut_row(left, w) }
+    "$left${ui.ink(RULE, "─".repeat(w - used - seen_width(right)))}$right"
+}
+
+/// Cuts a row with colors in it to `width` columns.
+fn cut_row(s: str, width: u64) -> str {
+    if seen_width(s) <= width { return s.clone() }
+    let out: str = ""
+    let (used, code) = (0u64, false)
+    for c in s.chars() {
+        if c == 27 { code = true } else if code { if c == 'm' { code = false } } else {
+            let w = std.text.char_width(c)
+            if used + w >= width { out.push("$RESET…"); break }
+            used += w
+        }
+        let _ = out.push_scalar(c)
+    }
+    out
+}
+
+fn Ui.gauge(u: Ui, color: u64, strong: bool, s: str) -> str { if strong { u.strong(color, s) } else { u.ink(color, s) } }
+
+/// Under the line: the model, how full its window is, times, the folder, and the keys that do something now.
+fn Live.status(l: Live, now: u64, w: u64) -> str {
+    let ui = l.ui
+    let f = l.facts
+    let parts: Vec<str> = ["${ui.ink(BAR_TEXT, " ${l.glyph} ")}${ui.strong(BAR_STRONG, clean(f.model))}"]
+    let age = ui.ink(BAR_DIM, short_time((now - l.born) / 1_000_000_000))
+    let wide = w >= 76
+    if w < 52 { parts.push(age.clone()) } else {
+        let known = f.used > 0 && f.most > 0
+        let percent = std.num.min(f.used * 100 / std.num.max(f.most, 1), 100)
+        let mark = if f.rough { "~" } else { "" }
+        let color = if !known { BAR_DIM } else if percent >= 95 { BAR_CRITICAL } else if percent > 80 { BAR_BAD } else if percent >= 50 { BAR_WARN } else { BAR_GOOD }
+        let label = if known { "$mark$percent%" } else { "--" }
+        if wide {
+            parts.push(ui.ink(BAR_DIM, if known { "$mark${short_tokens(f.used)}/${short_tokens(f.most)}" } else { "ctx --" }))
+            let full = if known { (percent + 5) / 10 } else { 0 }
+            parts.push("${ui.gauge(color, known, "[${"█".repeat(full)}${"░".repeat(10 - full)}]")} ${ui.gauge(color, known, label)}")
+            if l.calls > 0 {
+                let ms = l.wrote_ns / l.calls / 1_000_000
+                parts.push(ui.ink(BAR_DIM, "◷ ${(ms + 50) / 1000}.${(ms + 50) / 100 % 10}s"))
+                if l.wrote > 0 { parts.push(ui.ink(BAR_DIM, "↑ ${l.wrote * 1_000_000_000 / std.num.max(l.wrote_ns, 1)} t/s")) }
+            }
+        } else { parts.push(ui.gauge(color, known, label)) }
+        if f.squeezed > 0 { parts.push(ui.ink(BAR_DIM, "🗜️ ${f.squeezed}")) }
+        if f.tasks > 0 { parts.push(ui.strong(BAR_STRONG, "▶ ${f.tasks}")) }
+        if f.programs > 0 { parts.push(ui.strong(BAR_STRONG, "⚙ ${f.programs}")) }
+    }
+    if f.goal { parts.push(ui.strong(BAR_STRONG, "⊙ goal")) }
+    if w >= 52 { parts.push(age) }
+    if wide {
+        parts.push(ui.ink(BAR_DIM, if l.busy { "⏱ ${full_time((now - l.turn) / 1_000_000_000)}" } else { "⏲ ${full_time(l.took / 1_000_000_000)}" }))
+        if !l.busy && l.took > 0 { parts.push(ui.ink(BAR_DIM, "✓ ${short_time((now - l.ended) / 1_000_000_000)}")) }
+    }
+    if f.yolo { parts.push(ui.paint("$BOLD${color_code(0xFF4444, 38)}", "⚠ YOLO")) }
+    let left = std.text.join(parts, ui.ink(BAR_DIM, " · "))
+    let hints: Vec<str> = []
+    let keys: Vec<(str, str)> = if !wide || !l.asks.is_empty() { [] } else if l.busy {
+        let enter = if l.mode == "steer" || l.mode == "queue" { l.mode.clone() } else { "interrupt" }
+        if enter == "queue" { [("enter", enter), ("ctrl+c", "stop")] } else { [("enter", enter), ("tab", "queue"), ("ctrl+c", "stop")] }
+    } else { [("/", "commands"), ("@", "files"), ("!", "shell")] }
+    for (k, what) in keys { hints.push("${ui.strong(BAR_STRONG, k)}${ui.ink(BAR_DIM, " $what")}") }
+    let right = std.text.join(hints, ui.ink(BAR_DIM, " · "))
+    let (a, b) = (seen_width(left), seen_width(right))
+    let room = if w > a + b + 6 { w - a - b - 6 } else { 0 }
+    if room >= 12 {
+        // The folder takes what the hints leave, cut on its left.
+        let place = clean(f.place)
+        while std.text.str_width(place) > room { place = "…${place[after(place, if place.starts_with("…") { "…".len() } else { 0 })..]}" }
+        left.push("${ui.ink(BAR_DIM, " · ")}${ui.ink(BAR_DIM, place)}")
+        a = seen_width(left)
+    }
+    if right.is_empty() || a + b + 2 > w { return cut_row(left, w) }
+    "$left${" ".repeat(w - a - b - 1)}$right "
+}
+
+/// The sign before the typed text, and what stands there while it's empty.
+fn Live.sign(l: Live) -> (str, str) {
+    if !l.asks.is_empty() { return ("${l.asks} ${l.symbol} ", if l.asks == "⚠" { "" } else if l.asks == "✎" { "type your answer here and press Enter" } else { "type 1/2/3, or use ↑/↓ then Enter" }) }
+    if l.busy { return ("${l.glyph} ${l.symbol} ", if l.mode == "queue" { "type to queue a message for after this turn" } else { "type to ${if l.mode == "steer" { "steer" } else { "redirect" }} this turn · Tab queues it for after" }) }
+    // The key behind it matters more than the end of it.
+    let room = std.num.max(l.ui.width, 30) - 10
+    ("${l.symbol} ", if l.guess.is_empty() { l.idea.clone() } else { "${if std.text.str_width(l.guess) > room { fit(l.guess, room) } else { l.guess }}  Tab" })
+}
+
+/// All rows, and the row and column of the cursor.
+fn Live.frame(l: Live, now: u64, high: u64) -> (Vec<str>, u64, u64) {
+    let ui = l.ui
+    let w = std.num.max(ui.width, 12) - 1
+    if !l.on { return ([cut_row("  ${l.activity(now)}", w)], 0, w) }
+    let (sign, hint) = l.sign()
+    let lead = std.text.str_width(sign)
+    let (lines, r, c) = lay_out(l.text, l.at, lead, w)
+    let from = if r + 1 > TYPE_ROWS { r + 1 - TYPE_ROWS } else { 0 }
+    let to = std.num.min(lines.len(), from + TYPE_ROWS)
+    let foot = if l.facts.shown { 1u64 } else { 0u64 }
+    let menu = menu_rows(ui, l.menu, l.pick, std.num.min(w, 118))
+    // What doesn't fit the window goes, the menu first: nothing scrolled out of it could be drawn over.
+    let fixed = 3 + to - from + foot
+    let room = if high > fixed { high - fixed } else { 0 }
+    if menu.len() > room { menu = [menu[i].clone() for i in 0..room] }
+    room -= menu.len()
+    let above = if l.finding { l.palette_rows(w, room) } else { l.above.clone() }
+    let note = if l.finding || !l.asks.is_empty() { "" } else if l.editing > 0 { "  ↺ Editing prompt ${l.editing} — Enter rewinds here and sends · Esc Esc cancels" } else if l.escaped && l.has_past && !l.busy && l.text.is_empty() { "  esc again to edit previous message" } else { "" }
+    if !note.is_empty() { above.push(ui.paint("$ITALIC${color_code(ui.hue(BANNER_DIM), 38)}", note)) }
+    let skip = above.len() - std.num.min(above.len(), room)
+    let out = [cut_row(above[i], w) for i in skip..above.len()]
+    let pet = if l.finding { [] } else { l.pet_rows(now, w) }
+    // In a low window it hides.
+    if out.len() + pet.len() <= room { for r in pet { out.push(r.clone()) } }
+    out.push(l.top_rule(now, w))
+    let row = out.len() + r - from
+    for i in from..to {
+        let head = if i > 0 { "" } else if l.busy || !l.asks.is_empty() { ui.paint("$ITALIC${color_code(ui.hue(BANNER_DIM), 38)}", sign) } else { ui.ink(PROMPT_INK, sign) }
+        let rest = if i > 0 || !l.text.is_empty() { "" } else { ui.paint("$ITALIC${color_code(ui.hue(BANNER_DIM), 38)}", fit(hint, std.num.min(std.text.str_width(hint), w - lead)).trim_end()) }
+        if i + 1 == lines.len() && l.at == l.text.len() && l.asks.is_empty() && l.pick == 0 {
+            let g = ghost_for(l.text, l.past, l.more)
+            rest.push(ui.paint(color_code(0x666666, 38), fit(g, std.num.min(std.text.str_width(g), w - std.num.min(c, w))).trim_end()))
+        }
+        out.push("$head${lines[i]}$rest")
+    }
+    out.push(ui.ink(RULE, "─".repeat(w)))
+    for m in menu { out.push(m.clone()) }
+    if foot > 0 { out.push(l.status(now, w)) }
+    (out, row, c)
+}
+
+/// From the cursor back to the start of the first row drawn. A window made narrower has broken the rows since.
+fn Live.go_up(l: Live) -> str {
+    let up: u64 = 0
+    for i in 0..l.shape.len() { up += if i + 1 == l.shape.len() { l.shape[i] / std.num.max(l.ui.width, 1) } else { std.num.max((l.shape[i] + l.ui.width - 1) / std.num.max(l.ui.width, 1), 1) } }
+    if up == 0 { "\r" } else { "\r\u{1b}[${up}A" }
+}
+
+/// Draws what has changed, all in one piece so it doesn't flicker.
+pub fn Live.draw(mut l: Live) needs { std.sys.Stdio, std.sys.Clock, ConsoleInput, std.sys.Env, std.sys.Process } {
+    if l.full.on { l.draw_full(); return }
+    let (w, h) = screen_size()
+    l.ui.width = w
+    let now = std.sys.Clock.now()
+    l.drawn = now
+    let (rows, row, col) = l.frame(now, h)
+    let view = "${std.text.join(rows, "\u{1b}[K\n")}\u{1b}[K\u{1b}[J\r${if rows.len() > row + 1 { "\u{1b}[${rows.len() - row - 1}A" } else { "" }}${if col > 0 { "\u{1b}[${col}C" } else { "" }}"
+    if view == l.seen && !l.shape.is_empty() { return }
+    say("\u{1b}[?2026h\u{1b}[?25l${if l.shape.is_empty() { "" } else { l.go_up() }}$view${if l.on { "\u{1b}[?25h" } else { "" }}\u{1b}[?2026l")
+    l.shape = [seen_width(rows[i]) for i in 0..row]
+    l.shape.push(col)
+    l.seen = view
+}
+
+/// Takes it all off the screen, so something can be printed.
+pub fn Live.wipe(mut l: Live) needs { std.sys.Stdio } {
+    if l.shape.is_empty() { return }
+    say("${l.go_up()}\u{1b}[J${if l.on { "" } else { "\u{1b}[?25h" }}")
+    l.shape = []
+    l.seen = ""
+}
+
+/// Prints above it. `s` ends its lines.
+pub fn Live.tell(mut l: Live, s: str) needs { std.sys.Stdio } { l.wipe(); l.pay(); say(s) }
+
+/// The blank line owed under the last bar.
+pub fn Live.pay(mut l: Live) needs { std.sys.Stdio } { if l.owed { l.owed = false; if !l.full.on { say("\n") } } }
+
+// ---- while a reply is made
+
+pub fn Live.begin(mut l: Live) needs { std.sys.Clock } {
+    l.turn = std.sys.Clock.now()
+    l.busy = true
+    l.out = 0
+    l.doing = ""
+    l.cut = false
+    l.stopped = false
+    l.pet.sad = false
+    l.pet.musing = false
+}
+
+pub fn Live.finish(mut l: Live) needs { std.sys.Clock, std.sys.Stdio } {
+    l.wipe()
+    let now = std.sys.Clock.now()
+    l.busy = false
+    l.took = now - l.turn
+    l.ended = now
+    l.idea = IDEAS[now / 1_000_000 % IDEAS.len].clone()
+}
+
+/// The model is asked: a face for the wait.
+pub fn Live.think(mut l: Live) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !l.busy { l.turn = now }
+    l.doing = thinking(l.ui, now)
+}
+
+/// Counts what a call of the model wrote, and how long that took.
+pub fn Live.count(mut l: Live, tokens: u64, ns: u64) { l.out += tokens; l.wrote += tokens; l.wrote_ns += ns; l.calls += 1 }
+
+fn preview(s: str) -> str { let t = clean(one_line(s, 400)); if std.text.str_width(t) > 80 { "${fit(t, 80).trim_end().trim_matches("…")}..." } else { t } }
+
+/// A line typed while a reply runs: into it, in place of what goes on, or for after it.
+fn Live.hear(mut l: Live, s: str, queue: bool) needs { std.sys.Stdio } {
+    if s.is_empty() { return }
+    // Outside a turn there's nothing to steer.
+    let queue = queue || !l.busy
+    let to_queue = s.starts_with("/queue ") && !["list", "clear"].any({ w => s[7..].trim() == w }) && !s[7..].trim().starts_with("rm ")
+    if s == "/stop" { l.stopped = true; return }
+    if to_queue || queue || l.mode == "queue" && !s.starts_with("/steer ") || s.starts_with("/") && !s.starts_with("/steer ") || s.starts_with("!") {
+        let text = if to_queue { s[7..].trim() } else { s.clone() }
+        l.later.push(text.clone())
+        if !l.full.on { l.tell("  Queued for the next turn: ${preview(text)}\n") }
+        return
+    }
+    let steer = l.mode == "steer" || s.starts_with("/steer ")
+    let text = if s.starts_with("/steer ") { s[7..].trim() } else { s.clone() }
+    l.heard.push(text.clone())
+    if !steer { l.cut = true }
+    l.tell("  ${l.ui.red(if steer { "⏩ Steered: '${preview(text)}'" } else { "↪ Redirected current turn: '${preview(text)}'" })}\n")
+}
+
+/// Ctrl+C while something is typed takes that back. True when nothing was.
+pub fn Live.take_back(mut l: Live) -> bool needs { std.sys.Env, std.sys.Fs } { if !l.full.page.is_empty() { l.full.page = []; return false }; if l.finding { let s = l.draft.clone(); l.close_palette(s); return false }; if l.text.is_empty() { return true }; l.set(""); false }
+
+/// Every moment of a wait: takes the keys and draws. True when what goes on should end.
+pub fn Live.tick(mut l: Live, watch: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process } {
+    if !l.ui.color { return false }
+    if l.on {
+        // Ctrl+C takes back what is typed before it stops anything.
+        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { if l.take_back() { l.stopped = true } }
+        for act in l.listen() {
+            match act {
+                .Send { s } => l.hear(s, false)
+                .Later { s } => l.hear(s, true)
+                _ => {}
+            }
+        }
+    }
+    // Something quick needs no spinner.
+    let now = std.sys.Clock.now()
+    if now - l.drawn > 40_000_000 && (l.on || now - l.turn > 300_000_000) { l.draw() }
+    l.stopped || l.cut
+}
+
+// ---- questions
+
+/// A box with rows of (color code, text), as wide as its longest row allows.
+fn panel_rows(ui: Ui, title: str, rows: Vec<(str, str)>, inner: u64) -> Vec<str> {
+    let out: Vec<str> = [if title.is_empty() { ui.ink(PANEL_EDGE, "╭${"─".repeat(inner)}╮") } else { "${ui.ink(PANEL_EDGE, "╭─ ")}${ui.strong(BAR_STRONG, title)}${ui.ink(PANEL_EDGE, " ${"─".repeat(inner - 3 - std.text.str_width(title))}╮")}" }]
+    // The last edge goes to its column by itself: a sign may be wider than it says.
+    for (code, text) in rows { out.push("${ui.ink(PANEL_EDGE, "│")} ${ui.paint(code, fit(text, inner - 2))} \u{1b}[${inner + 2}G${ui.ink(PANEL_EDGE, "│")}") }
+    out.push(ui.ink(PANEL_EDGE, "╰${"─".repeat(inner)}╯"))
+    out
+}
+
+/// How wide a box is between its edges for texts of up to `longest` columns.
+fn panel_width(longest: u64, width: u64) -> u64 { std.num.min(std.num.min(std.num.max(longest + 4, 44), 74), std.num.max(24, std.num.max(width, 6) - 6)) + 2 }
+
+/// `text` in rows of at most `width` columns, the later ones of a line behind `lead`; what has no space to break at is cut.
+pub fn card_rows(text: str, width: u64, lead: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.replace("\t", "    ").split("\n") {
+        let rest = line.clone()
+        let head: str = ""
+        while std.text.str_width(head) + std.text.str_width(rest) > width {
+            let (cut, space, used, i) = (0u64, 0u64, std.text.str_width(head), 0u64)
+            for c in rest.chars() {
+                used += std.text.char_width(c)
+                if used > width { if c == ' ' { space = i }; break }
+                if c == ' ' && !rest[0..i].trim().is_empty() { space = i }
+                i = after(rest, i)
+                cut = i
+            }
+            if cut == 0 { cut = after(rest, 0) }
+            let at = if space > 0 { space } else { cut }
+            out.push("$head${rest[0..at]}")
+            rest = if space > 0 { rest[at + 1..].clone() } else { rest[at..].clone() }
+            head = lead.clone()
+        }
+        out.push("$head$rest")
+    }
+    out
+}
+
+/// Asks for a yes with a box above the line: `what` in full, then the choices as (letter, words). The number of the
+/// one taken, or none after Ctrl+C. `about` explains the longer ones.
+pub fn Live.approve(mut l: Live, what: str, about: str, choices: Vec<(u32, str)>, watch: std.sys.SignalWatcher) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process } {
+    let start = std.sys.Clock.now()
+    let last = choices.len() - 1
+    let (at, told) = (0u64, false)
+    l.asks = "⚠"
+    l.menu = []
+    defer { l.above = []; l.asks = "" }
+    while true {
+        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { l.wipe(); return .None }
+        let keys = keys_now()
+        if !keys.is_empty() { std.sys.Clock.sleep(std.time.millis(15)); for k in keys_now() { keys.push(k) } }
+        // A paste is no answer, nor is an Enter that was meant for something else as the box came up.
+        if keys.len() > 2 && keys.any({ k => k.char != 0 }) || std.sys.Clock.now() - start < 400_000_000 { keys = [] }
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if l.full.on && l.full_key(k) { continue }
+            if k.vk == 38 { at = if at == 0 { 0 } else { at - 1 } } else if k.vk == 40 { at = std.num.min(at + 1, last) } else if k.vk == 13 { l.wipe(); return .Some(at) } else if k.vk == 27 { l.wipe(); return .Some(last) }
+            for n in 0..choices.len() { if k.char != 0 && (k.char == choices[n].0 || k.char == '1' + n.to_u32()) { l.wipe(); return .Some(n) } }
+            // A letter that's no choice here, such as an "a" out of habit: an Enter after it mustn't be a yes.
+            if k.char >= 32 { at = last }
+        }
+        let gone = (std.sys.Clock.now() - start) / 1_000_000_000
+        if gone >= ASK_SECONDS { l.wipe(); return .Some(last) }
+        if l.full.on {
+            let (w, h) = screen_size()
+            let (rows, long) = l.full_ask(what, about, [c.1.clone() for c in choices], at, std.num.max(w, 24) - 2, h)
+            if long && !told { l.tell("\n$what\n"); told = true }
+            l.above = rows
+            l.draw()
+            std.sys.Clock.sleep(std.time.millis(30))
+            continue
+        }
+        let (w, h) = screen_size()
+        l.ui.width = w
+        let ui = l.ui
+        let (quiet, picked) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(BAR_STRONG), 38)}")
+        let longest: u64 = 0
+        for r in card_rows("$what\n$about\n${std.text.join([c.1.clone() for c in choices], "\n")}", 60, "    ") { longest = std.num.max(longest, std.text.str_width(r)) }
+        let inner = panel_width(longest, w)
+        let body = card_rows(what, inner - 2, "")
+        let notes = card_rows(about, inner - 2, "")
+        // The box's edges and blanks, the hint and the line itself take 15 rows.
+        let used = 15 + choices.len() + notes.len()
+        let room = if h > used { h - used } else { 1 }
+        if body.len() > room || h <= used {
+            // All of it has to be seen before a yes, so it's printed above once.
+            if !told { l.tell("\n${ui.dim("$what\n$about".trim_end())}\n") }
+            told = true
+            // The choices matter more than the notes, which are printed above now too.
+            if h <= used { notes = [] }
+            body = [if i + 1 == room { "… all of it is printed above" } else { body[i].clone() } for i in 0..std.num.min(room, body.len())]
+        }
+        let rows: Vec<(str, str)> = [("$BOLD${color_code(ui.hue(WARN), 38)}", "⚠️  Dangerous Command"), ("", "")]
+        for b in body { rows.push(("$ITALIC$quiet", b.clone())) }
+        rows.push(("", ""))
+        for n in 0..choices.len() { for r in card_rows("${if n == at { "❯" } else { " " }} ${n + 1}. ${choices[n].1}", inner - 2, "    ") { rows.push((if n == at { picked.clone() } else { quiet.clone() }, r.clone())) } }
+        if !notes.is_empty() && !about.is_empty() { rows.push(("", "")); for r in notes { rows.push(("$BOLD${color_code(ui.hue(BANNER_TEXT), 38)}", r.clone())) } }
+        l.above = panel_rows(ui, "", rows, inner)
+        l.above.push("")
+        l.above.push("${ui.paint("$ITALIC$quiet", "  ↑/↓ to select, Enter to confirm")}${ui.ink(PANEL_EDGE, "  (${ASK_SECONDS - gone}s)")}")
+        l.draw()
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    .None
+}
+
+/// Asks the model's questions in a box. An answer for each, or none after Ctrl+C. Empty answers were skipped.
+pub fn Live.question(mut l: Live, list: Vec<Question>, watch: std.sys.SignalWatcher) -> Option<Vec<str>>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process } {
+    let answers: Vec<Option<str>> = [Option<str>.None for _ in list]
+    let (at, pick, typing) = (0u64, 0u64, list[0].choices.is_empty())
+    let marked: Vec<u64> = []
+    let draft = std.mem.replace(mut l.text, "")
+    l.at = 0
+    l.menu = []
+    defer { l.above = []; l.asks = ""; l.set(draft) }
+    while true {
+        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { l.wipe(); return .None }
+        let q = list[at]
+        let other = q.choices.len()
+        l.asks = if typing { "✎" } else { "?" }
+        let said: Option<str> = .None
+        if typing {
+            for act in l.listen() { if act is .Send { s } { said = .Some(s.clone()) } else if act is .Leave { said = .Some("") } }
+        } else {
+            let keys = keys_now()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if l.full.on && l.full_key(k) { continue }
+                let number = if k.char >= '1' && k.char <= '9' { (k.char - '1').to_u64() } else { 99 }
+                if k.vk == 38 { pick = if pick == 0 { 0 } else { pick - 1 } } else if k.vk == 40 { pick = std.num.min(pick + 1, other) }
+                else if k.vk == 9 { at = (at + 1) % list.len(); pick = 0; marked = []; typing = list[at].choices.is_empty(); break }
+                else if number <= other || k.char == ' ' && q.multi_select {
+                    let n = if k.char == ' ' { pick } else { number }
+                    pick = n
+                    if n == other { typing = true } else if !q.multi_select { said = .Some(q.choices[n].clone()) }
+                    else if marked.contains(n) { marked = [m for m in marked if m != n] } else { marked.push(n) }
+                }
+                else if k.vk == 13 {
+                    if pick == other { typing = true } else if q.multi_select {
+                        if marked.is_empty() { marked.push(pick) }
+                        said = .Some(std.text.join([q.choices[n].clone() for n in 0..other if marked.contains(n)], ", "))
+                    } else { said = .Some(q.choices[pick].clone()) }
+                }
+                // Words of one's own start by typing them.
+                else if k.char > 32 { pick = other; typing = true; l.asks = "✎"; for j in i..keys.len() { if l.press(keys[j], j + 1 < keys.len()) is .Send { s } { said = .Some(s) } }; break }
+            }
+        }
+        if said is .Some(s) {
+            answers[at] = .Some(s)
+            pick = 0
+            marked = []
+            let left = [i for i in 0..list.len() if answers[i] is .None]
+            if left.is_empty() { l.wipe(); return .Some([a.clone() ?? "" for a in answers]) }
+            at = left[0]
+            typing = list[at].choices.is_empty()
+        }
+        if l.full.on { l.above = l.full_question(list, answers, at, pick, marked, typing); l.draw(); std.sys.Clock.sleep(std.time.millis(30)); continue }
+        let (w, h) = screen_size()
+        l.ui.width = w
+        let ui = l.ui
+        let (quiet, picked, title) = (color_code(ui.hue(BANNER_DIM), 38), "$BOLD${color_code(ui.hue(BAR_STRONG), 38)}", "${skin_name(ui)} needs your input")
+        let rows: Vec<(str, str)> = [("$BOLD${color_code(ui.hue(BANNER_TEXT), 38)}", "${list.len()} question${if list.len() == 1 { "" } else { "s" }}")]
+        for i in 0..list.len() {
+            let mark = if answers[i] is .Some(_) { "✓" } else if i == at { "▸" } else { "·" }
+            rows.push((if i == at { picked.clone() } else { quiet.clone() }, "$mark ${reveal(list[i].question)}"))
+            if answers[i] is .Some(s) { rows.push((color_code(0x98FB98, 38), "    ${if s.is_empty() { "—" } else { clean(one_line(s, 300)) }}")) }
+            if i != at { continue }
+            for n in 0..other + 1 {
+                if other == 0 { rows.push(("$ITALIC${color_code(ui.hue(BAR_STRONG), 38)}", "  Type your answer in the prompt below, then press Enter.")); break }
+                let box = if !q.multi_select || n == other { "" } else if marked.contains(n) { "[x] " } else { "[ ] " }
+                let words = if n < other { reveal(q.choices[n]) } else if typing { "Other (type below)" } else { "Other (type your answer)" }
+                rows.push((if n == pick { picked.clone() } else { quiet.clone() }, "  ${if n == pick { "❯" } else { " " }} $box${n + 1}. $words"))
+            }
+        }
+        let longest: u64 = std.text.str_width(title)
+        for r in rows { longest = std.num.max(longest, std.num.min(std.text.str_width(r.1), 60)) }
+        let inner = panel_width(longest, w)
+        let split: Vec<(str, str)> = []
+        for r in rows { for part in card_rows(r.1, inner - 2, if r.1.starts_with("  ") { "      " } else { "  " }) { split.push((r.0.clone(), part.clone())) } }
+        l.above = panel_rows(ui, title, split, inner)
+        l.above.push("")
+        l.above.push(ui.paint("$ITALIC$quiet", if typing { "  type your answer and press Enter" } else { "  ↑/↓ to select, Enter to lock, Tab next question" }))
+        let _ = h
+        l.draw()
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    .None
+}
+
+fn skin_name(ui: Ui) -> str { let b = skin_at(ui.skin).brand; std.text.splitn(b, " ", 2)[1].clone() }

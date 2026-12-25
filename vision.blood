@@ -25,6 +25,7 @@ pub fn image_body(cfg: Config, question: str, mime: str, data: str) -> str {
     if is_claude_api(cfg.base_url) {
         return "$start,\"max_tokens\":${max_output(cfg.context_tokens)},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"$mime\",\"data\":\"$data\"}},$text]}]}"
     }
+    if speaks_responses(cfg.base_url) { return "$start,\"store\":false,\"input\":[{\"role\":\"user\",\"content\":[${text.replace("{\"type\":\"text\"", "{\"type\":\"input_text\"")},{\"type\":\"input_image\",\"image_url\":\"data:$mime;base64,$data\"}]}]}" }
     "$start,\"messages\":[{\"role\":\"user\",\"content\":[$text,{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:$mime;base64,$data\"}}]}]}"
 }
 

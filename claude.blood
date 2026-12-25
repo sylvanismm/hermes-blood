@@ -139,6 +139,7 @@ fn Block.encode(b: Block) -> str {
 
 /// The whole reply as it must go back, or "" when there was no thinking that depends on it.
 pub fn Reply.claude_blocks(r: Reply) -> str {
+    if r.sealed { return "[${std.text.join(r.items, ",")}]" }
     if !r.blocks.any({ b => b.kind == "thinking" || b.kind == "redacted_thinking" }) { return "" }
     let out: Vec<str> = []
     for b in r.blocks { if b.kind != "text" || !b.text.trim().is_empty() { out.push(b.encode()) } }
@@ -158,8 +159,9 @@ fn number_of(n: std.json.DocNode, key: str) -> u64 {
 /// Input read from the cache is still part of the chat's size.
 fn Reply.claude_usage(mut r: Reply, u: std.json.DocNode) {
     let input = number_of(u, "input_tokens") + number_of(u, "cache_creation_input_tokens") + number_of(u, "cache_read_input_tokens")
-    if input > 0 { r.input = input }
-    r.tokens = r.input + number_of(u, "output_tokens")
+    if input > 0 { r.input = input; r.cached = input - number_of(u, "input_tokens") }
+    r.out = number_of(u, "output_tokens")
+    r.tokens = r.input + r.out
 }
 
 /// Takes one event and returns the text it added to the reply.

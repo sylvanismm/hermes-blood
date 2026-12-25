@@ -15,11 +15,62 @@ test "rows break at spaces and line up" {
     assert wrap_row("| a | b | c | d |", 5).len() == 1 && wrap_row("short", 20)[0] == "short"
 }
 
-test "counts, names and the line that ends a turn" {
-    assert short_count(999) == "999" && short_count(1234) == "1.2K" && short_count(128000) == "128K" && short_count(1_000_000) == "1M"
-    assert pack_names(["aaaa", "bbbb", "cccc"], 16) == "aaaa, +2 more" && pack_names(["a", "b"], 40) == "a, b"
-    let ui = Ui { color: false }
-    assert tool_row(ui, "read_file", "a.txt") == "• read_file a.txt\n"
-    assert turn_footer(ui, ["read_file", "read_file", "patch", "x"], 12400, "19:02") == "─ 12.4s · read 2 files · edited 1 file · called 1 tool · 19:02\n"
-    assert turn_footer(ui, [], 900, "19:02") == "─ 19:02\n"
+test "the line that ends a turn" {
+    assert tool_row("read_file", "a.txt") == "• read_file a.txt\n"
+    assert turn_footer(["read_file", "read_file", "patch", "x"], (1, 2), 12400, "09:02 PM") == "─ 12.4s · edited 1 file +1 -2 · read 2 files · called 1 tool · 09:02 PM"
+    assert turn_footer([], (0, 0), 900, "09:02 AM") == "─ 09:02 AM" && turn_footer(["memory"], (0, 0), 61000, "x") == "─ 1m01s · updated 1 memory · x"
+    assert day_clock("2026-12-24 21:54") == "09:54 PM" && day_clock("2026-12-24 00:05") == "12:05 AM"
+    assert short_tokens(999) == "999" && short_tokens(9050) == "9.05K" && short_tokens(128000) == "128K" && short_tokens(1_000_000) == "1M"
+}
+
+test "a message is redrawn only when the rows it took are known" {
+    assert typed_rows("hello", 5, 40) == 1 && typed_rows("", 5, 40) == 1
+    assert typed_rows("aaaaaaaaaa", 5, 12) == 2 && typed_rows("你你你", 0, 5) == 2
+    assert typed_rows("aaaaaaa", 5, 12) == 0 && typed_rows("a\tb", 0, 40) == 0
+}
+
+test "a card breaks long words, keeps lines, and leads later rows" {
+    assert std.text.join(card_rows("one two\nabcdefghij\n\n你你你", 5, ""), "|") == "one|two|abcde|fghij||你你|你"
+    assert std.text.join(card_rows("1. one two", 7, "   "), "|") == "1. one|   two"
+}
+
+test "color codes take no room, and long lines stay on the margin" {
+    let ui = Ui { color: true, width: 24 }
+    assert seen_width("${ui.red("ab")}${ui.dim("你")}\u{1b}[7Gx") == 5
+    assert ui.margin("one two three four five six\n\nx\n") == "  one two three four\n  five six\n\n  x\n"
+    assert Ui { color: false }.margin("  a\n") == "  a\n"
+}
+
+test "a row tells how a tool ended" {
+    let ui = Ui { color: false, width: 60 }
+    assert done_row(ui, "read_file", "a.txt", 240, false, "") == "📖 Read a.txt  0.2s\n"
+    assert done_row(ui, "terminal", "make", 20, true, "exit 1") == "✗ $$ make [exit 1]\n"
+    assert done_row(ui, "read_file", "x".repeat(200), 0, false, "").contains("…")
+}
+
+test "an edit is shown with three lines around it" {
+    let d = diff_lines("1\n2\n3\n4\n5\n6\n", "1\n2\n3\n4\nfive\n6\n")
+    let signs: str = ""
+    for l in d { let _ = signs.push_scalar(l.0) }
+    assert signs == "@   -+ " && d[0].1 == "@@ -2,5 +2,5 @@" && d[4].1 == "5" && d[5].1 == "five"
+    assert diff_lines("", "a\nb\n")[0].1 == "@@ -0,0 +1,2 @@" && diff_lines("a\n", "a\n").is_empty()
+    // What moved to the end of a line's neighbors keeps the ones that stayed.
+    assert [1u8 for l in diff_lines("a\nb\nc\n", "a\nx\nb\nc\ny\n") if l.0 == ' '].len() == 3
+}
+
+test "a table's columns line up" {
+    let r = table_rows(["| a | long one |", "|---|---|", "| 你 | **b** |"])
+    assert r[0] == "| a   | long one |" && r[1] == "|-----|----------|" && r[2] == "| 你  | b        |"
+}
+
+test "typed text wraps at the window's edge, and the cursor with it" {
+    assert lay_out("abcd", 4, 2, 5).0.len() == 2 && lay_out("abcd", 4, 2, 5).1 == 1 && lay_out("abcd", 4, 2, 5).2 == 1
+    // Behind a full row the cursor stands on the next.
+    assert lay_out("abc", 3, 2, 5).1 == 1 && lay_out("abc", 3, 2, 5).2 == 0 && lay_out("abc", 1, 2, 5).2 == 3
+    assert lay_out("a\n你b", 5, 2, 5).1 == 1 && lay_out("a\n你b", 5, 2, 5).2 == 2 && lay_out("", 0, 2, 5).2 == 2
+}
+
+test "the menu finds commands by what is typed" {
+    assert menu_for("/he", []).any({ m => m.0.starts_with("/help") }) && menu_for("hello", []).is_empty()
+    assert menu_for("/my", [("my-skill", "x")]).any({ m => m.0.starts_with("/my-skill") })
 }

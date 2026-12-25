@@ -22,31 +22,6 @@ pub fn fit(s: str, width: u64) -> str {
     out.finish()
 }
 
-/// Columns of the terminal.
-fn screen_width() -> u64 needs { ConsoleInput, std.sys.Env, std.sys.Process } {
-    let info = [0u16; 11]
-    // CONSOLE_SCREEN_BUFFER_INFO: size, cursor, attributes, then the window's left, top, right and bottom.
-    if ConsoleInput.screen(ConsoleInput.get_std_handle(-11), mut info) == 0 { return 80 }
-    let (left, right) = (info[5].to_u64(), info[7].to_u64())
-    if right > left { right - left + 1 } else { 80 }
-}
-
-/// Whether a key is down that the line editor should get. Everything else at the front of the queue is thrown
-/// away: there the queue only grows, and a full one would hide the next key.
-fn key_waiting() -> bool needs { ConsoleInput, std.sys.Env, std.sys.Process } {
-    let seen = [std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }; 64]
-    let got: u32 = 0
-    let console = ConsoleInput.get_std_handle(-10)
-    if ConsoleInput.peek(console, mut seen, 64, mut got) == 0 { return true }
-    for i in 0..got.to_u64() {
-        let key = seen[i].d1 >> 16
-        // Shift, Ctrl, Alt, Caps Lock and the Windows keys do nothing by themselves.
-        if seen[i].event_type == std.sys.WIN_KEY_EVENT && seen[i].d0 != 0 && !(key >= 16 && key <= 18) && key != 20 && key != 91 && key != 92 { return true }
-    }
-    if got > 0 { let _ = ConsoleInput.take(console, mut seen, got, mut got) }
-    false
-}
-
 fn job_run(j: CronJob) -> str { "${j.id} ${j.last}" }
 
 /// What the box says: a line for each job that runs, and more for each that has just ended.
@@ -71,63 +46,60 @@ fn box_rows(ui: Ui, home: str, jobs: Vec<CronJob>, cfg: Config, now: i64, width:
     out
 }
 
-/// Asks for the next message. While nothing is typed, the box is kept up to date.
-pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    if a.ui.color { a.ui.width = screen_width() }
-    let ask = a.prompt_text()
-    let above = a.prompt_rows()
-    for t in a.ended_tasks() { say("\n$t") }
-    say("\n$ask")
-    let height: u64 = 0
-    let shown: str = ""
-    let ended: Vec<str> = []
-    // From here on nothing may read the console until a key is down: Windows shows what was typed once a read starts.
-    while a.input.buf.is_empty() && std.sys.Stdio.is_tty(0) {
-        let texts = a.ended_tasks()
-        if !texts.is_empty() {
-            say(if height + above > 0 { "\r\u{1b}[${height + above}A\u{1b}[J" } else { "\r\u{1b}[J" })
-            for t in texts { say("$t\n") }
-            say(ask)
-            shown = ""
-            height = 0
-        }
-        let now = unix_now()
-        let mine = [j.clone() for j in load_cron(a.home) ?? [] if j.chat == a.id]
-        let told = a.cron_told.clone()
-        let cfg = a.cfg.clone()
-        let news = [j.clone() for j in mine if j.is_busy(cfg, now) || (j.unread && !told.contains(job_run(j)))]
-        let jobs = [news[i].clone() for i in 0..std.num.min(news.len(), BOX_JOBS)]
-        ended = [job_run(j) for j in jobs if !j.is_busy(cfg, now)]
-        let width = std.num.min(screen_width(), 76)
-        let rows = if width < 30 { [] } else { box_rows(a.ui, a.home, jobs, a.cfg, now, width - 5) }
-        let text: str = ""
-        if !rows.is_empty() {
-            let side = a.ui.dim("│")
-            let bar: str = ""
-            for _ in 0..width - 3 { bar.push("─") }
-            text = "${a.ui.dim("╭$bar╮")}\n"
-            for r in rows { text.push("$side $r $side\n") }
-            text.push("${a.ui.dim("╰$bar╯")}\n")
-        }
-        if text != shown {
-            // Without colors, moving the cursor isn't on either, so the box is drawn once.
-            let back = if !a.ui.color { "\n" } else { "\r\u{1b}[${height + above}A\u{1b}[J" }
-            say("$back$text$ask")
-            shown = text
-            height = if rows.is_empty() { 0 } else { rows.len() + 2 }
-        }
-        let more = mine.any({ j => j.is_busy(cfg, now) || (j.next > 0 && !j.paused) })
-        if (!more && a.tasks.is_empty()) || !a.ui.color { break }
-        let typed = false
-        for _ in 0..20 {
-            if key_waiting() { typed = true; break }
-            if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(_)) { return .CtrlC }
-            std.sys.Clock.sleep(std.time.millis(50))
-        }
-        if typed { break }
+/// The next message, with the screen kept alive while nothing is sent.
+pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if !a.live.on {
+        for t in a.ended_tasks() { a.ui.tell("\n$t") }
+        say("\n${a.ui.strong(PROMPT_INK, "❯")} ")
+        return a.input.message(a.ui, watch)
     }
+    a.live.stopped = false
+    a.live.cut = false
+    a.live.doing = ""
+    a.live.more = a.more_commands()
+    a.live.has_past = a.msgs.any({ m => m.role == "user" })
+    let looked: u64 = 0
+    let ended: Vec<str> = []
+    let got: Option<Line> = .None
+    a.ask_guess()
+    a.wear_pet(watch)
+    while got is .None {
+        a.hear_asides()
+        let clock = std.sys.Clock.now()
+        if looked == 0 || clock - looked > 1_000_000_000 {
+            looked = clock
+            a.refresh_live()
+            for t in a.ended_tasks() { a.live.tell("\n${a.ui.margin(t)}") }
+            let now = unix_now()
+            let jobs = [j.clone() for j in load_cron(a.home) ?? [] if j.chat == a.id && (j.is_busy(a.cfg, now) || (j.unread && !a.cron_told.contains(job_run(j))))]
+            jobs.truncate(BOX_JOBS)
+            ended = [job_run(j) for j in jobs if !j.is_busy(a.cfg, now)]
+            a.live.above = box_rows(a.ui, a.home, jobs, a.cfg, now, std.num.max(a.ui.width, 24) - 1)
+        }
+        // Ctrl+C takes back what is typed, and leaves when there is nothing.
+        if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { let none = a.live.take_back(); if a.live.editing > 0 { a.cancel_edit() } else if none { got = .Some(.CtrlC) } }
+        for act in a.live.listen() {
+            match act {
+                .Send { s } => if got is .None { if (a.live.editing == 0 || a.send_edit(s)) && !s.is_empty() { got = .Some(.Text { s: s.clone() }) } } else if !s.is_empty() { a.queue.push(s.clone()) }
+                .Leave => got = .Some(.End)
+                .Back => try { a.go_back(watch)? } catch { Failed { msg } => say_error(a.ui, msg) }
+                _ => {}
+            }
+        }
+        if got is .None { a.live.draw(); std.sys.Clock.sleep(std.time.millis(30)) }
+    }
+    a.live.above = []
+    a.live.wipe()
+    if !a.live.guess.is_empty() { a.live.untaken = if got is .Some(.Text { s }) && s.starts_with(a.live.guess) { 0 } else { a.live.untaken + 1 } }
+    a.drop_guess()
     for e in ended { a.cron_told.push(e.clone()) }
-    let got = a.input.message(a.ui, watch)
-    if got is .Text { s } && std.sys.Stdio.is_tty(0) { a.frame_message(s) }
-    got
+    got ?? .End
+}
+
+/// Skills, bundles and the commands of plugins, for the menu.
+fn Agent.more_commands(a: Agent) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for p in a.plugins { for (name, ask) in p.commands.entries() { out.push((name.clone(), one_line(ask, 100))) } }
+    for s in find_skills(a.home) { out.push((s.name.clone(), "⚡ ${one_line(s.description, 100)}")) }
+    out
 }

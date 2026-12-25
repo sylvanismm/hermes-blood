@@ -4,51 +4,68 @@ namespace hermes
 const MAX_SKILL_FILES: u64 = 500
 const MAX_SKILL_BYTES: u64 = 20_000_000
 
-/// The ones next to hermes.exe. They count only once installed, so the model isn't told of dozens nobody uses.
-fn shipped_skills() -> Vec<Skill> needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// The ones next to hermes.exe, in `skills` or `optional-skills`. They count only once installed, so the model isn't
+/// told of dozens nobody uses. Those made for other systems are left out.
+fn shipped_skills(folder: str) -> Vec<Skill> needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let out: Vec<Skill> = []
     let exe = try { own_exe()? } catch { Failed { .. } => return out }
-    collect_skills(path_join(path_parent(exe), "skills"), "", 0, mut out)
-    out
+    collect_skills(path_join(path_parent(exe), folder), "", 0, mut out)
+    [s.clone() for s in out if runs_here(read_if_exists(path_join(s.dir, "SKILL.md")) ?? "")]
 }
+
+/// Whether a skill's header leaves Windows out.
+pub fn runs_here(text: str) -> bool { let on = std.text.ascii_lower_str(front_field(text, "platforms")); on.is_empty() || on.contains("windows") }
 
 pub fn skills_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let have = find_skills(home)
-    if w.is_empty() {
-        for s in have { say("${clean(s.name)}  ${ui.dim(clean(s.description))}\n") }
-        let more = [s.clone() for s in shipped_skills() if skill_dir(home, s.name).is_empty()]
-        if !more.is_empty() { say("${ui.red("not installed")} ${ui.dim("add with: hermes skills install NAME, or all")}\n") }
-        for s in more { say("${s.name}  ${ui.dim(s.description)}\n") }
+    if w.is_empty() || w.len() == 1 && w[0] == "list" {
+        for s in have { ui.tell("${clean(s.name)}  ${ui.dim(clean(s.description))}\n") }
+        let more = [s.clone() for s in shipped_skills("skills") if skill_dir(home, s.name).is_empty()]
+        if !more.is_empty() { ui.tell("${ui.red("not installed")} ${ui.dim("add with: hermes skills install NAME, or all")}\n") }
+        for s in more { ui.tell("${s.name}  ${ui.dim(s.description)}\n") }
+        ui.tell("${ui.dim("${shipped_skills("optional-skills").len()} more for special purposes: hermes skills browse [WORD]")}\n")
         return
     }
-    if w.len() != 2 || (w[0] != "install" && w[0] != "remove") { fail Failed { msg: "use hermes skills, hermes skills install NAME, all, FOLDER or OWNER/REPO/FOLDER, or hermes skills remove NAME" } }
+    if w[0] == "browse" || w[0] == "search" {
+        let word = if w.len() > 1 { std.text.ascii_lower_str(w[1]) } else { "" }
+        for s in shipped_skills("optional-skills") { if std.text.ascii_lower_str("${s.category} ${s.name} ${s.description}").contains(word) { ui.tell("${s.name}  ${ui.dim("${s.category}: ${s.description}")}\n") } }
+        ui.tell("${ui.dim("add with: hermes skills install NAME")}\n")
+        return
+    }
+    if w.len() != 2 || (w[0] != "install" && w[0] != "remove") { fail Failed { msg: "use hermes skills, hermes skills browse [WORD], hermes skills install NAME, all, FOLDER or OWNER/REPO/FOLDER, or hermes skills remove NAME" } }
     if w[0] == "remove" {
         let dir = skill_dir(home, w[1])
         if dir.is_empty() { fail Failed { msg: "there's no skill '${w[1]}'" } }
         yes_or_fail(ui, "delete $dir and everything in it?", watch)?
         try { std.sys.Fs.remove_tree(dir)? } catch { e => fail Failed { msg: io_text(e) } }
-        say("${ui.dim("removed ${w[1]}")}\n")
+        ui.tell("${ui.dim("removed ${w[1]}")}\n")
         return
     }
     let done: u64 = 0
-    for s in shipped_skills() {
+    let all = shipped_skills("skills")
+    if w[1] != "all" { for s in shipped_skills("optional-skills") { all.push(s.clone()) } }
+    for s in all {
         if (w[1] != "all" && w[1] != s.name) || !skill_dir(home, s.name).is_empty() { continue }
         copy_skill(s.dir, path_join(path_join(skills_dir(home), s.category), s.name))?
-        say("${ui.dim("installed ${s.name}")}\n")
+        ui.tell("${ui.dim("installed ${s.name}")}\n")
         done += 1
     }
     if done > 0 { return }
-    if w[1] == "all" { say("${ui.dim("all of them are installed")}\n"); return }
+    if w[1] == "all" { ui.tell("${ui.dim("all of them are installed")}\n"); return }
     if !skill_dir(home, w[1]).is_empty() { fail Failed { msg: "'${w[1]}' is installed already" } }
     let local = full_path(w[1], cwd)
     if std.sys.Fs.exists(path_join(local, "SKILL.md")) ?? false { add_skill(ui, home, local, "", watch)?; return }
     let (url, branch, folder) = github_place(w[1])?
     let temp = path_join(home, "skill-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}")
     let r = try fetch_skill(ui, home, url, branch, folder, temp, watch)
-    // Git's own files are read-only, which Windows won't delete as they are.
-    let _ = powershell("if (Test-Path -LiteralPath $$env:HERMES_FILE) { Remove-Item -LiteralPath $$env:HERMES_FILE -Recurse -Force }", ["HERMES_FILE=$temp"], "", 60, watch) ?? ""
+    drop_clone(temp, watch)
     r?
+}
+
+/// Git's own files are read-only, which Windows won't delete as they are.
+fn drop_clone(temp: str, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let _ = powershell("if (Test-Path -LiteralPath $$env:HERMES_FILE) { Remove-Item -LiteralPath $$env:HERMES_FILE -Recurse -Force }", ["HERMES_FILE=$temp"], "", 60, watch) ?? ""
 }
 
 /// What `text` names on GitHub: the repository's address, a branch or "", and the folder in it.
@@ -69,16 +86,22 @@ pub fn github_place(text: str) -> (str, str, str) fails { Failed } {
 
 fn fetch_skill(ui: Ui, home: str, url: str, branch: str, folder: str, temp: str, watch: std.sys.SignalWatcher)
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    say("${ui.dim("fetching $url")}\n")
+    let dir = clone_folder(ui, url, branch, folder, temp, watch)?
+    if !(std.sys.Fs.exists(path_join(dir, "SKILL.md")) ?? false) { fail Failed { msg: "there's no SKILL.md in ${if folder.is_empty() { url } else { "$folder of $url" }}" } }
+    add_skill(ui, home, dir, "$url $folder", watch)?
+}
+
+/// Fetches one folder of a repository into `temp`. Returns its path there.
+fn clone_folder(ui: Ui, url: str, branch: str, folder: str, temp: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    ui.tell("${ui.dim("fetching $url")}\n")
     let clone: Vec<str> = ["-c", "core.symlinks=false", "clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse"]
     if !branch.is_empty() { clone.push("--branch"); clone.push(branch.clone()) }
     for x in ["--", url.clone(), temp.clone()] { clone.push(x.clone()) }
     run_git(clone, watch)?
     if !folder.is_empty() { run_git(["-C", temp.clone(), "sparse-checkout", "set", "--", folder.clone()], watch)? }
     else { run_git(["-C", temp.clone(), "sparse-checkout", "disable"], watch)? }
-    let dir = path_clean(path_join(temp, folder))
-    if !(std.sys.Fs.exists(path_join(dir, "SKILL.md")) ?? false) { fail Failed { msg: "there's no SKILL.md in ${if folder.is_empty() { url } else { "$folder of $url" }}" } }
-    add_skill(ui, home, dir, "$url $folder", watch)?
+    path_clean(path_join(temp, folder))
 }
 
 fn run_git(args: Vec<str>, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
@@ -100,21 +123,21 @@ fn add_skill(ui: Ui, home: str, dir: str, origin: str, watch: std.sys.SignalWatc
     if !valid_skill_name(name) { fail Failed { msg: "'$name' isn't a skill name (lowercase letters, digits, - and _)" } }
     if !skill_dir(home, name).is_empty() { fail Failed { msg: "a skill '$name' is installed already. Remove it first: hermes skills remove $name" } }
     let files = skill_files(dir)?
-    say("${ui.white(name)}  ${reveal(one_line(front_field(text, "description"), 300))}\n${ui.dim("from ${reveal(if origin.is_empty() { dir } else { origin })}")}\n")
-    for f in files { say("  ${reveal(f)}\n") }
+    ui.tell("${ui.white(name)}  ${reveal(one_line(front_field(text, "description"), 300))}\n${ui.dim("from ${reveal(if origin.is_empty() { dir } else { origin })}")}\n")
+    for f in files { ui.tell("  ${reveal(f)}\n") }
     for f in files {
         let t = read_if_exists(path_join(dir, f)) ?? ""
-        if is_threat(t) || looks_like_injection(t) { say("${ui.red("careful:")} ${reveal(f)} has hidden characters or text that tries to override hermes's instructions\n") }
+        if is_threat(t) || looks_like_injection(t) { ui.tell("${ui.red("careful:")} ${reveal(f)} has hidden characters or text that tries to override hermes's instructions\n") }
     }
     yes_or_fail(ui, "A skill tells the model what to do, and may bring programs. Install it?", watch)?
     copy_skill(dir, path_join(skills_dir(home), name))?
-    say("${ui.dim("installed $name")}\n")
+    ui.tell("${ui.dim("installed $name")}\n")
 }
 
-fn yes_or_fail(ui: Ui, question: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
-    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail Failed { msg: "this needs a yes, and nobody can be asked here. Run it in a terminal" } }
+fn yes_or_fail(ui: Ui, question: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+    if !std.sys.Stdio.is_tty(0) || !is_seen() { fail Failed { msg: "this needs a yes, and nobody can be asked here. Run it in a terminal" } }
     let input = Input { buf: std.bytes.Bytes.new() }
-    let answer = read_answer(ui, mut input, "${reveal(question)} ${ui.dim("[y/N]")} ", watch)? ?? "n"
+    let answer = read_answer(ui, mut input, ui.margin("${reveal(question)} ${ui.dim("[y/N]")} "), watch)? ?? "n"
     if answer != "y" && answer != "yes" { fail Failed { msg: "nothing changed" } }
 }
 

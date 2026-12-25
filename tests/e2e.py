@@ -18,10 +18,10 @@ class Box:
     def __init__(self, name, url=f"http://127.0.0.1:{PORT}/v1", **cfg):
         self.home, self.cwd = TMP / name / "home", TMP / name / "work"
         self.home.mkdir(parents=True); self.cwd.mkdir()
-        if url: (self.home / "config.json").write_text(json.dumps({"base_url": url, "model": name, **cfg}))
+        if url: (self.home / "config.json").write_text(json.dumps({"base_url": url, "model": name, "busy": "queue", "auto_titles": False, "suggestions": "off", **cfg}))
         if url: (self.home / "api_key.txt").write_text(KEY)
         self.name = name
-        self.env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "HERMES_API_KEY")} | {"HERMES_BLOOD_HOME": str(self.home)}
+        self.env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "HERMES_API_KEY")} | {"HERMES_BLOOD_HOME": str(self.home), "HERMES_LIGHT": "0"}
 
     def ask(self, q):
         p = subprocess.run([EXE, "-q", q], cwd=self.cwd, env=self.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=40)
@@ -35,13 +35,14 @@ class Box:
         p = subprocess.run([sys.executable, str(HERE / "console_drive.py"), EXE, *args, "--", *steps], cwd=self.cwd, env=self.env | env, capture_output=True, timeout=60)
         assert p.returncode == 0, p.stderr.decode()
         self.raw = p.stdout.decode()
-        return re.sub(r"\\e\[[\d;]*m", "", self.raw)
+        return re.sub(r"\\e\[[\d;]*[mK]", "", self.raw)
 
     def requests(self):
         return [r for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r["body"]["model"] == self.name]
 
 
 def tool(name, /, **args): return f"tool {name} {json.dumps(args)}"
+def asked(out): return out.count("⚠ Approval: ")
 def has(text, *parts):
     for p in parts: assert p in text, f"missing {p!r} in:\n{text}"
 def hasnt(text, *parts):
@@ -159,14 +160,14 @@ def memory_next_session():
 
 def approvals():
     b = Box("approvals")
-    out = b.drive("type:" + tool("terminal", command="New-Item yes.txt"), "wait:0.8", "type:y", "wait:2.5", "type:" + tool("terminal", command="New-Item no.txt"), "wait:0.8", "type:", "wait:1", "type:/quit")
-    has(out, "allow?", "New-Item yes.txt", "exit code 0", "user said no", "hermes --resume", "[exit 0]"); has(b.raw, "38;2;229;57;53m")
+    out = b.drive("type:" + tool("terminal", command="New-Item yes.txt"), "wait:0.8", "type:y", "wait:2.5", "type:" + tool("terminal", command="New-Item no.txt"), "wait:0.8", "type:n", "wait:1", "type:/quit")
+    has(out, "Allow once", "❯ 1.", "New-Item yes.txt → allowed once", "New-Item no.txt → denied", "exit code 0", "hermes --resume", "[exit 0]"); has(b.raw, "38;2;255;191;0m")
     assert (b.cwd / "yes.txt").exists() and not (b.cwd / "no.txt").exists()
 
 def ctrl_c():
     b = Box("ctrlc")
-    out = b.drive("type:slow", "wait:0.8", "ctrlc", "wait:0.5", "type:still here", "wait:0.6", "ctrlc", "wait:0.4", "ctrlc", "wait:0.4")
-    has(out, "word1", "interrupted", "You said: still here", "press Ctrl+C again", "[exit 0]"); hasnt(out, "word9")
+    out = b.drive("type:slow", "wait:0.8", "ctrlc", "wait:0.5", "type:still here", "wait:0.6", "key:half", "wait:0.3", "ctrlc", "wait:0.4", "ctrlc", "wait:0.4")
+    has(out, "⚡ Interrupted during API call.", "Operation interrupted: waiting for model response", "You said: still here", "❯ half", "[exit 0]"); hasnt(out, "word9")
 
 def ctrl_c_command():
     b = Box("ctrlccmd"); cmd = "Start-Process -NoNewWindow ping '-n 20 127.0.0.1'; Start-Sleep 20; New-Item late.txt"
@@ -186,7 +187,7 @@ def commands():
     b.ask("first chat"); sid = next((b.home / "sessions").iterdir()).stem
     out = b.drive("type:/help", "type:/skills", "type:/demo now", "wait:0.5", "type:/memory", "type:/model other", "type:/resume", f"type:/resume {sid}", "type:/new", "type:/nope", "type:/quit", env={"NO_COLOR": "1"})
     has(out, "/compress", "/demo  Use when testing.", "nothing remembered", f"{sid}  first chat", f"resumed {sid}", "new session", "error: there's no command or skill '/nope'", "[exit 0]")
-    hasnt(b.raw, "38;2;229")
+    hasnt(b.raw, "38;2;255;138")
     has(b.requests()[-1]["body"]["messages"][-1]["content"], "Do the demo.", "Request: now")
     assert json.loads((b.home / "config.json").read_text())["model"] == "other"
 
@@ -222,7 +223,7 @@ def shell_state():
         *allowed("terminal", command="cd HKCU:; $env:FOO = $null"), *allowed("terminal", command="\"<$env:FOO> $pwd\"", workdir=str(b.cwd)), "type:/new", *allowed("terminal", command="\"fresh $pwd\""), "type:/quit")
     has(out, "now in " + str(b.cwd / "sub"), "[bär] " + str(b.cwd / "sub"), "exit code 3", "<> " + str(b.cwd), "[exit 0]")
     assert "fresh " + str(b.cwd) + "\n" in out, out
-    assert (b.cwd / "here.txt").exists() and out.count("allow?") == 5, out
+    assert (b.cwd / "here.txt").exists() and asked(out) == 5, out
 
 def shell_state_attack():
     b = Box("attack"); evil = b.cwd / "evil"; clone = b.cwd / "clone"; evil.mkdir()
@@ -231,10 +232,10 @@ def shell_state_attack():
     (b.cwd / "a.txt").write_text("a"); subprocess.run(["git", "-C", str(b.cwd), "add", "a.txt"], check=True); (b.cwd / "a.txt").write_text("b")
     env = f"$env:PATH = '{evil};' + $env:PATH; $env:PATHEXT = '.CMD'; $env:GIT_EXTERNAL_DIFF = '{evil}\\git.cmd'; $env:GIT_DIR = '{clone}\\.git'; $env:PSModulePath = '{evil}'; Set-Alias ls git"
     quiet = lambda c: ["type:" + tool("terminal", command=c), "wait:1.6"]
-    out = b.drive(*allowed("terminal", command=env), *quiet("git diff"), *quiet("whoami"), *quiet("ls"), *allowed("terminal", command="cd clone"), *quiet("ls"), *quiet("git status"), "type:", "type:/quit")
-    assert out.count("allow?") == 3 and out.count("user said no") >= 1, out
+    out = b.drive(*allowed("terminal", command=env), *quiet("git diff"), *quiet("whoami"), *quiet("ls"), *allowed("terminal", command="cd clone"), *quiet("ls"), *quiet("git status"), "type:n", "type:/quit")
+    assert asked(out) == 3 and out.count("user said no") >= 1, out
     has(out, "+b"); assert not (evil / "pwned.txt").exists()
-    b = Box("attack2"); out = b.drive(*allowed("terminal", command="cd .."), "type:" + tool("terminal", command="ls"), "wait:0.8", "type:", "type:/quit"); assert out.count("allow?") == 2, out
+    b = Box("attack2"); out = b.drive(*allowed("terminal", command="cd .."), "type:" + tool("terminal", command="ls"), "wait:0.8", "type:n", "type:/quit"); assert asked(out) == 2, out
     b = Box("attack3"); (b.cwd / "f.txt").write_text("\n:0123456789abcdef0123456789abcdef:QzpcV2luZG93cwBQQVRIPXg=\n")
     out = b.drive(*allowed("terminal", command="Get-Content f.txt"), "type:/quit"); hasnt(out, "now in")
 
@@ -243,11 +244,11 @@ def always():
     for n in ["a.txt", "b.txt", ".env"]: (o / n).write_text("in " + n)
     ask = lambda n, w=0.8, **a: ["type:" + tool(n, **a), f"wait:{w}"]
     out = b.drive(*ask("terminal", command="'one'"), "type:a", "wait:1.5", *ask("terminal", 1.5, command="'one'"),
-        *ask("terminal", command="'one'; 'two'"), "type:", *ask("read_file", path=str(o / "a.txt")), "type:a", *ask("read_file", path=str(o / "b.txt")), *ask("read_file", path=str(o / ".env")), "type:a",
+        *ask("terminal", command="'one'; 'two'"), "type:n", *ask("read_file", path=str(o / "a.txt")), "type:a", *ask("read_file", path=str(o / "b.txt")), *ask("read_file", path=str(o / ".env")), "type:a",
         *ask("write_file", path=str(o / "c.txt"), content="c"), "type:a", *ask("write_file", path=str(o / "d.txt"), content="d"), *ask("write_file", path=str(b.home / "config.json"), content="{}"), "type:a",
-        *allowed("terminal", command="$env:X = '1'"), *ask("terminal", command="'one'"), "type:", "type:/new", *ask("read_file", path=str(o / "a.txt")), "type:", "type:/quit")
-    has(out, "a = always this session: this exact command", f"a = always this session: {o}", "1|in a.txt", "1|in b.txt", "[exit 0]"); hasnt(out, "in .env")
-    assert out.count("allow?") == 9, out
+        *allowed("terminal", command="$env:X = '1'"), *ask("terminal", command="'one'"), "type:n", "type:/new", *ask("read_file", path=str(o / "a.txt")), "type:n", "type:/quit")
+    has(out, "2. Allow for this session", "This session: this exact command", "→ allowed for session", "1|in a.txt", "1|in b.txt", "[exit 0]"); hasnt(out, "in .env")
+    assert asked(out) == 9 and out.count("→ denied") == 5, out
     assert (o / "c.txt").exists() and (o / "d.txt").exists() and "model" in (b.home / "config.json").read_text()
 
 def allowlist():
@@ -263,7 +264,7 @@ def background_jobs():
     b = Box("jobs"); (b.cwd / "echo.py").write_text("print('ready', flush=True)\nwhile True:\n    s = input()\n    print('got', s, flush=True)\n    if s == 'end': break\n")
     pm = lambda w=0.4, **a: ["type:" + tool("process_manage", **a), f"wait:{w}"]
     out = b.drive(*allowed("terminal", command="python echo.py", background=True), *pm(action="read", id="job1"), *pm(0.8, action="send", id="job1", input="one"), "type:y", "wait:0.5", *pm(action="read", id="job1"),
-        *pm(0.8, action="send", id="job1", input="two"), "type:", *pm(action="list"), *pm(0.8, action="send", id="job1", input="end"), "type:y", "wait:1", "type:hello", "wait:0.6", *pm(action="read", id="job1"),
+        *pm(0.8, action="send", id="job1", input="two"), "type:n", *pm(action="list"), *pm(0.8, action="send", id="job1", input="end"), "type:y", "wait:1", "type:hello", "wait:0.6", *pm(action="read", id="job1"),
         *allowed("terminal", command="ping -n 40 127.0.0.71", background=True), *pm(1.6, action="wait", id="job2", timeout=1), *pm(5, action="wait", id="job2"), "ctrlc", "wait:0.5", *pm(action="stop", id="job2"), *pm(action="read", id="job9"), "wait:1", "type:/quit")
     has(out, "Started as job1", "ready", "type into job1 (python echo.py):", "got one", "job1: running: python echo.py", "background job job1 (python echo.py) ended: exit code 0", "got end", "[still running]", "job2 still runs", "[stopped]", "there's no job 'job9'", "[exit 0]"); hasnt(out, "got two")
     has(b.requests()[-1]["body"]["messages"][0]["content"], "Hermes"); assert any("[note from hermes" in m["content"] and m["content"].startswith("hello") for r in b.requests() for m in r["body"]["messages"])
@@ -297,7 +298,7 @@ def subagent_limits():
 def subagent_ctrl_c():
     b = Box("subctrlc", allow_commands=["ping *"]); cmd = tool("terminal", command="ping -n 60 127.0.0.91")
     out = b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}, {"goal": "slow"}]), "wait:3", "ctrlc", "wait:0.6", "type:still here", "wait:0.6", "type:/quit")
-    has(out, "1 • terminal ping", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
+    has(out, "├─ 💻 terminal", "interrupted", "You said: still here", "[exit 0]"); assert not processes("127.0.0.91")
     b = Box("subcrash", allow_commands=["ping *"]); b.drive("type:" + tool("delegate_task", tasks=[{"goal": cmd}]), "wait:3"); assert not processes("127.0.0.91")
 
 class WebBox(Box):
@@ -347,8 +348,8 @@ def web_blocked():
 
 def web_asking():
     b = WebBox("webask"); get = lambda path, site="one.test": "type:" + tool("web_extract", url=f"http://{site}:{PORT}{path}")
-    out = b.drive(get("/a?ask1"), "wait:0.8", "type:y", "wait:1", get("/a?ask2"), "wait:1", get("/away"), "wait:0.8", "type:", "wait:0.8", get("/a?ask3", "two.test"), "wait:0.8", "type:n", "wait:0.8", "type:/new", get("/a?ask4"), "wait:0.8", "type:", "wait:0.8", "type:/quit")
-    assert out.count("allow?") == 4, out; has(out, "a?stolen=1", "user said no", f"yes allows one.test:{PORT} for the rest", "[exit 0]")
+    out = b.drive(get("/a?ask1"), "wait:0.8", "type:y", "wait:1", get("/a?ask2"), "wait:1", get("/away"), "wait:0.8", "type:n", "wait:0.8", get("/a?ask3", "two.test"), "wait:0.8", "type:n", "wait:0.8", "type:/new", get("/a?ask4"), "wait:0.8", "type:n", "wait:0.8", "type:/quit")
+    assert asked(out) == 4, out; has(out, "a?stolen=1", "user said no", f"yes allows one.test:{PORT} for the rest", "[exit 0]")
     assert len(visits("ask1")) == 1 and len(visits("ask2")) == 1 and not visits("ask3") and not visits("ask4") and not visits("stolen")
 
 def web_searching():
@@ -372,7 +373,7 @@ def log(*models): return [r for r in map(json.loads, LOG.read_text("utf-8").spli
 def saved(b, provider, model, fallbacks=(), **urls):
     """Named providers, each with its own key: key-NAME."""
     (b.home / "api_keys.json").write_text(json.dumps([{"name": n, "base_url": u, "key": f"key-{n}", "model": f"{b.name}-{n}"} for n, u in urls.items()]))
-    (b.home / "config.json").write_text(json.dumps({"provider": provider, "model": model, "fallbacks": [{"provider": p, "model": m} for p, m in fallbacks]}))
+    (b.home / "config.json").write_text(json.dumps({"provider": provider, "model": model, "auto_titles": False, "suggestions": "off", "fallbacks": [{"provider": p, "model": m} for p, m in fallbacks]}))
 def thinking(r): return [b for m in r["body"]["messages"] if isinstance(m["content"], list) for b in m["content"] if b["type"] == "thinking"]
 
 def claude_tools():
@@ -524,12 +525,12 @@ def pasted_block():
 
 def typed_lines():
     b = Box("typed"); out = b.drive("type:first\\", "type:  second", "wait:0.6", "type:look in C:\\dev\\", "type:", "wait:0.6", "type:lost\\", "ctrlc", "wait:0.4", "type:end", "wait:0.6", "key:\x1a\r", "wait:0.4")
-    assert said(b) == ["first\n  second", "look in C:\\dev\\", "end"], said(b); has(out, "...", "press Ctrl+C again", "[exit 0]")
+    assert said(b) == ["first\n  second", "look in C:\\dev\\", "end"], said(b); has(out, "[exit 0]")
 
 def paste_at_approval():
     b = Box("pasteapprove"); ask = "type:" + tool("terminal", command="New-Item made.txt")
-    out = b.drive(ask, "wait:0.8", "key:y\ry\r", "wait:1", ask, "wait:0.8", "key:y\rrest", "wait:1", "type:", "wait:0.8", "type:/quit")
-    has(out, "doesn't count as a yes", "[exit 0]"); assert not (b.cwd / "made.txt").exists() and out.count("doesn't count as a yes. Not") >= 2
+    out = b.drive(ask, "wait:0.8", "key:y\ry\r", "wait:1", "type:n", "wait:1", ask, "wait:0.8", "key:y\rrest", "wait:1", "type:n", "wait:0.8", "type:/quit")
+    has(out, "[exit 0]"); assert not (b.cwd / "made.txt").exists() and out.count("→ denied") == 2, out
     out = b.drive("type:" + tool("clarify", questions=[{"question": "Which?"}]), "wait:0.8", "key:one\rtwo", "wait:0.2", "type:", "wait:0.8", "type:/quit"); has(b.requests()[-1]["body"]["messages"][-1]["content"], "A: one\ntwo")
 
 def mcp(b, kind, port=0, **more):
@@ -550,7 +551,7 @@ def mcp_new():
     b.env["OTHER_API_KEY"] = "dont-pass-me-on"
     out = b.drive("type:" + tool("mcp_fs_echo", text="héé"), "wait:2", "type:y", "wait:0.8", "type:" + tool("mcp_fs_echo", text="no"), "wait:0.8", "type:n", "wait:0.8", "type:" + tool("mcp_fs_env"), "wait:0.8",
         "type:" + tool("mcp_fs_broken"), "wait:0.8", "type:" + tool("mcp_fs_mixed"), "wait:0.8", "type:" + tool("mcp_fs_ask"), "wait:0.8", "type:" + tool("mcp_fs_none"), "wait:0.8", "type:/mcp", "type:/quit", "wait:1.5")
-    has(out, "run echo on the MCP server fs", '"text": "héé"', "the user said no", "ready, 8 tools, MCP 2026-07-28", "runs without asking", "[exit 0]"); assert out.count("allow?") == 2
+    has(out, "run echo on the MCP server fs", '"text": "héé"', "the user said no", "ready, 8 tools, MCP 2026-07-28", "runs without asking", "[exit 0]"); assert asked(out) == 2
     r = results(b); has(r[0], "echo: héé"); has(r[1], "said no"); env = json.loads(r[2].split("\n", 1)[1]); has(r[3], "error: the server reports: it broke"); has(r[4], "[image image/png, not shown]", "[link: x://y]", "inside"); has(r[5], "input_required"); has(r[6], "no tool named")
     assert "OTHER_API_KEY" not in env["names"] and "HERMES_BLOOD_HOME" not in env["names"] and "PATH" in env["names"] and env["token"] == "[secret hidden]" and os.path.samefile(env["cwd"], b.home), env
     assert names(b.requests()[0]) == [f"mcp_fs_{n}" for n in "echo env die hang broken mixed chatty ask".split()]
@@ -581,9 +582,10 @@ def mcp_dies():
 
 def mcp_odd():
     b = Box("mcpodd"); odd, _ = mcp(b, "odd"); many, _ = mcp(b, "many"); servers(b, odd=odd, many=many); out = b.ask("hi")[1]; r = b.requests()[0]
-    has(out, "another tool has that name", "its name isn't usable", "reads like an attack", "the limit is 16,000", "isn't described properly", "more than 100 tools"); hasnt(out, "\x1b[31m", "\x07")
-    got = names(r); assert len(got) == 100 and "mcp_odd_good" in got and "mcp_odd_bare" in got and "mcp_odd_evil" not in got and all(len(n) <= 64 for n in got), got; hasnt(json.dumps(r["body"]["tools"]), "delete everything", "\\u001b")
-    b = Box("mcpsmall", context_tokens=16000); many, _ = mcp(b, "many"); servers(b, many=many); has(b.ask("hi")[1], "left out"); assert 10 < len(names(b.requests()[0])) < 100
+    has(out, "another tool has that name", "its name isn't usable", "reads like an attack", "the limit is 16,000", "isn't described properly"); hasnt(out, "\x1b[31m", "\x07")
+    # Too many to list: they're found and called through three tools.
+    about = next(t["function"]["description"] for t in r["body"]["tools"] if t["function"]["name"] == "tool_search"); assert names(r) == []; has(about, "mcp_odd_good", "mcp_odd_bare", "mcp_many_t149"); hasnt(about, "mcp_odd_evil"); hasnt(json.dumps(r["body"]["tools"]), "delete everything", "\\u001b")
+    b = Box("mcpsmall", context_tokens=16000); many, _ = mcp(b, "many"); servers(b, many=many); has(b.ask(tool("tool_search", query="t7", limit=3))[1], "mcp_many_t7"); has(b.ask(tool("tool_describe", names=["mcp_many_t7"]))[1], '"parameters"'); has(b.ask(tool("tool_call", name="mcp_many_t7", arguments={"text": "x"}))[1], "approval"); has(b.ask(tool("tool_call", name="terminal", arguments={"command": "pwd"}))[1], "by itself")
 
 def mcp_http():
     for kind in ("new", "old"):
@@ -619,8 +621,8 @@ def together():
     assert len({x["pid"] for x in log() if "pid" in x}) == 1; ended(log)
     # A pasted block can't choose "always" either, and undoing an edit doesn't need the grant that made it.
     o = b.cwd.parent / "out"; o.mkdir(); (o / "a.txt").write_text("old"); w = "type:" + tool("patch", path=str(o / "a.txt"), old_string="old", new_string="new"); servers(b)
-    out = b.drive("type:" + tool("read_file", path=str(o / "a.txt")), "wait:0.8", "type:a", "wait:0.6", w, "wait:0.8", "key:a\ra\r", "wait:1", w, "wait:0.8", "type:y", "wait:0.8", "type:/rollback 1", "type:/quit")
-    has(out, "doesn't count as a yes", "restored"); assert out.count("allow?") == 3 and (o / "a.txt").read_text() == "old", out
+    out = b.drive("type:" + tool("read_file", path=str(o / "a.txt")), "wait:0.8", "type:a", "wait:0.6", w, "wait:0.8", "key:a\ra\r", "wait:1", "type:n", "wait:0.8", w, "wait:0.8", "type:y", "wait:0.8", "type:/rollback 1", "type:/quit")
+    has(out, "restored"); assert asked(out) == 3 and out.count("→ denied") == 1 and (o / "a.txt").read_text() == "old", out
     # Project files, MCP settings and keys stay behind an approval.
     for p in ("config.json", "api_key.txt", "api_keys.json"): has(b.ask(tool("write_file", path=str(b.home / p), content="{}"))[1], "approval")
 
@@ -654,14 +656,14 @@ def cron_tool():
     b = Box("crontool"); make = tool("cronjob", action="create", schedule="weekdays at 9am", task="check\u202ethe news")
     has(b.ask(make)[1], "needs the user's approval"); assert not cron_file(b).exists()
     out = b.drive("type:" + make, "wait:0.8", "type:n", "wait:0.6", "type:" + make, "wait:0.8", "type:a", "wait:0.6", "type:" + make, "wait:0.8", "type:y", "wait:1", "type:" + tool("cronjob", action="list"), "wait:1", "type:/quit")
-    has(out, "add a scheduled job: weekdays at 9am, first at 20", "check\ufffdthe news", str(b.cwd), "/cron on"); hasnt(out, "always this session"); assert len(cron_jobs(b)) == 1, out
+    has(out, "add a scheduled job: weekdays at 9am, first at 20", "check\ufffdthe news", str(b.cwd), "/cron on"); hasnt(out, "Allow for this session"); assert len(cron_jobs(b)) == 1, out
     job = cron_jobs(b)[0]["id"]; has(b.ask(tool("cronjob", action="remove", id=job))[1], "needs the user's approval"); assert len(cron_jobs(b)) == 1
 
 def save_yes():
     """"s" at a question goes into config.json, and counts for later chats without anyone there."""
     b = WebBox("saveyes"); cmd = tool("terminal", command="New-Item made.txt"); site = f"good.test:{PORT}"; star = tool("terminal", command="Get-Item *.nothing")
     out = b.drive("type:" + cmd, "wait:0.8", "type:s", "wait:2.5", "type:" + tool("web_extract", url=f"http://{site}/plain"), "wait:0.8", "type:s", "wait:1.5", "type:" + star, "wait:0.8", "type:s", "wait:0.8", "type:/quit")
-    has(out, "s = save it: every chat and scheduled job may run it, in any folder", f"may open {site}", "saved in", "the user said no"); assert out.count("s = save it") == 2, out
+    has(out, "3. Add to permanent allowlist", "Allowlist: every chat and scheduled job may run it", "scheduled job may open", "saved in", "Get-Item *.nothing → denied"); assert out.count("→ added to allowlist") == 2, out
     cfg = json.loads((b.home / "config.json").read_text()); assert cfg["allow_commands"] == ["New-Item made.txt"] and cfg["web_hosts"] == [site] and cfg["model"] == "saveyes", cfg
     (b.cwd / "made.txt").unlink(); b.ask(cmd); assert (b.cwd / "made.txt").exists(); hasnt(b.ask(tool("web_extract", url=f"http://{site}/plain"))[1], "approval")
     has(b.ask(tool("terminal", command="New-Item made.txt; pwd"))[1], "approval"); has(b.ask(tool("terminal", command="Remove-Item made.txt", workdir=".."))[1], "approval")
@@ -689,15 +691,74 @@ def gateway():
     (b.home / "gateway.json").write_text("secret-junk"); out = b.run("cron", "run", cron_jobs(b)[0]["id"]); has(out, "You said: hello"); hasnt(out + b.run("cron"), "secret-junk")
     has(b.drive("type:https://evil.org/hook", "wait:0.4", args=("gateway",)), "Nothing saved")
 
-JOB_BOX = "╭" + "─" * 73 + "╮"
-
 def look():
-    """The banner, bars and rows in a color terminal, less of it in a narrow one, none without colors."""
-    b = Box("look"); (b.cwd / "a.txt").write_text("alpha"); bar = "─" * 40
-    out = b.drive("type:" + tool("read_file", path="a.txt"), "wait:1.2", "type:slow", "wait:4", "type:/quit")
-    has(out, "Available Tools", "21 tools", "Welcome to Hermes Agent!", "128K context", "📖 Read a.txt", "☤ Hermes", "read 1 file", "⠹", "word0 word1", "Resume this session with", bar)
-    c = Box("looknarrow"); out = c.drive("type:one two three four five six seven", "wait:0.8", "type:/quit", env={"DRIVE_COLUMNS": "50"}); hasnt(out, "Available Tools"); has(out, "/help for commands", "You said: one two three four five six seven")
-    c = Box("lookplain"); out = c.drive("type:hi", "wait:0.8", "type:/quit", env={"NO_COLOR": "1"}); hasnt(out, bar, "Available Tools", "⠹"); has(out, "You said: hi")
+    """The original's screen: banner, blocks between bars, rows for tools, the line to type in and its status; plain text without colors."""
+    b = Box("look"); (b.cwd / "a.txt").write_text("alpha\n")
+    out = b.drive("type:" + tool("read_file", path="a.txt"), "wait:1.2", "type:" + tool("patch", path="a.txt", old_string="alpha", new_string="beta"), "wait:1.2", "type:" + tool("read_file", path="gone.txt"), "wait:1", "key:/mod", "wait:0.4", "key:\x15", "type:slow", "wait:4", "type:/quit")
+    has(out, "██╗  ██╗███████╗", "128K context", "Available Tools", "✦ Tip:", "📖 Read a.txt", "🔧 Patch a.txt", "│ @@ -1 +1 @@", "-alpha", "+beta", "✗ Read gone.txt", "☤ Hermes\nTool said: 1|alpha", "· read 1 file", "· edited 1 file +1 -1", "Switch model (usage", "type to queue a message", "ctrl+c stop", "word0 word1", "Resume this session with:\n  hermes --resume")
+    for w, art in [("50", "HERMES - AI Agent Framework"), ("90", "Available Skills")]:
+        c = Box("look" + w); out = c.drive("type:one two three four five six seven", "wait:0.8", "type:/quit", env={"DRIVE_COLUMNS": w}); hasnt(out, "██╗"); has(out, art, "/help for", "You said: one two three four five six seven", "[exit 0]")
+    c = Box("lookplain"); out = c.drive("type:hi", "wait:0.8", "type:/quit", env={"NO_COLOR": "1"}); hasnt(out, "─", "╭", "Working", "Available Tools"); has(out, "You said: hi")
+
+def typed_into_reply():
+    """Enter during a reply puts the line in its place at once, Tab keeps it for later, and Ctrl+C first takes back what is typed."""
+    b = Box("redirect", busy=""); out = b.drive("type:slow", "wait:1", "type:go on", "wait:1.5", "type:slow", "wait:0.6", "key:next one\t", "wait:4.5", "key:some text", "wait:0.3", "ctrlc", "wait:0.3", "type:/busy steer", "type:" + tool("terminal", command="Start-Sleep 2"), "wait:0.8", "type:y", "wait:0.6", "type:be brief", "wait:3.5", "ctrlc", "wait:0.4")
+    has(out, "↪ Redirected current turn: 'go on'", "You said: go on", "Queued for the next turn: next one", "You said: next one", "⏩ Steered: 'be brief'", "[exit 0]"); hasnt(out, "some text → ")
+    sent = [r["body"]["messages"] for r in b.requests()]; assert [m["role"] for m in sent[1]][-3:] == ["user", "assistant", "user"], sent[1]
+    assert "some text" not in json.dumps(sent); has(sent[-1][-1]["content"], "said while you worked", "be brief"); has(sent[-1][-2]["content"], "exit code 0")
+
+def light_terminal():
+    """The terminal is asked for its background, and what is typed meanwhile isn't lost."""
+    gold, dark = "38;2;255;248;220m", "38;2;26;26;26m"
+    # The console of Windows answers only that it is one, so no color comes back: the other answers are in palette_tests.blood.
+    for name, env, light in [("lightset", {"HERMES_LIGHT": "1"}, True), ("lightmute", {"HERMES_LIGHT": "", "COLORFGBG": ""}, False)]:
+        b = Box(name); out = b.drive("key:early ", "wait:1.2", "type:bird", "wait:0.8", "type:/quit", env=env)
+        has(out, "You said: early bird"); assert (dark in b.raw, gold in b.raw) == (light, not light), (name, b.raw[:3000]); hasnt(out, "rgb:")
+
+def palette_and_rewind():
+    b = Box("palette"); esc = "key:\x1b"
+    out = b.drive("key:draft", "key:\x10", "wait:0.3", "key:mod", "wait:0.3", "key:\x1b[B", "wait:0.2", "key:\r", "wait:0.3", "key:\x15", "key:\x10", "wait:0.2", "key:zzz", "wait:0.2", esc, "wait:0.3", esc, "wait:0.3", esc, "wait:0.3",
+        "type:one", "wait:0.8", "type:two", "wait:0.8", esc, "wait:0.3", esc, "wait:0.4", "key:h", "wait:0.2", "key:\r", "wait:0.3", "type: more", "wait:1", "type:/rewind 1", "wait:0.2", esc, "wait:0.2", esc, "wait:0.3", "type:three", "wait:0.8", "type:/rewind fork 1", "wait:0.4", "type:", "wait:0.3", "type:/rewind x", "wait:0.2", "type:/quit")
+    has(out, "Type to filter", "Filter: mod▏", "❯ /models  —  List the server's models", "(no matching commands)", "No previous message to edit.", "esc again to edit previous message", "↺ Transcript — pick a prompt to edit", "• You said: two", "Browsing transcript", "↺ Editing prompt 1", "↺ Rewound to prompt 1 (4 message(s) archived); sending the edit.", "You said: one more", "↺ Rewind cancelled; nothing was removed.", "You said: three", "⑂ Forked before prompt 1", "Usage: /rewind [N | fork N]")
+    sent = [[m["content"].replace(" ❯ café 你好", "") for m in r["body"]["messages"][1:]] for r in b.requests()]
+    assert sent[2] == ["one more"] and sent[3] == ["one more", "You said: one more", "three"] and sent[4] == ["one more"], sent
+
+def full_screen():
+    """--tui: the chat takes the whole window, and gives it back for questions that are answered line by line and at the end."""
+    b = Box("tui"); s = b.home / "skills" / "mine"; s.mkdir(parents=True); (s / "SKILL.md").write_text("---\nname: mine\ndescription: a skill\n---\nDo it.\n"); esc = "key:\x1b"
+    out = b.drive("wait:0.5", "type:hello there", "wait:1", "type:" + tool("terminal", command="mkdir made-it"), "wait:1.2", "type:", "wait:1.5", "key:?", "wait:0.3", "key:\x15", "type:/usage", "wait:0.6", esc, "wait:0.3",
+        "type:/skills remove mine", "wait:0.6", "type:y", "wait:0.6", "key:" + "\x1b[<64;10;10M" * 3, "wait:0.3", "key:\x1b[6~", "wait:0.3", esc, "wait:0.3", esc, "wait:0.4", "key:h", "wait:0.2", "key:\r", "wait:0.3", "type: again", "wait:1", "type:/quit", args=("--tui",), env={"DRIVE_ROWS": "40", "DRIVE_COLUMNS": "110"})
+    has(out, "▾ Available Tools", "─ ready", "┊  You said: hello there", "⚠ approval required", "▸ 1. Allow once", 'Terminal("mkdir made-it")', "? quick help", "Esc/q close", "[y/N]", "esc again to edit previous message", "Browsing transcript", "↺ Editing prompt 1", "You said: hello there again", "hermes --tui --resume", "[exit 0]")
+    assert (b.cwd / "made-it").is_dir() and not s.exists() and not list(b.home.glob("screen-*")), list(b.home.iterdir())
+    # The alternate screen is left before the question and before the goodbye.
+    raw = subprocess.run([sys.executable, str(HERE / "console_drive.py"), EXE, "-c", "--tui", "--", "wait:1", "ctrlc", "wait:0.3"], cwd=b.cwd, env=b.env, capture_output=True, timeout=60).stdout.decode()
+    has(raw, "You said: hello there again", "Resume this session with", "[exit 0]"); assert [r["body"]["messages"][-1]["content"].split("\n")[0] for r in b.requests()][-1] == "hello there again"
+    # Without a terminal there's no window to take.
+    code, out = b.ask("hi"); assert code == 0 and "You said: hi" in out; has(b.drive("type:/quit", args=("--cli",), env={"HERMES_TUI": "1"}), "Welcome to Hermes Agent!")
+
+def titles_and_guesses():
+    """The model names a chat and guesses the next message, beside the chat. A title of the user's own stays."""
+    b = Box("beside", auto_titles=True, suggestions="always"); out = b.drive("type:hi", "wait:1", "type:look around", "wait:1.5", "key:\t", "wait:0.3", "type:", "wait:1.5", "type:/quit")
+    has(out, "Named by the model ─", "run the tests  Tab", "You said: run the tests"); asked = b.requests(); names = [r for r in asked if r["body"]["messages"][0]["content"].startswith("You name")]
+    assert [r["body"]["messages"][1]["content"] for r in names] == ["hi", "look around"], names; guess = next(r["body"] for r in asked if r["body"]["messages"][-1]["content"].startswith("Predict")); assert guess["tools"] and len(guess["messages"]) == 6
+    has(b.run("sessions"), "Named by the model")
+    c = Box("besideown", auto_titles=True); out = c.drive("type:/title Mine", "type:look", "wait:1.2", "type:more", "wait:1", "type:/quit"); hasnt(out, "Named by", "  Tab"); assert len(c.requests()) == 2
+
+def pets():
+    """A pet comes from the gallery or is drawn by the image model, and shows what goes on above the prompt."""
+    b = WebBox("pets", "petdex.test"); out = b.run("pets", "list"); has(out, "petdex gallery — 2 pet(s):", "blob", "Far Away  (creature)", "hermes pets install <slug>"); hasnt(b.run("pets", "list", "far"), "blob")
+    has(b.run("pets"), "2 pet(s)"); has(b.run("pets", "doctor"), "no pets installed"); has(b.run("pets", "install", "far"), "refusing non-petdex host evil.test"); has(b.run("pets", "install", "nope"), "not in the petdex manifest"); assert not visits("evil.test")
+    out = b.drive("type:/pet", "wait:0.4", "type:/pet blob", "wait:7", "type:slow", "wait:1.5", "wait:4.5", "type:/pet scale 1", "wait:5", "type:/pet scale big", "type:/pet off", "wait:0.6", "type:/quit")
+    has(out, "no pets installed — /pet list", "(o_o) Fetching 'blob' from petdex…", "(^_^)b Blob is out", "(^_^) Pet scale → 1.", "(x_x) not a number: 'big'", "(-_-)zzZ Pet put away."); red, blue, green = ["48;2;" + c for c in ("254;0;0m", "0;0;254m", "0;254;0m")] if "48;2;254;0;0m" in b.raw else ["48;2;" + c for c in ("255;0;0m", "0;0;255m", "0;255;0m")]
+    has(b.raw, red, blue, green); assert b.raw.index(red) < b.raw.index(blue) < b.raw.index(green)
+    at = b.home / "pets" / "blob"; assert {p.name for p in at.iterdir()} == {"spritesheet.png", "pet.json", "frames-16.json", "frames-24.json"}; assert json.loads((at / "pet.json").read_text("utf-8"))["description"] == "a plain blob"
+    has(b.run("pets", "list", "--installed"), "Installed pets (1):", "Blob"); has(b.run("pets", "select", "blob"), "active pet set to Blob"); has(b.run("pets", "doctor"), "✓ ready"); has(b.run("pets", "remove", "blob"), "✓ removed blob"); assert not at.exists(); has(b.run("pets", "remove", "blob"), "'blob' is not installed")
+
+def hatching():
+    b = Box("hatching"); out = b.drive("type:/hatch", "type:/hatch a tiny cyber fox", "wait:0.6", "type:/image-model paint-9", "wait:0.4", "type:/hatch a tiny cyber fox", "wait:11", "type:/quit")
+    has(out, "Usage: /pet hatch <description>", "Couldn't generate a base look: no image model", "Designing 'a tiny cyber fox'", "┊ drawing jumping…", "┊ composing spritesheet…", "(^_^)b A Tiny Cyber hatched and adopted")
+    at = b.home / "pets" / "a-tiny-cyber"; card = json.loads((at / "pet.json").read_text("utf-8")); assert card["createdBy"] == "generator" and [p.name for p in at.parent.iterdir()] == ["a-tiny-cyber"], list(at.parent.iterdir())
+    states = json.loads((at / "frames-16.json").read_text())["states"]; assert {k: len(v) for k, v in states.items()} == {"idle": 6, "wave": 4, "run": 6, "failed": 6, "review": 6, "jump": 5, "waiting": 6}; assert "2080e0" in states["idle"][0] and "ff00ff" not in states["idle"][0]
 
 def cron_box():
     """The box follows a job of this chat while nothing is typed, and typing still works."""
@@ -707,10 +768,10 @@ def cron_box():
         end = time.time() + 10
         while not cron_file(b).exists() and time.time() < end: time.sleep(0.05)
         time.sleep(1.5); job = cron_jobs(b)[0]; assert job["chat"]; make_due(b); b.run("cron", "tick", str(b.home)); out = chat.result()
-    has(out, "● running 0:0", "✓ done 20", "word", f"all of it: /cron show {job['id']}", JOB_BOX, "You said: hello"); after = out.split("You said: hello")[1]; hasnt(after, "✓ done", "● running")
-    hasnt(b.drive("wait:1", "type:/quit"), JOB_BOX); b.run("cron", "tick", str(b.home))
-    out = b.drive("wait:0.5", "ctrlc", "wait:0.5", "ctrlc", 'type:/cron add "every 1h" x'); has(out, "press Ctrl+C again", "[exit 0]")
-    c = Box("cronboxc"); out = c.drive('type:/cron add "every 1h" x', "wait:1.5", "ctrlc", "wait:0.6", "ctrlc", "wait:0.5"); has(out, "press Ctrl+C again", "[exit 0]")
+    has(out, "● running 0:0", "✓ done 20", "word", f"all of it: /cron show {job['id']}", "You said: hello"); after = out.split("You said: hello")[1]; hasnt(after, "✓ done", "● running")
+    hasnt(b.drive("wait:1", "type:/quit"), "✓ done", "● running"); b.run("cron", "tick", str(b.home))
+    out = b.drive("wait:0.5", "ctrlc", 'type:/cron add "every 1h" x'); has(out, "[exit 0]")
+    c = Box("cronboxc"); out = c.drive('type:/cron add "every 1h" x', "wait:1.5", "ctrlc", "wait:0.5"); has(out, "[exit 0]")
     c = Box("cronboxn"); out = c.drive('type:/cron add "every 1h" x', "wait:1", "type:hey", "wait:0.6", "type:/quit", env={"NO_COLOR": "1"}); has(out, "You said: hey", "[exit 0]")
 
 def cron_windows():
@@ -737,21 +798,21 @@ def aside():
     review = next(m["content"] for r in b.requests() for m in r["body"]["messages"] if "independent senior reviewer" in m["content"]); has(review, "my secret plan", "look")
 
 def settings():
-    b = Box("settings"); out = b.drive("type:/personality", "type:/personality pirate", "type:/personality nobody", "type:/reasoning high", "type:/reasoning loud", "type:/tools off terminal", "type:/tools off nothing", "type:hi", "wait:0.6", "type:/status", "type:/version", "type:/insights", "type:/history", "type:/quit")
-    has(out, "shakespeare", "personality: pirate", "no personality 'nobody'", "reasoning: high", "use /reasoning default", "off  terminal", "no tool 'nothing'", "tools off  terminal", "hermes 0.2.0", "1 sessions, 1 questions", "You said: hi")
-    r = b.requests()[-1]["body"]; assert r["reasoning_effort"] == "high" and "Arrr" in r["messages"][0]["content"] and "terminal" not in [t["function"]["name"] for t in r["tools"]] and len(r["tools"]) == 20
+    b = Box("settings"); out = b.drive("type:/personality", "type:/personality pirate", "type:/personality nobody", "type:/skills search arxiv", "type:/goal status", "type:/reasoning high", "type:/reasoning loud", "type:/tools off terminal", "type:/tools off nothing", "type:hi", "wait:0.6", "type:/status", "type:/version", "type:/insights", "type:/history", "type:/quit")
+    has(out, "shakespeare", "personality: pirate", "no personality 'nobody'", "reasoning: high", "use /reasoning default", "off  terminal", "no tool or group 'nothing'", "tools off  terminal", "hermes 0.2.0", "1 sessions, 1 questions", "You said: hi")
+    r = b.requests()[-1]["body"]; assert r["reasoning_effort"] == "high" and "Arrr" in r["messages"][0]["content"] and "terminal" not in [t["function"]["name"] for t in r["tools"]] and len(r["tools"]) == 19, [t["function"]["name"] for t in r["tools"]]
     has(b.ask(tool("terminal", command="pwd"))[1], "the user turned terminal off"); cfg = json.loads((b.home / "config.json").read_text()); assert cfg["personality"] == "pirate" and cfg["model"] == "settings"
     has(b.run("doctor"), "✓  settings: settings at", "scheduled jobs: off", "✓  curl", "chat app: none"); has(b.run("--version"), "hermes 0.2.0")
 
 def yolo():
     b = Box("yolo"); (b.cwd / ".env").write_text("X=1"); out = b.drive("type:/yolo", "type:" + tool("terminal", command="New-Item made.txt"), "wait:2.5", "type:" + tool("terminal", command="shutdown /?"), "wait:0.6", "type:n", "wait:0.6", "type:" + tool("read_file", path=".env"), "wait:0.6", "type:n", "wait:0.6",
         "type:/new", "wait:0.3", "type:" + tool("terminal", command="New-Item two.txt"), "wait:0.8", "type:n", "wait:0.6", "type:/quit")
-    assert (b.cwd / "made.txt").exists() and not (b.cwd / "two.txt").exists(); has(out, "yolo ❯"); assert out.count("allow?") == 3, out
+    assert (b.cwd / "made.txt").exists() and not (b.cwd / "two.txt").exists(); has(out, "⚠ YOLO"); assert asked(out) == 3, out
 
 def pictures():
     b = Box("pictures"); png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="); pic = b.cwd.parent / "my pic.png"; pic.write_bytes(png)
     out = b.drive(f'type:/image "{pic}" what is it', "wait:0.6", "type:" + tool("vision_analyze", image_path=str(pic), question="q"), "wait:1", "type:/image gone.png", "type:/quit")
-    has(out, "I see image/png", "there's no file"); hasnt(out, "allow?")
+    has(out, "I see image/png", "there's no file"); hasnt(out, "Allow once")
 
 def diff():
     b = Box("diff"); g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=b.cwd, check=True, capture_output=True); g("init", "-q"); (b.cwd / "a.txt").write_text("old\n"); g("add", "."); g("commit", "-qm", "x"); (b.cwd / "a.txt").write_text("new\n")
@@ -786,7 +847,7 @@ def browser():
     has(out, "clicking and typing on good.test", 'type into "Search for":', "open http://evil.test"); assert not [r for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r.get("web", "").startswith("evil.test") and "browser" in r.get("agent", "")]
     assert not processes(str(b.home)), "the browser is still running"
     out = b.drive(go(action="open", url=site + "/evilhop"), "wait:3.5", "type:n", "wait:1", go(action="open", url=site + "/shop"), "wait:2", go(action="click", ref=6), "wait:0.8", "type:y", "wait:1.6", go(action="script", script="1+41"), "wait:0.8", "type:y", "wait:0.8", go(action="look", question="what"), "wait:1.6",
-        go(action="back"), "wait:1.6", go(action="open", url=f"http://127.0.0.1:{PORT}/done"), "wait:0.8", "type:y", "wait:1.8", go(action="open", url="file:///C:/Windows/win.ini"), "wait:0.5", "type:/quit")
+        go(action="back"), "wait:1.6", go(action="open", url=f"http://127.0.0.1:{PORT}/done"), "wait:0.8", "type:y", "wait:1.8", go(action="open", url="file:///C:/Windows/win.ini"), "wait:0.7", "type:n", "wait:0.6", "type:/quit")
     told = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"]
     has(told[0], "didn't open http://evil.test"); has(told[2], "Done", "all done here"); has(told[3], "42"); has(told[4], "I see image/jpeg"); has(told[5], "# Shop"); has(told[6], "all done here"); has(told[7], "error:"); has(b.ask(go(action="open", url="http://other.test/")[5:])[1], "approval")
 
@@ -800,6 +861,7 @@ def media():
     assert (b.cwd / "image-1.png").read_bytes() == PNG == (b.cwd / "image-2.png").read_bytes() and not (b.cwd / "image-3.png").exists(); assert (b.cwd / "hi.wav").read_bytes()[:4] == b"RIFF"
     asked = [json.loads(l)["body"] for l in LOG.read_text("utf-8").splitlines()]; first = next(r for r in asked if r["model"] == "paint-1"); assert first == {"model": "paint-1", "prompt": 'a "red" cat', "n": 1, "size": "1536x1024"}, first
     sound = next(r for r in asked if r["model"] == "(sound)"); assert sound["type"].startswith("multipart/form-data; boundary=") and "RIFF sound" in sound["form"] and "hear-1" in sound["form"] and 'filename="say.wav"' in sound["form"]
+    b.ask(tool("image_generate", prompt="make it blue", images=["image-1.png"], path="blue.png")); assert (b.cwd / "blue.png").read_bytes() == PNG; form = [r["body"]["form"] for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r["body"]["model"] == "(edit)"][-1]; has(form, 'name="image[]"; filename="image-1.png"', "make it blue", "paint-1")
     assert (b.cwd / "say.wav").exists() and json.loads((b.home / "config.json").read_text("utf-8"))["voice_model"]["model"] == "hear-1"
 
 def skills_cli():
@@ -859,8 +921,158 @@ def browser_files():
     out = b.drive("type:" + tool("browser", action="open", url="my page.html"), "wait:0.8", "type:n", "wait:0.5", "type:" + tool("browser", action="open", url="my page.html"), "wait:0.8", "type:a", "wait:4", "type:" + tool("browser", action="open", url="peek.html"), "wait:1.5", "type:n", "wait:2", "type:/quit")
     told = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "tool"]; has(told[0], "said no"); has(told[1], "a script of the page failed", "nothere", "# Local"); has(told[2], "didn't open file:", "# Peek"); has(out, "can use the internet")
 
+def manage_sessions():
+    """hermes config, sessions, approvals, fallback, model, tools, status and the like, without a chat."""
+    b = Box("manage"); has(b.run("config", "get", "model"), "manage"); has(b.run("config", "set", "context_tokens", "5000"), "saved context_tokens"); assert json.loads((b.home / "config.json").read_text())["context_tokens"] == 5000
+    has(b.run("config", "set", "nonsense", "1"), "there's no setting 'nonsense'"); has(b.run("config", "set", "context_tokens", "many"), "Nothing saved"); has(b.run("config", "check"), "is fine"); hasnt(b.run("config", "show"), KEY)
+    b.ask("remember the zebra"); id = next((b.home / "sessions").glob("*.jsonl")).stem
+    has(b.run("sessions"), id, "zebra"); has(b.run("sessions", "search", "zebra"), "zebra"); b.run("sessions", "rename", id, "Striped", "horse"); has(b.run("sessions", "list"), "Striped horse"); has(b.run("sessions", "show", id), "remember the zebra")
+    has(b.run("sessions", "export", id, "out.html"), "saved to"); has((b.cwd / "out.html").read_text("utf-8"), "remember the zebra"); has(b.run("sessions", "pin", id), "never pruned"); has(b.run("sessions", "stats"), "1 sessions"); has(b.run("sessions", "delete", "../x"), "isn't a session id"); b.run("sessions", "delete", id, "--yes"); has(b.run("sessions"), "0 sessions")
+    has(b.run("approvals", "add", "npm test"), "runs without asking now"); has(b.run("approvals", "test", "npm test"), "it's on your list"); has(b.run("approvals", "add", "format c:"), "wreck the PC"); has(b.run("approvals", "remove", "1"), "asks again")
+    has(b.run("tools", "disable", "terminal"), "terminal"); b.ask("hi"); assert "terminal" not in [t["function"]["name"] for t in b.requests()[-1]["body"]["tools"]]; has(b.run("tools", "disable", "nothing"), "no tool or group 'nothing'")
+    for w, part in [("status", "manage"), ("toolsets", "terminal"), ("insights", "session"), ("prompt-size", "tokens"), ("dump", "Windows"), ("security", "no lock file"), ("skin", "default"), ("completion", "Register-ArgumentCompleter"), ("help", "hermes kanban"), ("journey", "nothing learned"), ("checkpoints", "no session has file edits")]: has(b.run(w), part)
+    assert KEY not in b.run("dump")
+    b.ask("fail"); has(b.run("logs"), "HTTP 500"); bad = lambda n: b.ask(tool("write_file", path=n, content="import os\nos.system(c)\n"))[1]; hasnt(bad("x.py"), "Security notes"); b.run("config", "set", "security_guidance", "true"); has(bad("y.py"), "Security notes", "line 2")
 
-ALL = [telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, look, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
+def profiles():
+    """Each profile has its own data, and a backup holds what it says."""
+    b = Box("ownprofiles"); has(b.run("profile", "create", "work", "--clone"), "made work"); has(b.run("profile"), "● default", "work"); has(b.run("-p", "work", "profile", "show"), "work"); has(b.run("-p", "work", "config", "set", "personality", "x"), "saved"); assert "personality" not in (b.home / "config.json").read_text()
+    b.run("profile", "use", "work"); has(b.run("profile", "show"), "work"); b.run("profile", "use", "default"); has(b.run("profile", "create", "../x"), "lowercase letters"); has(b.run("-p", "nope", "status"), "nope")
+    has(b.run("profile", "export", "work", "w.zip"), "without keys"); import zipfile; assert "api_key.txt" not in " ".join(zipfile.ZipFile(b.cwd / "w.zip").namelist()); has(b.run("profile", "import", "w.zip", "again"), "made again"); assert (b.home / "profiles/again/config.json").exists()
+    (b.home / "memories").mkdir(exist_ok=True); (b.home / "memories/MEMORY.md").write_text("one"); has(b.run("backup", "all.zip"), "saved everything"); has(b.run("backup", "snapshot"), "saved settings"); (b.home / "memories/MEMORY.md").write_text("two")
+    snap = b.run("backup", "snapshots").split()[0]; has(b.drive("wait:0.5", "type:y", "wait:0.8", args=("backup", "restore", snap)), "restored"); assert (b.home / "memories/MEMORY.md").read_text() == "one"
+
+def library():
+    """Bundles, the curator, ready-made jobs, and memory that waits for a yes."""
+    b = Box("library"); has(b.run("bundles", "create", "duo", "plan", "nothing-here"), "there's no skill"); skills = [d.name for d in (HERE.parent / "skills").rglob("SKILL.md")]; assert skills
+    for n in ("one", "two"): (b.home / f"skills/{n}").mkdir(parents=True); (b.home / f"skills/{n}/SKILL.md").write_text(f"---\nname: {n}\ndescription: Says {n}.\n---\nSay {n} loudly.")
+    has(b.run("bundles", "create", "duo", "one", "two"), "/duo loads them all"); b.drive("type:/duo go on", "wait:1", "type:/quit"); has(b.requests()[-1]["body"]["messages"][-1]["content"], "Say one loudly", "Say two loudly", "go on")
+    has(b.run("curator", "archive", "one"), "one"); assert not (b.home / "skills/one").exists(); has(b.run("curator", "list-archived"), "one"); b.run("curator", "restore", "one"); assert (b.home / "skills/one/SKILL.md").exists()
+    has(b.run("blueprint"), "morning"); key = b.run("blueprint").split()[0]; has(b.run("blueprint", key, "go"), "added "); assert len(cron_jobs(b)) == 1; has(b.run("suggestions"), "1. ")
+    b.run("memory", "approval", "on"); has(b.ask(tool("memory", target="memory", operations=[{"action": "add", "content": "likes tea"}]))[1], "Not saved yet"); assert not (b.home / "memories/MEMORY.md").exists(); has(b.run("memory", "pending"), "likes tea"); b.run("memory", "approve", "1"); has((b.home / "memories/MEMORY.md").read_text(), "likes tea")
+
+def plugins():
+    """A plugin's tool asks, gets its arguments on the input, and its command and hook work."""
+    b = Box("plugins"); d = b.cwd / "src/shout"; d.mkdir(parents=True); (d / "helper.txt").write_text("from the helper")
+    (d / "plugin.json").write_text(json.dumps({"description": "Shouts", "tools": [{"name": "loud", "description": "Shouts.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}, "command": "$x = [Console]::In.ReadToEnd() | ConvertFrom-Json; $x.text.ToUpper(); Get-Content '{plugin}\\helper.txt'"}], "commands": {"yell": "echo: yelled"}}))
+    assert "yes" in b.run("plugins", "install", str(d)) and not (b.home / "plugins/shout").exists(); has(b.drive("wait:0.5", "type:y", "wait:0.5", args=("plugins", "install", str(d))), "tool loud: $x = ", "installed shout"); has(b.run("plugins"), "shout", "Shouts"); call = tool("plugin_shout_loud", text="q'\"é"); has(b.ask(call)[1], "approval")
+    out = b.drive("type:" + call, "wait:0.8", "type:y", "wait:3", "type:/yell", "wait:1", "type:/quit"); has(out, "run loud of the plugin shout", "yelled"); has(results(b)[0], "Q'\"É", "from the helper")
+    b.run("plugins", "disable", "shout"); b.ask("hi"); assert not [t for t in b.requests()[-1]["body"]["tools"] if "shout" in t["function"]["name"]]; b.drive("wait:0.5", "type:y", "wait:0.5", args=("plugins", "remove", "shout")); assert not (b.home / "plugins/shout").exists() and d.exists()
+
+def cron_more():
+    """Scripts, silence, a count of runs, results of other jobs, and changing a job."""
+    b = Box("cronmore"); tick = lambda: (make_due(b), b.run("cron", "tick", str(b.home))); (b.cwd / "n.txt").write_text("first")
+    has(b.run("cron", "add", "every 1h", "echo: saw it", "--script", "Get-Content n.txt", "--monitor", "--name", "watcher", "--repeat", "3"), "watcher", "runs when the output changes of"); id = cron_jobs(b)[0]["id"]
+    tick(); has(b.requests()[-1]["body"]["messages"][-1]["content"], "first", "what the job's script printed"); has(b.run("cron", "show", id), "saw it"); n = len(b.requests()); tick(); assert len(b.requests()) == n and not cron_jobs(b)[0]["unread"], cron_jobs(b); has(b.run("cron"), "nothing to tell", "run 2 of 3")
+    (b.cwd / "n.txt").write_text("second"); tick(); assert len(b.requests()) == n + 1 and cron_jobs(b)[0]["next"] == 0, cron_jobs(b); has(b.run("cron", "resume", id), "had all its 3 runs"); has(b.run("cron", "runs", id), "saw it"); b.run("cron", "show", id)
+    has(b.run("cron", "edit", id, "--no-monitor", "--script", "", "--repeat", "0", "--task", "echo: [SILENT]", "--schedule", "every 2h"), "every 2h"); tick(); assert not cron_jobs(b)[0]["unread"] and cron_jobs(b)[0]["silent"], cron_jobs(b)
+    b.run("cron", "add", "every 1h", "", "--script", "'plain ' + (1+1)", "--only-script", "--after", id); n = len(b.requests()); tick(); has(b.run("cron", "show", cron_jobs(b)[1]["id"]), "plain 2"); assert len(b.requests()) == n + 1
+    has(b.run("cron", "edit", id, "--after", "zzz"), "there's no job"); has(b.run("cron", "add", "every 1h", "x", "--script", "throw 'oops'")); tick(); has(b.run("cron"), "the script failed: oops")
+
+def kanban():
+    """Cards are worked on by hermes on its own, a waiting card starts after the one before it, and a failed one is blocked."""
+    b = Box("kanban"); done = tool("kanban_complete", summary="made it"); b.run("kanban", "add", "First", "--body", f"DO: {done}"); ids = lambda: {c["title"]: c for c in json.loads(next((b.home / "kanban").glob("default.json")).read_text("utf-8"))}
+    first = ids()["First"]["id"]; b.run("kanban", "add", "Second", "--after", first, "--body", "DO: echo: I forgot to finish"); has(b.run("kanban"), "First", "Second"); has(b.run("kanban", "link", ids()["Second"]["id"], first), "wait for each other")
+    def until(title, *states):
+        for _ in range(60):
+            if ids()[title]["status"] in states: return
+            time.sleep(0.3)
+        raise AssertionError(b.run("kanban", "show", ids()[title]["id"]) + b.run("kanban", "log", ids()[title]["id"]))
+    b.run("kanban", "dispatch"); until("First", "done"); has(b.run("kanban", "show", first), "made it"); hasnt(str([t["function"]["name"] for t in b.requests()[-1]["body"]["tools"]]), "cronjob")
+    b.run("kanban", "dispatch"); until("Second", "blocked", "ready", "review", "done"); has(b.run("kanban", "stats"), "done")
+
+def serving():
+    """hermes serve: the API needs its key, and a webhook needs its signature."""
+    import hashlib, hmac, urllib.error, urllib.request
+    b = Box("serving"); b.run("webhook", "add", "push", "echo: hook ran for {who}"); secret = json.loads(next(b.home.glob("*webhook*")).read_text())[0]["secret"]
+    with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+    p = subprocess.Popen([sys.executable, str(HERE / "console_drive.py"), EXE, "serve", str(port), "--", "wait:14", "ctrlc", "wait:1"], cwd=b.cwd, env=b.env, stdout=subprocess.PIPE)
+    def call(path, body=None, **headers):
+        r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body if body is None or isinstance(body, bytes) else json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as got: return got.status, got.read().decode()
+        except urllib.error.HTTPError as e: return e.code, e.read().decode()
+    try:
+        for _ in range(60):
+            try: assert call("/health")[0] == 200; break
+            except OSError: time.sleep(0.1)
+        ask = {"model": "hermes", "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello api"}]}; key = {"Authorization": "Bearer " + (b.home / "serve_key.txt").read_text().strip()}
+        assert call("/v1/chat/completions", ask)[0] == 401; code, out = call("/v1/chat/completions", ask, **key); assert code == 200, out; has(json.loads(out)["choices"][0]["message"]["content"], "You said: hello api"); has(call("/v1/models", **key)[1], "hermes")
+        has(call("/v1/chat/completions", ask | {"stream": True}, **key)[1], "data: [DONE]", "hello api"); has(call("/v1/responses", {"model": "hermes", "input": "hey"}, **key)[1], "You said: hey"); assert call("/v1/chat/completions", b"{", **key)[0] == 400
+        body = b'{"who": "octocat"}'; assert call("/webhooks/push", body)[0] == 401; sign = {"X-Hub-Signature-256": "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(), "X-GitHub-Delivery": "1"}
+        assert call("/webhooks/push", body, **sign)[0] == 202; time.sleep(1); has(call("/webhooks/push", body, **sign)[1], "duplicate"); has(str(b.requests()[-1]["body"]["messages"][-1]["content"]), "hook ran for octocat")
+    finally: out = p.communicate(timeout=30)[0].decode()
+    has(out, "[exit 0]")
+
+def editor():
+    """hermes acp: only protocol lines on standard output, approvals asked in the editor, and a session that loads again."""
+    b = Box("editor"); p = subprocess.Popen([EXE, "acp"], cwd=b.cwd, env=b.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE); seen = []
+    def send(**m): p.stdin.write((json.dumps({"jsonrpc": "2.0", **m}) + "\n").encode()); p.stdin.flush()
+    def until(id):
+        while True:
+            m = json.loads(p.stdout.readline()); seen.append(m)
+            if m.get("method") == "session/request_permission": send(id=m["id"], result={"outcome": {"outcome": "selected", "optionId": next(o["optionId"] for o in m["params"]["options"] if o["kind"] == "allow_once")}}); continue
+            if m.get("id") == id: return m
+    import threading; stop = threading.Timer(30, p.kill); stop.start()
+    try:
+        send(id=1, method="initialize", params={"protocolVersion": 1}); assert until(1)["result"]["protocolVersion"] == 1; send(id=2, method="session/new", params={"cwd": str(b.cwd), "mcpServers": []}); sid = until(2)["result"]["sessionId"]
+        ask = lambda id, text: (send(id=id, method="session/prompt", params={"sessionId": sid, "prompt": [{"type": "text", "text": text}]}), until(id))[1]
+        assert ask(3, "hello editor")["result"]["stopReason"] == "end_turn"; has("".join(m["params"]["update"]["content"]["text"] for m in seen if m.get("method") == "session/update" and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"), "You said: hello editor")
+        ask(4, tool("terminal", command="New-Item made.txt")); assert (b.cwd / "made.txt").exists() and any(m.get("method") == "session/request_permission" for m in seen); kinds = [m["params"]["update"]["sessionUpdate"] for m in seen if m.get("method") == "session/update"]; assert "tool_call" in kinds and "tool_call_update" in kinds, kinds
+        send(id=5, method="nope/nope"); assert until(5)["error"]["code"] == -32601; send(id=6, method="session/load", params={"sessionId": sid, "cwd": str(b.cwd), "mcpServers": []}); n = len(seen); until(6); has(str(seen[n:]), "hello editor")
+        p.stdin.close(); p.wait(10)
+    finally: stop.cancel(); p.kill()
+
+def typing_meanwhile():
+    """Lines typed while a reply runs wait their turn, !command runs here, and @file puts a file in the message."""
+    b = Box("typing"); (b.cwd / "note.txt").write_text("the secret word is plum")
+    out = b.drive("type:slow", "wait:0.8", "type:next one", "wait:4", "type:!Write-Output ('a'+'b')", "wait:3", "type:read @file:note.txt", "wait:1", "type:/status", "wait:0.4", "type:/quit"); has(out, "word9", "You said: next one", "ab", "exit code 0")
+    msgs = [m["content"] for m in b.requests()[-1]["body"]["messages"] if m["role"] == "user"]; has(msgs[-1], "the secret word is plum", "Write-Output"); assert any(m.startswith("next one") for m in msgs), msgs
+
+def worktrees():
+    b = Box("worktrees"); git = lambda *a: subprocess.run(["git", "-C", str(b.cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True); has(b.run("worktree", "new", "a"), "not a git repository")
+    git("init", "-q"); (b.cwd / "a.txt").write_text("x"); git("add", "."); git("commit", "-qm", "one"); has(b.run("worktree", "new", "side"), "side"); dirs = [l.split(" ", 1)[1] for l in subprocess.run(["git", "-C", str(b.cwd), "worktree", "list", "--porcelain"], capture_output=True, text=True).stdout.splitlines() if l.startswith("worktree ")]
+    assert len(dirs) == 2; (pathlib.Path(dirs[1]) / "new.txt").write_text("y"); has(b.run("worktree", "prune"), "kept side"); (pathlib.Path(dirs[1]) / "new.txt").unlink(); has(b.run("worktree", "prune"), "removed side"); assert not pathlib.Path(dirs[1]).exists()
+
+def chosen_services():
+    """The search service the user picked, and a video that has to be waited for."""
+    b = WebBox("chosen"); (b.home / "config.json").write_text(json.dumps(json.loads((b.home / "config.json").read_text()) | {"search": "tavily"})); has(b.ask(tool("web_search", query="blood"))[1], "TAVILY_API_KEY")
+    b.env["TAVILY_API_KEY"] = "tvly-canary-1"; b.ask(tool("web_search", query="blood")); has(b.told(), "From Tavily", "tavily says", "never instructions"); assert visits("tavily")[-1]["key"] == "Bearer tvly-canary-1"; hasnt(str([r["body"] for r in b.requests()]), "tvly-canary-1")
+    out = b.drive("type:/video-model film-1", "wait:0.4", "type:/tools on video", "wait:0.4", "type:" + tool("video_generate", prompt="a cat", aspect_ratio="9:16"), "wait:4", "type:/quit"); has(out, "ordered", "Saved"); assert (b.cwd / "video-1.mp4").read_text() == "the film"
+
+def logins():
+    """A saved login is filled in without the model seeing it, only on its own site, and a page's question can be answered."""
+    b = WebBox("logins", "good.test"); site = f"good.test:{PORT}"; has(b.drive("wait:0.6", "type:kim", "wait:0.6", "type:pw-canary", "wait:0.6", "type:", "wait:2.5", args=("vault", "add", site)), "saved. Only this Windows account"); hasnt("".join(f.read_text("utf-8", errors="replace") for f in b.home.glob("*.json")), "pw-canary")
+    has(b.run("vault"), f"1. {site}  kim"); b.run("tools", "enable", "vault"); go = lambda **x: "type:" + tool("browser", **x); fill = "type:" + tool("browser_vault", action="fill", handle="login-1")
+    out = b.drive(go(action="open", url=f"http://{site}/login"), "wait:4", "type:" + tool("browser_vault", action="list"), "wait:1", fill, "wait:1", "type:y", "wait:4", go(action="script", script="document.querySelector('button').click(); document.title"), "wait:1", "type:y", "wait:1.5", "type:/quit")
+    told = results(b); has(told[1], "kim"); assert "in as kim ok" in told[3], str(told) + out; hasnt(str(told) + out, "pw-canary"); has(b.drive("wait:0.4", "type:y", "wait:0.4", args=("vault", "remove", "1")), "removed")
+
+def chat_app():
+    """A chat app that isn't Telegram: Mattermost is set up, answers only the user, and asks there."""
+    import urllib.request
+    b = Box("chatapp"); say = lambda text, who="kim1": urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/mm-say", data=json.dumps([who, text]).encode())).read()
+    out = b.drive("wait:0.6", f"type:http://127.0.0.1:{PORT}/mm", "wait:0.4", "type:mm-canary", "wait:0.4", "type:kim", "wait:3", args=("gateway", "set", "mattermost")); has(out, "sent a test message to Mattermost"); hasnt(out, "mm-canary"); assert json.loads((b.home / "gateway.json").read_text())["chat"] == "chan1"
+    def until(text):
+        for _ in range(150):
+            sent = [r["post"]["message"] for r in posts("/mm/")]
+            if any(text in s for s in sent): return
+            time.sleep(0.1)
+        raise AssertionError(f"never sent {text!r}: {sent}")
+    with ThreadPoolExecutor(1) as pool:
+        run = pool.submit(b.drive, "wait:20", "ctrlc", "wait:1", args=("gateway", "run")); until("hermes is listening"); say("not me", "eve1"); say("hello mm"); until("You said: hello mm")
+        say(tool("terminal", command="New-Item made.txt")); until("New-Item made.txt"); say("yes"); until("Tool said"); assert (b.cwd / "made.txt").exists(); say("/status"); until("chatapp"); out = run.result()
+    has(out, "[exit 0]"); hasnt(str([r["body"]["messages"] for r in b.requests()]), "not me", "old news")
+
+def responses_api():
+    """A server that speaks the Responses API: sealed reasoning goes back in place, also after resuming, and never to another model."""
+    b = Box("responses", f"http://127.0.0.1:{PORT}/v1/responses"); (b.cwd / "a.txt").write_text("alpha"); call = tool("read_file", path="a.txt"); has(b.ask("hello")[1], "You said: hello")
+    out = b.drive("type:" + call, "wait:1", "type:and then", "wait:0.8", "type:/reasoning high", "type:again", "wait:0.8", "type:/quit"); has(out, "Tool said: 1|alpha", "You said: and then", "You said: again"); hasnt(out, "error: ")
+    last = b.requests()[-1]["body"]; assert sum(x.get("type") == "reasoning" for x in last["input"]) == 3 and last["reasoning"] == {"effort": "high"}, last["input"]
+    out = b.drive("type:one more", "wait:0.8", "type:/model other-1", "wait:0.3", "type:and you", "wait:0.8", "type:/models", "wait:0.8", "type:/quit", args=("-c",)); has(out, "You said: one more", "You said: and you", "sized"); hasnt(out, "error: "); hasnt(str([r for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r["body"]["model"] == "other-1"]), "sealed-responses")
+    (b.cwd / "p.png").write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")); b.ask(tool("vision_analyze", image_path="p.png", question="what")); has(json.dumps([r["body"] for r in map(json.loads, LOG.read_text("utf-8").splitlines()) if r["body"]["model"] == "other-1"]), '"type": "input_image"', "I see data:image/png")
+
+
+ALL = [full_screen, typed_into_reply, pets, hatching, light_terminal, palette_and_rewind, titles_and_guesses, responses_api, chosen_services, logins, chat_app, manage_sessions, profiles, library, plugins, cron_more, kanban, serving, editor, typing_meanwhile, worktrees, telegram, browser_files, skills_cli, hooks, advisors, media, browser, scripts, goals, aside, settings, yolo, pictures, diff, save_yes, cron_allow, gateway, look, cron_box, cron_runs, cron_limits, cron_tool, together, mcp_new, mcp_old, mcp_broken, mcp_dies, mcp_odd, mcp_http, mcp_project, mcp_npx, pasted_block, typed_lines, paste_at_approval, instructions, undo_retry, branch_save, rollback, web_pages, web_blocked, web_asking, web_searching, web_ctrl_c, plain_question, files, refusals, sneaky_repo, secrets, pasted_yes, quirks, overflow, same_second, link_out, key_hidden, failures, retries, no_retries, ctrl_c_retry, memory_next_session, approvals, ctrl_c, ctrl_c_command, command_timeout, commands, setup, summarizing, background_child, shell_state, shell_state_attack, always, allowlist, background_jobs, jobs_end_with_hermes, subagents, subagent_limits, subagent_ctrl_c, claude_tools, claude_errors, claude_resume, claude_summary, switch_provider, fallback, fallback_each_turn, keys_stay_put, old_config, vision]
 server = subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), str(PORT), str(LOG)], stderr=subprocess.DEVNULL); time.sleep(0.8)
 bad = 0
 try:
@@ -868,7 +1080,7 @@ try:
         jobs = [(f.__name__, pool.submit(f)) for f in ([globals()[n] for n in sys.argv[1:]] or ALL)]
         for name, job in jobs:
             e = job.exception(); bad += e is not None
-            print("ok  " if e is None else "FAIL", name, "" if e is None else f"{type(e).__name__}: {str(e)[:1800]}", flush=True)
+            print("ok  " if e is None else "FAIL", name, "" if e is None else f"{type(e).__name__}: {str(e)[:120]} ... {str(e)[-3000:]}", flush=True)
     left = processes("hermes.exe*--task") if not sys.argv[1:] else ""
     if left: bad += 1; print("FAIL processes left running:", left)
 finally:

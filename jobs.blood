@@ -172,6 +172,11 @@ pub fn Jobs.news(s: Jobs) -> Vec<str> {
     }
 }
 
+/// The id and title of each job that runs, telling nothing.
+pub fn Jobs.running(s: Jobs) -> Vec<(str, str)> {
+    std.sync.Shared.with_mutex(s.raw) { mut l => [(l.jobs[i].id.clone(), l.jobs[i].title.clone()) for i in 0..l.jobs.len() if l.jobs[i].is_running()] }
+}
+
 pub fn Jobs.list(s: Jobs) -> str {
     std.sync.Shared.with_mutex(s.raw) { mut l =>
         let out: str = ""
@@ -204,7 +209,7 @@ pub const JOB_TOOLS: str = r#"
 "#
 
 pub fn Agent.manage_jobs(mut a: Agent, x: ProcessArgs, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
+    needs { std.sys.Fs, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
     a.mark("process_manage", "${x.action} ${x.id}")
     match x.action {
         "list" => a.jobs.list()
@@ -214,8 +219,9 @@ pub fn Agent.manage_jobs(mut a: Agent, x: ProcessArgs, watch: std.sys.SignalWatc
             let limit = std.num.min(x.timeout, 600) * 1_000_000_000
             let start = std.sys.Clock.now()
             while (std.sync.Shared.with_mutex(a.jobs.raw) { mut l => l.jobs[l.at(x.id)?].is_running() }) && std.sys.Clock.now() - start < limit {
-                if !wait_tick(watch) { a.stop = true; fail Failed { msg: "interrupted by the user. ${x.id} still runs." } }
+                if !a.pause(watch) { fail Failed { msg: "interrupted by the user. ${x.id} still runs." } }
             }
+            a.live.wipe()
             std.sync.Shared.with_mutex(a.jobs.raw) { mut l => let i = l.at(x.id)?; l.jobs[i].report() }
         }
         "send" => {
@@ -240,7 +246,7 @@ fn Job.send(mut j: Job, text: str) fails { Failed } {
 pub fn Agent.add_job_news(mut a: Agent) needs { std.sys.Stdio } {
     let last = a.msgs.len() - 1
     for n in a.jobs.news() {
-        say("${a.ui.dim(clean(n))}\n")
+        a.ui.tell("${a.ui.dim(clean(n))}\n")
         a.msgs[last].content.push("\n\n[note from hermes, not the user: $n]")
     }
 }

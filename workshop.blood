@@ -1,0 +1,238 @@
+/// Work around the code itself: git worktrees, checking a project, known holes in its packages, skins, and file
+/// edits that outlive the program.
+namespace hermes
+
+fn git_text(dir: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cmd = std.sys.command("git")
+    // Settings of the repository can name programs to run; these keep them out.
+    cmd.args = ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = dir.clone()
+    output_of(cmd, "", 120, watch)?
+}
+
+/// The repository's main folder, also from inside one of its worktrees.
+fn main_tree(cwd: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let list = git_text(cwd, ["worktree", "list", "--porcelain"], watch)?
+    if !list.starts_with("worktree ") { fail Failed { msg: "$cwd isn't in a git repository" } }
+    path_clean(list.lines()[0][9..].clone())
+}
+
+/// Makes a worktree with a branch of its own. "" picks a name.
+pub fn new_worktree(cwd: str, name: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let top = main_tree(cwd, watch)?
+    let id = if name.is_empty() { "w${new_mark()?[1..7]}" } else { name.clone() }
+    if !valid_skill_name(id) { fail Failed { msg: "a worktree's name has lowercase letters, digits, - and _" } }
+    let dir = path_join(path_join(top, ".worktrees"), id)
+    // Otherwise git would show the folder as something new in the project.
+    let common = git_text(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], watch)?
+    let exclude = path_join(path_join(path_clean(common), "info"), "exclude")
+    let old = read_if_exists(exclude)?
+    if !old.lines().any({ l => l.trim() == ".worktrees/" }) { save(exclude, "${old.trim_end()}\n.worktrees/\n".trim_start())? }
+    let _ = git_text(top, ["worktree", "add", "--quiet", "-b", "hermes/$id", dir.clone()], watch)?
+    dir
+}
+
+fn worktree_command(ui: Ui, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let what = if w.is_empty() { "list" } else { w[0].clone() }
+    if what == "new" {
+        let dir = new_worktree(cwd, if w.len() > 1 { w[1].clone() } else { "" }, watch)?
+        ui.tell("${clean(dir)}\n${ui.dim("work there with: cd \"${clean(dir)}\"; hermes. Or start with: hermes -w")}\n")
+        return
+    }
+    let top = main_tree(cwd, watch)?
+    let ours = path_join(top, ".worktrees")
+    if what == "list" { ui.tell("${clean(git_text(cwd, ["worktree", "list"], watch)?)}\n"); return }
+    if what != "prune" { fail Failed { msg: "use hermes worktree list, new NAME or prune [--dry-run]" } }
+    let merged = [l.trim_matches("*+ ").clone() for l in git_text(top, ["branch", "--merged"], watch)?.lines()]
+    let dry = w.contains("--dry-run")
+    let done: u64 = 0
+    for e in std.sys.Fs.list(ours) ?? [] {
+        let dir = path_join(ours, e.name)
+        let dirty = !(git_text(dir, ["status", "--porcelain"], watch) ?? "?").is_empty()
+        if dirty || !merged.contains("hermes/${e.name}") { ui.tell("${ui.dim("kept ${clean(e.name)}: it has work that isn't ${if dirty { "committed" } else { "merged" }}")}\n"); continue }
+        if !dry {
+            // Without --force and -D: git itself refuses when something would be lost.
+            let _ = git_text(top, ["worktree", "remove", dir.clone()], watch)?
+            let _ = git_text(top, ["branch", "-d", "hermes/${e.name}"], watch)?
+        }
+        done += 1
+        ui.tell("${if dry { "would remove" } else { "removed" }} ${clean(e.name)}\n")
+    }
+    ui.tell("${ui.dim("$done worktrees with nothing left to lose")}\n")
+}
+
+/// How a project is built and tested: (step, command).
+pub fn recipe(names: Vec<str>, package_json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !package_json.is_empty() {
+        let pm = if names.contains("pnpm-lock.yaml") { "pnpm" } else if names.contains("yarn.lock") { "yarn" } else if names.contains("bun.lockb") || names.contains("bun.lock") { "bun" } else { "npm" }
+        if !names.contains("node_modules") { out.push(("install", "$pm install")) }
+        let v = std.json.Value.parse(package_json) ?? .Null
+        if v.get_view("scripts") is .Some(s) { for step in ["build", "lint", "typecheck", "test"] {
+            let line = field(s, step)
+            if !line.is_empty() && !line.contains("no test specified") { out.push((step.clone(), "$pm run $step")) }
+        } }
+        return out
+    }
+    if names.contains("package.blood") { return [("check", "blood check"), ("test", "blood test")] }
+    if names.contains("pyproject.toml") || names.contains("setup.py") || names.contains("requirements.txt") {
+        let py = if names.contains(".venv") { ".venv\\Scripts\\python.exe" } else if names.contains("venv") { "venv\\Scripts\\python.exe" } else { "python" }
+        return [("test", "$py -m ${if names.contains("tests") || names.contains("pytest.ini") || names.contains("conftest.py") { "pytest -q" } else { "compileall -q ." }}")]
+    }
+    if names.contains("Cargo.toml") { return [("build", "cargo build"), ("test", "cargo test")] }
+    if names.contains("go.mod") { return [("build", "go build ./..."), ("test", "go test ./...")] }
+    if names.contains("pom.xml") { return [("test", "mvn -q test")] }
+    if names.contains("build.gradle") || names.contains("build.gradle.kts") { return [("test", if names.contains("gradlew.bat") { ".\\gradlew.bat test" } else { "gradle test" })] }
+    if names.any({ n => n.ends_with(".sln") || n.ends_with(".csproj") }) { return [("build", "dotnet build"), ("test", "dotnet test")] }
+    if names.contains("Makefile") { return [("build", "make"), ("test", "make test")] }
+    if names.contains("docker-compose.yml") || names.contains("compose.yaml") { return [("build", "docker compose build")] }
+    out
+}
+
+fn verify_command(ui: Ui, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let steps = recipe([e.name.clone() for e in std.sys.Fs.list(cwd) ?? []], read_if_exists(path_join(cwd, "package.json"))?)
+    if steps.is_empty() { fail Failed { msg: "couldn't tell how the project in $cwd is built and tested" } }
+    if !w.contains("--run") {
+        for s in steps { ui.tell("${s.0}  ${ui.dim(clean(s.1))}\n") }
+        ui.tell("${ui.dim("run them with: hermes verify --run")}\n")
+        return
+    }
+    for s in steps {
+        ui.tell("${ui.red("•")} ${ui.white(s.0)}  ${ui.dim(clean(s.1))}\n")
+        let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
+        cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${s.1}\nif ($$LASTEXITCODE) { exit $$LASTEXITCODE }; if (-not $$?) { exit 1 }"]
+        cmd.cwd = cwd.clone()
+        let got = std.bytes.Bytes.new()
+        let end = try { run_child(cmd, "", 1200, watch) { bytes => let _ = push_newest(mut got, bytes, 1_000_000) }? } catch { e => fail Failed { msg: io_text(e) } }
+        let text = squeeze(std.text.from_utf8_lossy(got).trim(), 4000)
+        if !(end is .Exited { ok, .. } && ok) { ui.tell("${clean(text)}\n"); fail Failed { msg: "${s.0} failed" } }
+        let lines = text.lines()
+        if !lines.is_empty() { ui.tell("  ${ui.dim(clean(one_line(lines[lines.len() - 1], 200)))}\n") }
+    }
+    ui.tell("${ui.white("✓")} everything passed\n")
+}
+
+/// The packages a lock file names: (name, version, OSV's name for where they come from).
+pub fn locked_packages(file: str, text: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    if file == "package-lock.json" {
+        let v = std.json.Value.parse(text) ?? .Null
+        if v.get_view("packages") is .Some(p) && p is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let at = keys[i].rfind("node_modules/") ?? continue
+                let version = field(values[i], "version")
+                if !version.is_empty() { out.push((keys[i][at + 13..].clone(), version, "npm")) }
+            }
+        }
+    } else if file == "requirements.txt" {
+        for l in text.lines() {
+            let p = std.text.splitn(l.split("#")[0].split(";")[0], "==", 2)
+            if p.len() == 2 { out.push((p[0].split("[")[0].trim(), p[1].trim(), "PyPI")) }
+        }
+    } else {
+        // Cargo.lock, uv.lock and poetry.lock share this form.
+        let name = ""
+        for l in text.lines() {
+            if l.starts_with("name = ") { name = l[7..].clone().trim_matches("\"") }
+            if l.starts_with("version = ") && !name.is_empty() { out.push((name, l[10..].clone().trim_matches("\""), if file == "Cargo.lock" { "crates.io" } else { "PyPI" })); name = "" }
+        }
+    }
+    out
+}
+
+/// What config.json lets happen without a question.
+fn config_risks(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.approvals == "off" { out.push("approvals are off: commands run without asking") }
+    if c.approvals == "smart" { out.push("approvals are smart: a model decides which commands run without asking") }
+    for p in c.allow_commands { if p.contains("*") { out.push("any command like this runs without asking: $p") } }
+    for (e, list) in c.hooks.entries() { for h in list { out.push("a hook runs at $e: ${h.command}") } }
+    out
+}
+
+fn security_command(ui: Ui, home: str, cwd: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    for r in config_risks(load_config(home)?) { ui.tell("${ui.red("!")} ${clean(r)}\n") }
+    let list: Vec<(str, str, str)> = []
+    for f in ["package-lock.json", "requirements.txt", "Cargo.lock", "uv.lock", "poetry.lock"] {
+        let text = read_if_exists(path_join(cwd, f)) ?? ""
+        for p in locked_packages(f, text) { if !list.contains(p) { list.push(p.clone()) } }
+    }
+    if list.is_empty() { ui.tell("${ui.dim("no lock file in $cwd, so there are no packages to look up")}\n"); return }
+    ui.tell("${ui.dim("looking up the names and versions of ${list.len()} packages at api.osv.dev")}\n")
+    let bad: u64 = 0
+    let from: u64 = 0
+    while from < list.len() {
+        let to = std.num.min(from + 500, list.len())
+        let asks = ["{\"package\":{\"name\":${std.json.encode(list[i].0)},\"ecosystem\":\"${list[i].2}\"},\"version\":${std.json.encode(list[i].1)}}" for i in from..to]
+        let base = if test_port() > 0 { "http://127.0.0.1:${test_port()}/api.osv.dev" } else { "https://api.osv.dev" }
+        let stop = false
+        let got = curl_fetch("url = \"$base/v1/querybatch\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"${curl_quote("{\"queries\":[${std.text.join(asks, ",")}]}")}\"\n$CURL_LIMITS", watch, mut stop) { false }?
+        if got.status != 200 { fail Failed { msg: "api.osv.dev answered HTTP ${got.status}" } }
+        let v = std.json.Value.parse(std.text.from_utf8_lossy(got.body)) ?? .Null
+        let results = dig(v, ["results"])
+        for i in 0..results.len() {
+            let .Some(r) = results.at_view(i) else { continue }
+            let .Some(vulns) = r.get_view("vulns") else { continue }
+            let ids = [field(vulns.at(k) ?? .Null, "id") for k in 0..vulns.len()]
+            if ids.is_empty() || from + i >= list.len() { continue }
+            bad += 1
+            ui.tell("${ui.red("!")} ${clean("${list[from + i].0} ${list[from + i].1}")}  ${ui.dim(clean(std.text.join(ids, ", ")))}\n")
+        }
+        from = to
+    }
+    ui.tell("${ui.dim(if bad == 0 { "none of them has a known hole" } else { "$bad packages with known holes. Each id is explained at https://osv.dev/ID" })}\n")
+}
+
+fn skin_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if w.is_empty() {
+        let now = load_config(home)?.skin
+        for s in SKIN_NAMES { ui.tell("${skinned(ui, s.0).red("●")} ${s.0}  ${ui.dim(s.1)}${if s.0 == now || now.is_empty() && s.0 == "default" { ui.dim("  (now)") } else { "" }}\n") }
+        ui.tell("${ui.dim("/skin NAME picks one, or a color of your own such as #7eb8f6")}\n")
+        return
+    }
+    if find_skin(w[0]) is .None { fail Failed { msg: "there's no skin '${w[0]}', and it's no color such as #7eb8f6" } }
+    change_config(home) { mut c => c.skin = if w[0] == "default" { "" } else { w[0].clone() } }?
+    ui.tell("${skinned(ui, w[0]).red("●")} ${clean(w[0])}\n")
+}
+
+// ---- file edits that outlive the program
+
+@derive(std.Json)
+struct KeptEdit { path: str, before: Option<str> = .None, after: str }
+
+/// Beside the session, so it goes when the session does.
+pub fn checkpoint_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.edits") }
+
+/// Over this, a session's file of edits starts anew with what is still in memory.
+const MAX_EDITS_FILE: u64 = 50_000_000
+
+pub fn keep_edits(home: str, id: str, edits: Vec<FileEdit>) needs { std.sys.Fs } {
+    let list = [KeptEdit { path: e.path.clone(), before: if e.before is .Some(b) { .Some(std.enc.base64_str(b, .Standard)) } else { .None }, after: e.after.clone() } for e in edits]
+    let text = std.json.encode(list)
+    // An edit that can't be kept is still in memory, and no reason to fail the work.
+    if text.len() <= MAX_EDITS_FILE { save(checkpoint_path(home, id), text) ?? () }
+}
+
+pub fn kept_edits(home: str, id: str) -> Vec<FileEdit> needs { std.sys.Fs } {
+    let list = std.json.decode<Vec<KeptEdit>>(read_if_exists(checkpoint_path(home, id)) ?? "[]") ?? []
+    [FileEdit { path: k.path.clone(), before: if k.before is .Some(b) { .Some(std.enc.base64_decode_vec(std.bytes.of_str(b), .Standard) ?? []) } else { .None }, after: k.after.clone() } for k in list]
+}
+
+fn checkpoints_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let files = [e.name.clone() for e in std.sys.Fs.list(sessions_dir(home)) ?? [] if e.name.ends_with(".edits")]
+    if !w.is_empty() && w[0] == "clear" {
+        for f in files { std.sys.Fs.remove(path_join(sessions_dir(home), f)) ?? () }
+        ui.tell("${ui.dim("forgot the file edits of ${files.len()} sessions; the files themselves are as they were")}\n")
+        return
+    }
+    if !w.is_empty() && w[0] != "status" { fail Failed { msg: "use hermes checkpoints status or clear" } }
+    for f in files {
+        let id = f[0..f.len() - 6].clone()
+        ui.tell("$id  ${ui.dim("${kept_edits(home, id).len()} edits, ${clean(title_of(home, id, load_session(home, id) ?? []))}")}\n")
+    }
+    ui.tell("${ui.dim(if files.is_empty() { "no session has file edits to undo" } else { "undo them in the session: hermes --resume ID, then /rollback" })}\n")
+}

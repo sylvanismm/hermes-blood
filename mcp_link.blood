@@ -416,9 +416,9 @@ fn McpServer.answer(mut s: McpServer, v: std.json.Value) needs { std.sys.Process
     try { s.child[0].write_all("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},$rest}\n")? } catch { std.sys.IoError { .. } => {} }
 }
 
-/// Runs a tool. `args` is a JSON object. `stop` is set when the user pressed Ctrl+C.
-pub fn McpServer.call(mut s: McpServer, home: str, tool: str, args: str, watch: std.sys.SignalWatcher, mut stop: bool) -> str
-    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Failed } {
+/// Runs a tool. `args` is a JSON object. `stop` is set when the user pressed Ctrl+C, or typed something that ends the wait.
+pub fn McpServer.call(mut s: McpServer, home: str, tool: str, args: str, watch: std.sys.SignalWatcher, mut live: Live, mut stop: bool) -> str
+    needs { ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Failed } {
     for attempt in 0..2 {
         // The answer may have come in the meantime, which clears `stuck`.
         if s.stuck && s.hear(0, watch) is .Stopped { stop = true; fail Failed { msg: "interrupted by the user. Not run." } }
@@ -431,7 +431,9 @@ pub fn McpServer.call(mut s: McpServer, home: str, tool: str, args: str, watch: 
         let until = std.sys.Clock.now() + s.spec.timeout_s * 1_000_000_000
         while true {
             // Checked here too, for a server that never stops talking.
-            let heard: Heard = if std.sys.Clock.now() > until { .Quiet } else { s.hear(until, watch) }
+            let now = std.sys.Clock.now()
+            let heard: Heard = if now > until { .Quiet } else { s.hear(std.num.min(until, now + 50_000_000), watch) }
+            if heard is .Quiet && now <= until { if !live.tick(watch) { continue }; heard = .Stopped }
             // The server forgot this session, so it didn't run anything: start a new one.
             if s.is_http() && s.http.status == 404 && !s.http.session.is_empty() && attempt == 0 && (heard is .Gone || heard is .Message { .. }) { s.start(home); break }
             match heard {

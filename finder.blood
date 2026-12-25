@@ -1,0 +1,62 @@
+/// When MCP servers and plugins bring more tools than fit, the model is given three to find and call them with.
+namespace hermes
+
+const FIND_TOOLS: str = r#"{"type":"function","function":{"name":"tool_search","description":"Find a tool among those that aren't listed here in full. Returns names and what they do. NAMES","parameters":{"type":"object","properties":{"query":{"type":"string","description":"A few words on what you want to do."},"limit":{"type":"integer"}},"required":["query"]}}},
+{"type":"function","function":{"name":"tool_describe","description":"The full definition of tools found with tool_search. Read it before the first call.","parameters":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}}},"required":["names"]}}},
+{"type":"function","function":{"name":"tool_call","description":"Call a tool found with tool_search.","parameters":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"]}}}"#
+
+@derive(std.Json)
+struct FindArgs { query: str = "", limit: u64 = 10, names: Vec<str> = [], name: str = "", @std.Json(raw: true) arguments: str = "{}" }
+
+/// The tools of MCP servers and plugins that are on, in full.
+fn Agent.brought_tools(a: Agent) -> Vec<str> {
+    let out = [t.clone() for t in a.mcp_tools()]
+    for t in plugin_tools(a.plugins) { out.push(t.clone()) }
+    if a.cfg.disabled_tools.is_empty() { return out }
+    [t.clone() for t in out if !a.cfg.disabled_tools.contains(tool_name(std.json.Value.parse(t) ?? .Null))]
+}
+
+/// Those tools as the model is offered them: whole, or as three that find them once they'd take over a tenth of the window.
+fn Agent.offered_tools(a: Agent) -> Vec<str> {
+    let all = a.brought_tools()
+    let size: u64 = 0
+    for t in all { size += t.len() }
+    if all.len() <= 100 && size / 4 <= a.cfg.context_tokens / 10 { return all }
+    let names = [tool_name(std.json.Value.parse(t) ?? .Null) for t in all]
+    let word = std.json.encode("There are ${names.len()}: ${clip(std.text.join(names, ", "), 6000)}")
+    [FIND_TOOLS.replace("NAMES", word[1..word.len() - 1])]
+}
+
+/// The best fits for `query`, best first. A word in a tool's name counts more than one in what it says.
+pub fn find_tools(all: Vec<str>, query: str, limit: u64) -> Vec<str> {
+    let words = std.text.split_whitespace(std.text.ascii_lower_str(query).replace("_", " ").replace("-", " ").replace(",", " "))
+    let found: Vec<(i64, str)> = []
+    for t in all {
+        let f = dig(std.json.Value.parse(t) ?? .Null, ["function"])
+        let name = std.text.ascii_lower_str(field(f, "name"))
+        let about = std.text.ascii_lower_str(field(f, "description"))
+        let score: i64 = 0
+        for w in words { if name.contains(w) { score += 3 } else if about.contains(w) { score += 1 } }
+        if score > 0 { found.push((score, "${field(f, "name")}: ${one_line(field(f, "description"), 300)}")) }
+    }
+    found.sort_by({ x, y => y.0.cmp(x.0) })
+    [found[i].1.clone() for i in 0..std.num.min(found.len(), std.num.clamp(limit, 1, 50))]
+}
+
+pub fn Agent.use_finder(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Dns, std.sys.Signals, hermes.ConsoleInput, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let x = decode_args<FindArgs>(raw)?
+    let all = a.brought_tools()
+    if name == "tool_call" {
+        if !x.name.starts_with("mcp_") && !x.name.starts_with("plugin_") { fail Failed { msg: "tool_call is only for tools found with tool_search. Call '${x.name}' by itself" } }
+        return a.run_tool(x.name, if x.arguments.is_empty() { "{}" } else { x.arguments }, watch)
+    }
+    a.mark(name, if name == "tool_search" { x.query } else { std.text.join(x.names, " ") })
+    if name == "tool_search" {
+        let found = find_tools(all, x.query, x.limit)
+        return if found.is_empty() { "Nothing fits. Try other words." } else { std.text.join(found, "\n") }
+    }
+    let out = [t.clone() for t in all if x.names.contains(tool_name(std.json.Value.parse(t) ?? .Null))]
+    if out.is_empty() { fail Failed { msg: "there are no such tools. Find them with tool_search" } }
+    std.text.join(out, "\n")
+}

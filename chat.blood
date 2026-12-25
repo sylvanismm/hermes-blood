@@ -16,7 +16,7 @@ pub fn rewrite_session(home: str, id: str, msgs: Vec<Msg>) needs { std.sys.Fs } 
 }
 
 /// Drops the newest `n` questions with everything after them, on disk first. Returns the oldest one's text.
-pub fn Agent.take_back(mut a: Agent, n: u64) -> str needs { std.sys.Fs } fails { Failed } {
+pub fn Agent.take_back(mut a: Agent, n: u64) -> str needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Failed } {
     let starts = [i for i in 0..a.msgs.len() if a.msgs[i].role == "user" && !(i == 0 && a.msgs[i].content.starts_with(SUMMARY_MARK))]
     if starts.is_empty() { fail Failed { msg: "there's nothing to take back" } }
     let cut = starts[starts.len() - std.num.min(n, starts.len())]
@@ -26,22 +26,23 @@ pub fn Agent.take_back(mut a: Agent, n: u64) -> str needs { std.sys.Fs } fails {
     a.msgs = kept
     a.saved = cut
     a.tokens = 0
+    a.live.full_cut(n)
     text
 }
 
-pub fn Agent.undo(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+pub fn Agent.undo(mut a: Agent, rest: str) needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed } {
     let n = if rest.is_empty() { 1 } else { std.text.parse_u64(rest) ?? 0 }
     if n == 0 { fail Failed { msg: "use /undo, or /undo N for the last N questions" } }
     let text = a.take_back(n)?
     a.unsent = ""
     let files = if a.edits.is_empty() { "" } else { " Files stay as they are; see /rollback." }
-    say("${a.ui.dim(clean("took back: ${one_line(text, 200)}\n${a.msgs.len()} messages left.$files"))}\n")
+    a.ui.tell("${a.ui.dim(clean("took back: ${one_line(text, 200)}\n${a.msgs.len()} messages left.$files"))}\n")
 }
 
 /// The question to ask again: the one that never got through, or else the last one, taken back.
-pub fn Agent.retry_text(mut a: Agent) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+pub fn Agent.retry_text(mut a: Agent) -> str needs { ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed } {
     let text = if a.unsent.is_empty() { a.take_back(1)? } else { a.unsent.clone() }
-    say("${a.ui.dim(clean("asking again: ${one_line(text, 200)}"))}\n")
+    a.ui.tell("${a.ui.dim(clean("asking again: ${one_line(text, 200)}"))}\n")
     text
 }
 
@@ -54,12 +55,12 @@ pub fn Agent.branch(mut a: Agent, name: str) needs { std.sys.Fs, std.sys.Stdio, 
     rewrite_session(a.home, id, a.msgs)?
     set_title(a.home, id, if name.is_empty() { "${title_of(a.home, old, a.msgs)} (branch)" } else { name })?
     a.id = id
-    say("${a.ui.dim("this is now a copy, ${a.id}. The original stays at $old")}\n")
+    a.ui.tell("${a.ui.dim("this is now a copy, ${a.id}. The original stays at $old")}\n")
 }
 
 pub fn Agent.title(a: Agent, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     if !name.is_empty() { set_title(a.home, a.id, name)? }
-    say("${a.ui.dim(clean(title_of(a.home, a.id, a.msgs)))}\n")
+    a.ui.tell("${a.ui.dim(clean(title_of(a.home, a.id, a.msgs)))}\n")
 }
 
 /// The chat for reading elsewhere. Tool output is indented, which Markdown shows as is.
@@ -79,8 +80,10 @@ pub fn export_chat(title: str, msgs: Vec<Msg>, markdown: bool) -> str {
 
 pub fn Agent.export(a: Agent, rest: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Failed } {
     if a.msgs.is_empty() { fail Failed { msg: "there's nothing to save yet" } }
-    let path = full_path(if rest.is_empty() { "hermes-${a.id}.md" } else { rest }, a.cwd)
+    // The original's way: /save html
+    let kind = ["md", "txt", "html", "json"].any({ k => k == rest })
+    let path = full_path(if rest.is_empty() { "hermes-${a.id}.md" } else if kind { "hermes-${a.id}.$rest" } else { rest }, a.cwd)
     if std.sys.Fs.exists(path) ?? true { fail Failed { msg: "$path exists already. Give another name." } }
-    save(path, export_chat(title_of(a.home, a.id, a.msgs), a.msgs, !std.text.ascii_lower_str(path).ends_with(".txt")))?
-    say("${a.ui.dim(clean("saved to $path"))}\n")
+    save(path, exported(path, title_of(a.home, a.id, a.msgs), a.msgs))?
+    a.ui.tell("${a.ui.dim(clean("saved to $path"))}\n")
 }

@@ -36,11 +36,59 @@ pub struct Config {
     pub browser_window: bool = false
     /// Tools the model isn't offered.
     @std.Json(omit_empty: true) pub disabled_tools: Vec<str> = []
+    /// Groups of tools that are off until asked for: see TOOLSETS in library.blood.
+    @std.Json(omit_empty: true) pub enabled_tools: Vec<str> = []
+    /// Where web_search looks, such as "exa" or "searxng http://localhost:8888". Empty picks one.
+    @std.Json(omit_empty: true) pub search: str = ""
+    /// "smart" lets the model judge commands first, "off" asks about dangerous ones only. Empty always asks.
+    @std.Json(omit_empty: true) pub approvals: str = ""
+    /// What a line typed during a reply does: "steer", "queue" or "interrupt", which is also what "" means.
+    @std.Json(omit_empty: true) pub busy: str = ""
+    @std.Json(omit_empty: true) pub skin: str = ""
+    /// "tui" is the interface that takes the whole window.
+    @std.Json(omit_empty: true) pub interface: str = ""
+    /// How much of the tools' work is shown: "off", "" or "all".
+    @std.Json(omit_empty: true) pub verbose: str = ""
+    /// Answers in a chat app end with the model and how full the chat is.
+    pub footer: bool = false
+    /// The line under the prompt's box, and the time of each message.
+    pub statusbar: bool = true
+    pub timestamps: bool = false
+    /// The model gives a new chat its title, with one small request.
+    pub auto_titles: bool = true
+    /// After a reply, the model guesses what you may write next: "off" never, "always" also with a server of your own.
+    @std.Json(omit_empty: true) pub suggestions: str = ""
+    /// The mascot above the prompt, whether it's out, and its size in percent. See hermes pets.
+    @std.Json(omit_empty: true) pub pet: str = ""
+    pub pet_on: bool = false
+    pub pet_size: u64 = 33
+    /// Memory and skill changes wait for a yes: /memory pending.
+    pub memory_approval: bool = false
+    pub skill_approval: bool = false
+    /// Chats nobody wrote in for this many days are deleted. 0 keeps them all.
+    pub prune_days: u64 = 0
+    @std.Json(omit_empty: true) pub video_model: Option<Fallback> = .None
+    @std.Json(omit_empty: true) pub speech_model: Option<Fallback> = .None
+    /// Asks the provider for its faster, dearer service.
+    pub fast: bool = false
+    /// Tells the model when code it wrote has something in it that often opens a hole.
+    pub security_guidance: bool = false
     /// Kept as text, so saving the settings changes nothing in it.
     @std.Json(rename: "mcpServers", raw: true, omit_empty: true) pub mcp_servers: str = ""
 }
 
-/// The data folder. `HERMES_BLOOD_HOME` moves it, which the tests use.
+/// The data folder: the one of the profile named by `-p`, else of the one picked with `hermes profile use`.
+pub fn pick_home(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let base = data_dir()
+    if name.is_empty() && base != root_dir(base) { return base }
+    let root = root_dir(base)
+    let pick = if name.is_empty() { read_if_exists(path_join(root, "active_profile"))?.trim() } else { name.clone() }
+    if pick.is_empty() { return base }
+    if !profile_names(root).contains(pick) { fail Failed { msg: "there's no profile '$pick'. Make it with: hermes profile create $pick" } }
+    profile_home(root, pick)
+}
+
+/// Where hermes keeps its data. `HERMES_BLOOD_HOME` moves it: for the tests, and for the hermes that another starts.
 pub fn data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("HERMES_BLOOD_HOME") is .Some(d) { return d }
     if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(d) { return path_join(d, "hermes-blood") }

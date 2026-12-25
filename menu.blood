@@ -1,0 +1,213 @@
+/// The slash commands as /help lists them, and what the menu under the prompt offers.
+namespace hermes
+
+/// (group, name, what it does, how it's used). The words are the original's where the command does the same.
+const COMMANDS: [(str, str, str, str); 84] = [
+    ("Session", "new", "Start a new session (fresh session ID + history)", ""),
+    ("Session", "clear", "Clear screen", ""),
+    ("Session", "redraw", "Force a full UI repaint (recovers from terminal drift)", ""),
+    ("Session", "history", "Show conversation history", ""),
+    ("Session", "save", "Export the current conversation (.md, .txt, .html, .json)", "[filename]"),
+    ("Session", "retry", "Retry the last message (resend to agent)", ""),
+    ("Session", "prompt", "Compose your next prompt in an editor, then send it", "[initial text]"),
+    ("Session", "undo", "Take back N user turns (default 1)", "[N]"),
+    ("Session", "rewind", "Rewind to an earlier prompt to edit & resend it, or fork from there", "[N | fork N]"),
+    ("Session", "title", "Set a title for the current session", "[name]"),
+    ("Session", "handoff", "Go on with this session in your chat app", ""),
+    ("Session", "branch", "Branch the current session", "[name]"),
+    ("Session", "worktree", "List, create, or prune isolated git worktrees", "[new [name]|list|prune]"),
+    ("Session", "rollback", "Undo hermes's newest N file edits, or list them", "[N]"),
+    ("Session", "backup", "Save all of hermes's data in one file", ""),
+    ("Session", "sessions", "List, rename, export, delete or prune sessions", "[subcommand]"),
+    ("Session", "stop", "Stop this session's background tasks and processes", ""),
+    ("Session", "pause", "Pause scheduled work; '/pause off' resumes", "[reason | off]"),
+    ("Session", "review", "Spawn an independent subagent to review the work just discussed", "[review instructions]"),
+    ("Session", "plan", "Write a markdown implementation plan without executing anything", "[task]"),
+    ("Session", "resume", "Browse previous sessions or resume one", "[id|words]"),
+    ("Context", "compress", "Compress conversation context", "[focus topic]"),
+    ("Context", "status", "Show session, model, token, and context info", ""),
+    ("Context", "context", "Show what fills the context window", ""),
+    ("Background & Automation", "bg", "Run a prompt in a separate background session", "<prompt>"),
+    ("Background & Automation", "btw", "Ask a side question about the current conversation without adding to it", "<question>"),
+    ("Background & Automation", "agents", "Show active agents and running tasks", ""),
+    ("Background & Automation", "journey", "Open the learning journey timeline", "[delete <id>|edit <id>]"),
+    ("Background & Automation", "queue", "Queue a prompt for the next turn, or list/rm/clear queued prompts", "[<prompt>|list|rm N|clear]"),
+    ("Background & Automation", "steer", "Inject a message after the next tool call without interrupting", "<prompt>"),
+    ("Background & Automation", "goal", "Set a standing goal Hermes works on across turns until achieved", "[text | show | pause | resume | clear]"),
+    ("Background & Automation", "refine", "Review this conversation now and save lessons to memory/skills", "[focus instructions]"),
+    ("Background & Automation", "loop", "Re-run a prompt on a recurring interval in this session", "[interval] <prompt>"),
+    ("Background & Automation", "moa", "Ask your other models first, then answer", "<prompt> | list | add <provider> <model> | clear"),
+    ("Info", "whoami", "Show who you are to hermes", ""),
+    ("Info", "profile", "Show active profile name and home directory", ""),
+    ("Info", "diff", "Show git changes in the working directory", "[staged]"),
+    ("Info", "help", "Show available commands (/help <text> filters)", "[<filter>]"),
+    ("Info", "palette", "Open the fuzzy command palette (also Ctrl+P)", ""),
+    ("Info", "usage", "Show token usage", ""),
+    ("Info", "insights", "Show usage insights and analytics", "[days]"),
+    ("Info", "platforms", "Show which chat app is connected", ""),
+    ("Info", "copy", "Copy the last assistant response to clipboard", "[number]"),
+    ("Info", "paste", "Ask about the image in your clipboard", "[question]"),
+    ("Info", "image", "Ask about a local image file", "<path> [question]"),
+    ("Info", "update", "Update Hermes Agent to the latest version", ""),
+    ("Info", "version", "Show Hermes Agent version", ""),
+    ("Info", "debug", "Debug report (versions, settings; no log text)", ""),
+    ("Info", "logs", "Show the last errors", ""),
+    ("Info", "security", "Check installed packages for known holes", ""),
+    ("Info", "verify", "Run the project's own checks", ""),
+    ("Configuration", "config", "Show current configuration", ""),
+    ("Configuration", "model", "Switch model", "[provider] [model]"),
+    ("Configuration", "models", "List the server's models", ""),
+    ("Configuration", "fallback", "Models to try when the current one fails", "[list | add <provider> <model> | clear]"),
+    ("Configuration", "personality", "Set a predefined personality", "[name]"),
+    ("Configuration", "statusbar", "Toggle the context/model status bar", "[on|off]"),
+    ("Configuration", "timestamps", "Toggle timestamps on messages", "[on|off]"),
+    ("Configuration", "verbose", "Cycle tool progress display", "[off|new|all]"),
+    ("Configuration", "yolo", "Toggle YOLO mode (skip dangerous command approvals)", ""),
+    ("Configuration", "approvals", "Show or set the persistent dangerous-command approval mode", "[manual|smart|off]"),
+    ("Configuration", "reasoning", "Manage reasoning effort", "[default|none|minimal|low|medium|high|xhigh|max]"),
+    ("Configuration", "fast", "Ask the provider for its faster service", "[on|off]"),
+    ("Configuration", "skin", "Show or change the display skin/theme", "[name]"),
+    ("Tools & Skills", "pet", "Toggle or adopt a petdex mascot (/pet, /pet list, /pet <slug>)", "[toggle|list|scale <n>|hatch <description>|<slug>]"),
+    ("Configuration", "voice", "Speak instead of typing; /speak reads replies aloud", "[file]"),
+    ("Configuration", "wake", "Wait for 'Hey Hermes'", ""),
+    ("Configuration", "busy", "Control how messages behave while Hermes is working", "[queue|steer|interrupt|status]"),
+    ("Configuration", "autoprune", "Delete chats nobody wrote in for this many days", "[days | off]"),
+    ("Tools & Skills", "tools", "Manage tools: /tools [on|off] [name...]", "[on|off] [name...]"),
+    ("Tools & Skills", "mcp", "Manage MCP servers and tools", ""),
+    ("Tools & Skills", "toolsets", "List available toolsets", ""),
+    ("Tools & Skills", "skills", "Search, install, inspect, or manage skills", "[subcommand]"),
+    ("Tools & Skills", "memory", "Review pending memory writes / toggle the approval gate", "[pending|approve|reject|approval]"),
+    ("Tools & Skills", "bundles", "List skill bundles (aliases /<name> for multiple skills)", ""),
+    ("Tools & Skills", "learn", "Learn a reusable skill from anything you describe (dirs, URLs, this chat, notes)", "<what to learn from>"),
+    ("Tools & Skills", "init", "Generate or update AGENTS.md project instructions from a repo scan", "[notes]"),
+    ("Tools & Skills", "cron", "Manage scheduled tasks", "[subcommand]"),
+    ("Tools & Skills", "suggestions", "Review suggested automations", "[subcommand]"),
+    ("Tools & Skills", "blueprint", "Set up an automation from a blueprint template", "[name] [slot=value ...]"),
+    ("Tools & Skills", "curator", "Background skill maintenance", "[subcommand]"),
+    ("Tools & Skills", "kanban", "Collaboration board (tasks, links, comments)", "[subcommand]"),
+    ("Tools & Skills", "browser", "Connect browser tools to your live Chromium-family browser", "[connect|disconnect]"),
+    ("Exit", "quit", "Exit the CLI (use --delete to also remove session history)", "[--delete]")
+]
+
+/// What /palette, /debug and the like run here isn't the command of that name, so they aren't listed as its aliases.
+fn aliases_of(name: str) -> Vec<str> {
+    [x.0[1..].clone() for x in ALIASES if x.1[1..] == name && !["/debug", "/platforms", "/commands", "/models-list", "/skill"].any({ n => n == x.0 })]
+}
+
+fn about(c: (str, str, str, str)) -> str { if c.3.is_empty() { c.2.clone() } else { "${c.2} (usage: /${c.1} ${c.3})" } }
+
+/// What the menu offers for `text` as typed up to the cursor: (what it becomes, how it's shown, a word about it).
+/// `more` are the skills and other commands of the user's own.
+pub fn menu_for(text: str, more: Vec<(str, str)>) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    if text.contains("\n") { return out }
+    if text.starts_with("/") && !text.contains(" ") {
+        for c in COMMANDS {
+            if "/${c.1}".starts_with(text) { out.push(("/${c.1}", "/${c.1}", about(c))) }
+            for x in aliases_of(c.1) { if "/$x".starts_with(text) { out.push(("/$x", "/$x", "${c.2} (alias for /${c.1})")) } }
+        }
+        for m in more { if "/${m.0}".starts_with(text) { out.push(("/${m.0}", "/${m.0}", "⚡ ${one_line(m.1, 200)}")) } }
+        return out
+    }
+    if text.starts_with("/") {
+        // The words a command takes: [on|off] and the like.
+        let parts = std.text.splitn(text, " ", 2)
+        for c in COMMANDS {
+            if "/${c.1}" != plain_name(parts[0]) || parts[1].contains(" ") { continue }
+            let words = if c.1 == "skin" { [s.0.clone() for s in SKIN_NAMES] } else if c.3.starts_with("[") && c.3.contains("|") && !c.3.contains(" ") { c.3.trim_matches("[]").split("|") } else { [] }
+            for w in words { if w.starts_with(parts[1]) && w != parts[1] { out.push(("${parts[0]} $w", w.clone(), "")) } }
+        }
+        return out
+    }
+    let at = std.text.rfind(text, "@") ?? return out
+    let word = text[at..].clone()
+    if word.contains(" ") || word.contains(":") || at > 0 && text.byte(at - 1) != ' ' { return out }
+    for (name, what) in [("@diff", "Git working tree diff"), ("@staged", "Git staged diff"), ("@file:", "Attach a file"), ("@folder:", "Attach a folder"), ("@git:", "Git log with diffs (e.g. @git:5)"), ("@url:", "Fetch web content")] {
+        if name.starts_with(word) && name != word { out.push(("${text[0..at]}$name", name.clone(), what.clone())) }
+    }
+    out
+}
+
+/// The files or folders an unfinished `@file:` or `@folder:` could mean, for the same menu.
+pub fn menu_files(text: str, cwd: str) -> Vec<(str, str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, str, str)> = []
+    let at = std.text.rfind(text, "@") ?? return out
+    let word = text[at..].clone()
+    let kind = if word.starts_with("@file:") { "@file:" } else if word.starts_with("@folder:") { "@folder:" } else { return out }
+    let path = word[kind.len()..].clone().replace("\\", "/")
+    // A path in quotes or with spaces is typed by hand.
+    if path.contains(" ") || path.contains("\"") || path.starts_with("//") { return out }
+    let cut = (std.text.rfind(path, "/") ?? return entries_for(text[0..at].clone(), kind, "", path, cwd)) + 1
+    entries_for(text[0..at].clone(), kind, path[0..cut].clone(), path[cut..].clone(), cwd)
+}
+
+fn entries_for(before: str, kind: str, dir: str, start: str, cwd: str) -> Vec<(str, str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, str, str)> = []
+    let list = std.sys.Fs.list(full_path(if dir.is_empty() { "." } else { dir }, cwd)) ?? return out
+    for e in list {
+        let folder = e.kind is .Dir
+        if e.name.contains(" ") || !std.text.ascii_lower_str(e.name).starts_with(std.text.ascii_lower_str(start)) || (e.name.starts_with(".") && start.is_empty()) || kind == "@folder:" && !folder { continue }
+        let name = "$dir${e.name}${if folder { "/" } else { "" }}"
+        out.push(("$before$kind$name", name, if folder { "dir" } else { "" }))
+        if out.len() == 100 { break }
+    }
+    out.sort_by({ a, b => a.1.cmp(b.1) })
+    out
+}
+
+/// The rest of what is probably meant, shown faintly behind the cursor: a command, or something typed before.
+pub fn ghost_for(text: str, past: Vec<str>, more: Vec<(str, str)>) -> str {
+    if text.is_empty() || text.contains("\n") { return "" }
+    if text.starts_with("/") && !text.contains(" ") {
+        let best = ""
+        for m in menu_for(text, more) { if m.0.len() > text.len() && (best.is_empty() || m.0.len() < best.len()) { best = m.0.clone() } }
+        return if best.is_empty() { "" } else { best[text.len()..].clone() }
+    }
+    for i in 0..past.len() {
+        let p = past[past.len() - 1 - i]
+        if p.len() > text.len() && p.starts_with(text) && !p.contains("\n") { return p[text.len()..].clone() }
+    }
+    ""
+}
+
+/// The menu as rows of at most `width` columns, `picked` counted from 1.
+pub fn menu_rows(ui: Ui, list: Vec<(str, str, str)>, picked: u64, width: u64) -> Vec<str> {
+    let shown = std.num.min(list.len(), MENU_ROWS)
+    if shown == 0 || width < 20 { return [] }
+    let from = if picked > shown { picked - shown } else { 0 }
+    let (names, notes) = (1u64, 0u64)
+    for i in from..from + shown { names = std.num.max(names, std.text.str_width(list[i].1)); notes = std.num.max(notes, std.text.str_width(list[i].2)) }
+    names = std.num.min(names, width / 2)
+    notes = std.num.min(notes, width - names - 5)
+    // Where the bar at the side stands, as in the original.
+    let thumb = std.num.max(shown * shown / list.len(), 1)
+    let top = from * shown / list.len()
+    let out: Vec<str> = []
+    for i in 0..shown {
+        let now = from + i + 1 == picked
+        let m = list[from + i]
+        let back = color_code(ui.own_hue(if now { MENU_PICKED_BG } else { MENU_BG }), 48)
+        let name = "$back${color_code(ui.own_hue(if now { BAR_STRONG } else { BANNER_TEXT }), 38)} ${fit_dots(clean(m.1), names)} "
+        let note = if notes == 0 { "" } else { "${color_code(ui.own_hue(if now { LABEL } else { BANNER_DIM }), 38)} ${fit_dots(clean(m.2), notes)} " }
+        let bar = color_code(if i >= top && i < top + thumb { 0x444444 } else { 0xaaaaaa }, 48)
+        out.push("$name$note$bar $RESET")
+    }
+    out
+}
+
+const MENU_ROWS: u64 = 12
+
+/// Cuts with three dots or fills up to exactly `width` columns.
+pub fn fit_dots(s: str, width: u64) -> str {
+    if std.text.str_width(s) <= width { return fit(s, width) }
+    if width <= 3 { return ".".repeat(width) }
+    let out: str = ""
+    let used: u64 = 0
+    for c in s.chars() {
+        let w = std.text.char_width(c)
+        if used + w + 3 > width { break }
+        let _ = out.push_scalar(c)
+        used += w
+    }
+    "$out...${" ".repeat(width - used - 3)}"
+}

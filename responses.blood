@@ -1,0 +1,100 @@
+/// OpenAI's Responses API: the request, and the events of a streamed reply. Nothing is kept on the server, so the
+/// model's sealed reasoning comes back with every request.
+/// Format: https://platform.openai.com/docs/api-reference/responses-streaming
+namespace hermes
+
+/// Whether a server is spoken to this way. Any other one can be, by ending its address in `/responses`.
+pub fn speaks_responses(base_url: str) -> bool {
+    base_url.trim_matches("/").ends_with("/responses") || ["api.openai.com", "api.x.ai", "api.meta.ai", "api.router.com"].any({ h => h == host_of(base_url) })
+}
+
+/// The address that `chat/completions`, `responses` and `models` are added to.
+pub fn api_root(base_url: str) -> str {
+    let u = base_url.trim_matches("/")
+    if u.ends_with("/responses") { u[0..u.len() - 10].clone() } else { u }
+}
+
+pub fn responses_body(cfg: Config, system: str, msgs: Vec<Msg>, tools: str) -> str {
+    let out: str = "{\"model\":${std.json.encode(cfg.model)},\"stream\":true,\"store\":false,\"instructions\":${std.json.encode(system)},"
+    // shortcut: models without reasoning refuse this field, and are known by name. Add the name of another one that does.
+    if !["gpt-3", "gpt-4", "chatgpt"].any({ p => cfg.model.starts_with(p) }) { out.push("\"include\":[\"reasoning.encrypted_content\"],") }
+    if !tools.is_empty() { out.push("\"tools\":${responses_tools(tools)},") }
+    out.push("\"input\":[${std.text.join(responses_input(msgs), ",")}]}")
+    out
+}
+
+/// The tool list from the shape of chat completions, where each one sits a level deeper.
+fn responses_tools(tools: str) -> str {
+    let list = std.json.Value.parse(tools) ?? .Null
+    let out: Vec<str> = []
+    for t in items_of(list) {
+        let f = dig(t, ["function"]).encode()
+        if f.len() > 2 { out.push("{\"type\":\"function\",\"strict\":false,${f[1..]}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn call_item(id: str, name: str, arguments: str) -> str {
+    "{\"type\":\"function_call\",\"call_id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(if is_json_object(arguments) { arguments } else { "{}" })}}"
+}
+
+fn responses_input(msgs: Vec<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in msgs {
+        if m.role == "tool" { out.push("{\"type\":\"function_call_output\",\"call_id\":${std.json.encode(m.tool_call_id)},\"output\":${std.json.encode(m.content)}}"); continue }
+        if m.blocks.len() > 2 { out.push(m.blocks[1..m.blocks.len() - 1].clone()); continue }
+        if !m.content.is_empty() { out.push("{\"role\":\"${m.role}\",\"content\":${std.json.encode(m.content)}}") }
+        for c in m.tool_calls { out.push(call_item(c.id, c.function.name, c.function.arguments)) }
+    }
+    out
+}
+
+/// Takes one event and returns the text it added to the reply.
+pub fn Reply.responses_event(mut r: Reply, v: std.json.Value, kind: str) -> str {
+    let answer = dig(v, ["response"])
+    match kind {
+        "response.output_text.delta" => {
+            let text = field(v, "delta")
+            r.content.push(text)
+            return text
+        }
+        "response.refusal.done" => r.failure = "the model declined to answer this"
+        "response.output_item.done" => {
+            let item = dig(v, ["item"])
+            match field(item, "type") {
+                "reasoning" => {
+                    let sealed = field(item, "encrypted_content")
+                    // Without an id: the server keeps nothing it could look up.
+                    if !sealed.is_empty() { r.sealed = true; r.items.push("{\"type\":\"reasoning\",\"summary\":${if dig(item, ["summary"]).is_null() { "[]" } else { dig(item, ["summary"]).encode() }},\"encrypted_content\":${std.json.encode(sealed)}}") }
+                }
+                "message" => {
+                    let texts = [text_block(field(p, "text")).replace("{\"type\":\"text\"", "{\"type\":\"output_text\"") for p in items_of(dig(item, ["content"])) if field(p, "type") == "output_text"]
+                    let phase = field(item, "phase")
+                    if !texts.is_empty() { r.items.push("{\"type\":\"message\",\"role\":\"assistant\",${if phase.is_empty() { "" } else { "\"phase\":${std.json.encode(phase)}," }}\"content\":[${std.text.join(texts, ",")}]}") }
+                }
+                "function_call" => {
+                    r.items.push(call_item(field(item, "call_id"), field(item, "name"), field(item, "arguments")))
+                    r.calls.push(Call { id: field(item, "call_id"), function: CallFn { name: field(item, "name"), arguments: field(item, "arguments") } })
+                    r.index.push(r.calls.len())
+                }
+                _ => {}
+            }
+        }
+        "response.completed" | "response.incomplete" => {
+            r.tokens = (dig(answer, ["usage", "total_tokens"]).as_i64() ?? 0).to_u64()
+            r.out = (dig(answer, ["usage", "output_tokens"]).as_i64() ?? 0).to_u64()
+            r.cached = (dig(answer, ["usage", "input_tokens_details", "cached_tokens"]).as_i64() ?? 0).to_u64()
+            let why = field(dig(answer, ["incomplete_details"]), "reason")
+            if why == "content_filter" { r.failure = "the model declined to answer this" }
+            r.finish = if !why.is_empty() { "length" } else if r.calls.is_empty() { "stop" } else { "tool_calls" }
+        }
+        "response.failed" | "error" => {
+            let e = if kind == "error" { v } else { dig(answer, ["error"]) }
+            let code = field(e, "code")
+            r.failure = if field(e, "message").is_empty() { "the server gave up on this reply" } else { field(e, "message") }
+            r.code = if code.contains("rate_limit") { 429 } else if code == "server_error" { 500 } else { 0 }
+        }
+        _ => {}
+    }
+    ""
+}

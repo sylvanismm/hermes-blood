@@ -1,0 +1,73 @@
+namespace hermes
+
+fn painted() -> Ui { Ui { color: true } }
+
+test "Markdown becomes rows that fit, with tables in line and code as it is" {
+    let ui = painted()
+    let rows = [bare(r) for r in ui.markdown("# Title\n\n\nSome **bold** words, `a_b*c` and snake_case_names here.\n- one\n- [x] two\n  1. deep\n> said\n```python\nx = '# no'\n```\n| a | b |\n|---|:-:|\n| 100 | **2** |\n---\n", 30)]
+    assert rows == ["Title", "", "Some bold words, a_b*c and", "snake_case_names here.", "• one", "☑ two", "  1. deep", "│ said", "  ─ python", "  x = '# no'", "  a    b  ", "  ───  ───", "  100  2  ", "─".repeat(30)]
+    for r in ui.markdown("${"x".repeat(70)} [a link](http://${"y".repeat(50)}) **open\n${"日本".repeat(20)}", 25) { assert seen_width(r) <= 25 }
+    // Signs that open nothing stay.
+    assert bare(ui.inline("", "2 * 3 * 4 [x] a** `")) == "2 * 3 * 4 [x] a** `"
+}
+
+test "a row too wide goes on in its color, and only colors are kept of what was printed" {
+    assert fold_row("\u{1b}[31mabcdef\u{1b}[0mgh", 4) == ["\u{1b}[31mabcd$RESET", "\u{1b}[31mef\u{1b}[0mgh"]
+    assert only_colors("\u{1b}[2J\u{1b}[31mred\u{1b}[0m\r\n\u{1b}[3Aup\u{7}") == "\u{1b}[31mred\u{1b}[0m\nup"
+}
+
+fn full_live(n: u64) -> Live {
+    let l = Live { on: true, ui: painted(), facts: Facts { model: "m", used: 60000, most: 100000, place: "C:\\some\\very\\long\\folder\\that\\is\\cut", title: "Named" }, full: Full { on: true } }
+    for i in 0..n { l.full.blocks.push(Part { kind: "user", text: "question $i", asks: true }); l.full.blocks.push(Part { kind: "answer", text: "answer $i" }) }
+    l
+}
+
+test "the window shows the end of the chat, scrolls, and has room for what stands over it" {
+    let l = full_live(20)
+    let (rows, cursor) = l.full_frame(0, 60, 20)
+    assert rows.len() == 20
+    for r in rows { assert seen_width(r) <= 61 }
+    assert bare(rows[15]).contains("answer 19")
+    assert cursor == .Some((19u64, 3u64))
+    assert rows[15].contains("┃") && rows[0].contains("│")
+    // Up to the first question, no further.
+    assert l.full_key(Key { vk: 36, char: 0, ctrl: true })
+    assert bare(l.full_frame(0, 60, 20).0[0]).contains("question 0")
+    assert l.full.up < 1000
+    assert l.full_key(Key { vk: WHEEL_DOWN, char: 0 })
+    // What it belongs to is told once it's out of sight.
+    assert l.full_frame(0, 60, 20).0.any({ r => bare(r).contains("↳ question 0") })
+    // A picked question comes into view.
+    l.full.marked = 15
+    l.full.seek = true
+    assert l.full_frame(0, 60, 20).0.any({ r => r.contains("\u{1b}[7m") && bare(r).contains("question 5") })
+    // A long text of a command covers it until it's closed.
+    l.full.marked = 0
+    l.full.page = ["line $i" for i in 0..50]
+    assert l.full_frame(0, 110, 20).0.any({ r => bare(r).contains("(12/50)") })
+    assert l.full_key(Key { vk: 35, char: 0 })
+    assert l.full_frame(0, 60, 20).0.any({ r => bare(r).contains("line 49") })
+    assert l.full_key(Key { vk: 27, char: 27 })
+    assert l.full.page.is_empty() && !l.full_key(Key { vk: 65, char: 'a' })
+    // Windows too small for all of it.
+    for (w, h) in [(1u64, 1u64), (20, 5), (30, 9), (200, 60)] { assert l.full_frame(0, w, h).0.len() == h }
+}
+
+test "the status line leaves out what doesn't fit, but never the model" {
+    let l = full_live(0)
+    l.took = 1
+    let wide = bare(l.full_status(0, 108))
+    assert wide.starts_with("─ ready │ m │ 60k/100k │ [██████░░░░] 60% │ 0s │ ✓ 0s  ") && wide.ends_with("   ─  Named ") && std.text.str_width(wide) == 108
+    assert bare(l.full_status(0, 40)) == "─ ready │ m │ 60k tok${" ".repeat(9)} ─  Named "
+    assert bare(l.full_status(0, 24)).starts_with("─ ready │ m │ 60k")
+    l.facts.title = ""
+    assert bare(l.full_status(0, 108)).ends_with(" ─ …ery\\long\\folder\\that\\is\\cut")
+}
+
+test "a yes is only asked for when all of it can be seen" {
+    let l = full_live(0)
+    let long = std.text.join(["row $i" for i in 0..40], "\n")
+    let (rows, hides) = l.full_ask(long, "", ["Allow once", "Deny"], 0, 58, 20)
+    assert hides && rows.len() <= 16 && rows.any({ r => bare(r).contains("all of it is in the chat above") })
+    assert !l.full_ask("dir", "", ["Allow once", "Deny"], 0, 58, 20).1
+}

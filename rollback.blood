@@ -19,7 +19,6 @@ fn bytes_now(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Failed }
 }
 
 /// Writes `text` to `path` and remembers what was there.
-// shortcut: copies live in memory and end with the program; keep them in the data folder if edits must outlive it.
 pub fn Agent.save_edit(mut a: Agent, path: str, text: str) needs { std.sys.Fs } fails { Failed } {
     let before = bytes_now(path)?
     save(path, text)?
@@ -27,6 +26,7 @@ pub fn Agent.save_edit(mut a: Agent, path: str, text: str) needs { std.sys.Fs } 
     let size: u64 = 0
     for e in a.edits { size += e.after.len() + (if e.before is .Some(b) { b.len() } else { 0 }) }
     if size > KEEP_BYTES && a.edits.len() > 1 { let _ = a.edits.try_remove(0) }
+    if !a.is_child { keep_edits(a.home, a.id, a.edits) }
 }
 
 /// The edits, newest first, as `/rollback` shows them.
@@ -75,12 +75,13 @@ pub fn undo_edits(mut edits: Vec<FileEdit>, n: u64) -> str needs { std.sys.Fs } 
 }
 
 pub fn Agent.rollback(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
-    if a.edits.is_empty() { say("${a.ui.dim("no file edits to undo")}\n"); return }
+    if a.edits.is_empty() { a.ui.tell("${a.ui.dim("no file edits to undo")}\n"); return }
     if rest.is_empty() {
-        say("${clean(list_edits(a.edits))}${a.ui.dim("/rollback N undoes the newest N edits")}\n")
+        a.ui.tell("${clean(list_edits(a.edits))}${a.ui.dim("/rollback N undoes the newest N edits")}\n")
         return
     }
     let n = std.text.parse_u64(rest) ?? 0
     if n == 0 { fail Failed { msg: "use /rollback N, with a number from the list" } }
-    say(clean(undo_edits(mut a.edits, n)))
+    a.ui.tell(clean(undo_edits(mut a.edits, n)))
+    keep_edits(a.home, a.id, a.edits)
 }

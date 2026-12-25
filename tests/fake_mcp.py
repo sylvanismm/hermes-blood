@@ -14,8 +14,10 @@ modern = KIND not in ("old", "strict", "mute")
 sessions = set()
 
 
+writing = threading.Lock()  # two requests at once would tear each other's line
+
 def log(**x):
-    with open(LOG, "a", encoding="utf-8") as f: f.write(json.dumps({"pid": os.getpid(), **x}) + "\n")
+    with writing, open(LOG, "a", encoding="utf-8") as f: f.write(json.dumps({"pid": os.getpid(), **x}) + "\n")
 
 def t(name, about="A tool.", schema=None, **more): return {"name": name, "description": about, "inputSchema": schema or {"type": "object", "properties": {"text": {"type": "string"}}}, **more}
 

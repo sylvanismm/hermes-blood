@@ -73,7 +73,7 @@ pub struct Want { pub site: bool, pub what: str }
 pub fn show_wants(list: Vec<Want>) -> str { std.text.join(["  ${if w.site { "open" } else { "run" }} ${w.what.replace("\n", "\n  ")}" for w in list], "\n") }
 
 /// Asks, and returns the answer in small letters. None after Ctrl+C.
-pub fn read_answer(ui: Ui, mut input: Input, question: str, watch: std.sys.SignalWatcher) -> Option<str> needs { ConsoleInput, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+pub fn read_answer(ui: Ui, mut input: Input, question: str, watch: std.sys.SignalWatcher) -> Option<str> needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
     input.forget()
     say(question)
     let .Text { s } = input.line(watch) else { say("\n"); return .None }
@@ -111,5 +111,5 @@ pub fn Agent.reload_allowed(mut a: Agent) needs { std.sys.Fs } fails { Failed } 
 fn Agent.allow_for_good(mut a: Agent, w: Want) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     save_allowed(a.home, [w.clone()])?
     a.reload_allowed()?
-    say("  ${a.ui.dim("saved in ${path_join(a.home, "config.json")}")}\n")
+    a.live.tell("  ${a.ui.dim("saved in ${path_join(a.home, "config.json")}")}\n")
 }
