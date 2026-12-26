@@ -1,5 +1,5 @@
 ---
-name: hermes-agent
+name: hermes-blood
 description: How hermes-blood itself is set up, extended and fixed. Use it when the user asks what hermes-blood can do, or wants its settings, models, tools, chat apps, jobs, profiles, board or plugins changed.
 platforms: [windows]
 ---
@@ -21,12 +21,16 @@ or print the keys. Prefer the commands below to editing files; most work both as
 | fewer questions | `hermes-blood approvals add "npm test"`, `/approvals smart`, `/yolo` for one chat |
 | more skills | `hermes-blood skills browse WORD`, `hermes-blood skills install NAME` |
 | something done on a schedule | `hermes-blood cron add "weekdays at 9am" "TASK"`, then `hermes-blood cron on`; `/blueprint` has ready-made ones |
-| several agents on one goal | `hermes-blood kanban add "TITLE" --to PROFILE`, `hermes-blood kanban dispatch` |
+| a task split among agents, looked after in this chat | `/agents TASK` |
+| several agents on one goal, with a check at the end | `/flow GOAL`, `/flow resume` |
+| tasks that agents work on over days | `hermes-blood board add "TITLE" --to PROFILE`, `hermes-blood board dispatch` |
 | separate setups | `hermes-blood profile create NAME --clone`, `hermes-blood -p NAME` |
 | answers in a chat app | `hermes-blood gateway`, then `hermes-blood gateway run` |
 | other programs talking to hermes-blood | `hermes-blood serve` (OpenAI-style API, webhooks), `hermes-blood acp` (editors) |
 | their own commands around tools | `hooks` in `config.json`; `/hooks test EVENT` |
 | tools of their own | an MCP server (`hermes-blood mcp add NAME COMMAND`), or a plugin folder: `/plugins` |
+| exact answers about code (`lsp`) | a language server in PATH: `npm install -g typescript-language-server typescript`, `npm install -g pyright`, `rustup component add rust-analyzer`; then a new chat |
+| no notifications, or no turns that begin by themselves | `/tools off notify`; `/stop` ends background work |
 | to get back what was there | `/rollback N` for file edits, `hermes-blood backup restore ID` for settings and memory |
 
 ## When something is wrong

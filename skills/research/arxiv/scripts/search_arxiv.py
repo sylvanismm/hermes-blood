@@ -52,7 +52,7 @@ def search(query=None, author=None, category=None, ids=None, max_results=None, s
     
     url = "https://export.arxiv.org/api/query?" + "&".join(f"{k}={v}" for k, v in params.items())
     
-    req = urllib.request.Request(url, headers={'User-Agent': 'HermesAgent/1.0'})
+    req = urllib.request.Request(url, headers={'User-Agent': 'hermes-blood/1.0'})
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = resp.read()
     

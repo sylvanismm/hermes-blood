@@ -10,34 +10,23 @@ fn repairs_calls(cfg: Config) -> bool { cfg.repair_calls == "always" || cfg.repa
 /// Whether an answer that begins like this may turn out to be a call, so that it isn't shown yet.
 pub fn may_be_call(text: str) -> bool {
     let t = text.trim_start().clone()
-    if t.starts_with("<think>") || "<think>".starts_with(t) {
-        // Shown once it's over: only then is it clear what follows.
-        let end = std.text.find(t, "</think>") ?? return true
-        t = t[end + 8..].trim_start().clone()
-    }
     if t.starts_with("{") { return t.len() < 40 || t[0..std.text.floor_char_boundary(t, 40)].contains("\"name\"") || t.contains("calls\"") }
     for m in LEAK_MARKS { if m.starts_with(t) || t.starts_with(m) { return true } }
     false
 }
 
-/// The calls in an answer that holds nothing else, and what it thought before them.
+/// The calls in an answer that holds nothing else.
 /// None as soon as anything is odd: an example in an explanation, or half a call, must never run.
 // shortcut: Gemma's own way of writing calls isn't known here; add it if a server passes that on.
-pub fn leaked_calls(content: str, tools: str) -> Option<(Vec<Call>, str)> {
-    let thought = ""
+pub fn leaked_calls(content: str, tools: str) -> Option<Vec<Call>> {
     let text = content.trim()
-    let end = std.text.find(text, "</think>") ?? 0
-    if text.starts_with("<think>") && end > 0 {
-        thought = text[7..end].trim()
-        text = text[end + 8..].trim()
-    }
     text = text.replace("｜DSML｜", "").replace("|DSML|", "")
     if text.starts_with("[TOOL_CALLS]") { text = text[12..].trim() }
     if text.starts_with("```json") && text.ends_with("```") && text.split("```").len() == 3 { text = text[7..text.len() - 3].trim() }
     let known = std.json.Value.parse(tools) ?? return .None
     let calls: Vec<Call> = []
     let good = if text.starts_with("<") { tagged_calls(text, known, mut calls) } else if text.starts_with("{") || text.starts_with("[") { json_calls(text, known, mut calls) } else { false }
-    if good && !calls.is_empty() { .Some((calls, thought)) } else { .None }
+    if good && !calls.is_empty() { .Some(calls) } else { .None }
 }
 
 /// Calls between tags. False when there's anything else.

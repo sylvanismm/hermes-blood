@@ -9,6 +9,7 @@ const PASTE_BYTES: u64 = 1000
 
 /// Keeps the line as it is before a change. A run of typed characters is one step.
 fn Live.remember(mut l: Live, typed: bool) {
+    l.redo = []
     if typed && l.run { return }
     l.run = typed
     l.undo.push((l.text.clone(), l.at))
@@ -20,11 +21,24 @@ fn Live.undo_typing(mut l: Live) -> bool needs { std.sys.Env, std.sys.Fs } {
     if l.undo.is_empty() { return false }
     let (text, at) = l.undo[l.undo.len() - 1].clone()
     l.undo.truncate(l.undo.len() - 1)
+    l.redo.push((l.text.clone(), l.at))
     l.run = false
     l.text = text
     l.at = at
     l.changed()
     true
+}
+
+/// Ctrl+Y: takes the last Ctrl+Z back.
+fn Live.redo_typing(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
+    if l.redo.is_empty() { return }
+    let (text, at) = l.redo[l.redo.len() - 1].clone()
+    l.redo.truncate(l.redo.len() - 1)
+    l.undo.push((l.text.clone(), l.at))
+    l.run = false
+    l.text = text
+    l.at = at
+    l.changed()
 }
 
 /// The line with every paste in full.
@@ -41,6 +55,7 @@ fn Live.take_line(mut l: Live) -> str needs { std.sys.Env, std.sys.Fs } {
     l.back = 0
     l.pastes = []
     l.undo = []
+    l.redo = []
     l.set("")
     s
 }
@@ -55,18 +70,117 @@ fn Live.fold_paste(mut l: Live, from: u64) needs { std.sys.Env, std.sys.Fs } {
     l.text = "${l.text[0..from]}$sign${l.text[l.at..]}"
     l.at = from + sign.len()
     l.pastes.push((sign, added))
+    l.tips.push("paste")
     l.changed()
+}
+
+/// Alt+P: the folded paste before or behind the cursor, or else the last one, in full. Ctrl+Z folds it again.
+fn Live.unfold_paste(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
+    let here = [p.clone() for p in l.pastes if !p.0.starts_with(PICTURE) && l.text.contains(p.0)]
+    if here.is_empty() { return }
+    let near = here.find_index({ p => l.text[0..l.at].ends_with(p.0) || l.text[l.at..].starts_with(p.0) }) ?? here.len() - 1
+    let (sign, text) = here[near].clone()
+    let from = std.text.find(l.text, sign) ?? return
+    l.remember(false)
+    l.text = l.text.replace(sign, text)
+    l.at = from + text.len()
+    l.changed()
+}
+
+// ---- pictures
+
+const PICTURE: str = "[Image\u{a0}#"
+const PICTURE_ENDS: [str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+
+/// A picture that goes with the message, as a sign in the line.
+pub fn Live.add_picture(mut l: Live, file: str) needs { std.sys.Env, std.sys.Fs } {
+    l.pictures.push(file.clone())
+    let sign = "$PICTURE${[1u8 for p in l.pastes if p.0.starts_with(PICTURE)].len() + 1}]"
+    l.pastes.push((sign.clone(), "[image: $file]"))
+    l.put("$sign ")
+    l.tips.push("picture")
+}
+
+/// What came in at once at `from`, when it's the path of a picture. False when it isn't.
+fn Live.fold_picture(mut l: Live, from: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if from >= l.at || !l.text.is_char_boundary(from) { return false }
+    let path = l.text[from..l.at].trim().trim_matches("\"")
+    let low = std.text.ascii_lower_str(path)
+    if path.contains("\n") || path.len() < 6 || !PICTURE_ENDS.any({ e => low.ends_with(e) }) { return false }
+    let file = full_path(path, l.cwd)
+    if !(std.sys.Fs.exists(file) ?? false) { return false }
+    l.text = "${l.text[0..from]}${l.text[l.at..]}"
+    l.at = from
+    l.add_picture(file)
+    true
+}
+
+/// The message as the chat shows it: a picture by its name, not its whole path.
+fn named_pictures(s: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    while true {
+        let at = std.text.find(rest, "[image: ") ?? break
+        let end = std.text.find_from(rest, "]", at) ?? break
+        let parts = rest[at + 8..end].clone().replace("\\", "/").split("/")
+        out.push("${rest[0..at]}[${parts[parts.len() - 1]}]")
+        rest = rest[end + 1..].clone()
+    }
+    "$out$rest"
+}
+
+// ---- set aside
+
+/// Lines that can be set aside.
+const STASH: u64 = 20
+
+/// Ctrl+S: sets the line aside, or brings one back into an empty one.
+fn Live.stash_key(mut l: Live) -> Act needs { std.sys.Env, std.sys.Fs } {
+    if !l.text.trim().is_empty() {
+        l.stash.push((l.text.clone(), std.mem.replace(mut l.pastes, [])))
+        if l.stash.len() > STASH { let _ = l.stash.try_remove(0) }
+        l.undo = []
+        l.redo = []
+        l.queued = 0
+        l.set("")
+        l.tips.push("stash")
+        return .None
+    }
+    // During a reply a list would hold it up.
+    if l.stash.len() > 1 && !l.busy { return .Stash }
+    if !l.stash.is_empty() { let n = l.stash.len() - 1; l.unstash(n) }
+    .None
+}
+
+fn Live.unstash(mut l: Live, n: u64) needs { std.sys.Env, std.sys.Fs } {
+    let (text, pastes) = l.stash[n].clone()
+    let _ = l.stash.try_remove(n)
+    l.pastes = pastes
+    l.set(text)
+}
+
+/// The list of them, the newest first.
+fn Live.pick_stash(mut l: Live, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env } {
+    let n = l.stash.len()
+    if l.choose("Set aside", [Choice { text: one_line(l.stash[n - 1 - i].0, 300) } for i in 0..n], 0, "", watch) is .Some(i) { l.unstash(n - 1 - i) }
 }
 
 /// The place one character to the left or right, where a folded paste counts as one.
 fn Live.left(l: Live) -> u64 {
     for (sign, _) in l.pastes { if l.text[0..l.at].ends_with(sign) { return l.at - sign.len() } }
-    before(l.text, l.at)
+    let at = before(l.text, l.at)
+    // An accent stands on the letter before it.
+    while at > 0 && is_accent(l.text, at) { at = before(l.text, at) }
+    at
 }
 fn Live.right(l: Live) -> u64 {
     for (sign, _) in l.pastes { if l.text[l.at..].starts_with(sign) { return l.at + sign.len() } }
-    after(l.text, l.at)
+    let at = after(l.text, l.at)
+    while at < l.text.len() && is_accent(l.text, at) { at = after(l.text, at) }
+    at
 }
+
+fn is_accent(s: str, at: u64) -> bool { let c = std.text.decode_char(s, at).c; c >= 0x300 && std.text.char_width(c) == 0 }
 
 /// `at`, or the start of the folded paste it would be inside of.
 fn Live.outside(l: Live, at: u64) -> u64 {

@@ -1,0 +1,11 @@
+namespace hermes
+
+test "start options come in any order, and anything else is no option" {
+    let s = start_options(["-m", "big", "-q", "what is this", "--image", "a b.png", "--yolo", "-s", "one, two", "--reasoning", "low", "-c"])? ?? Start {}
+    assert s.model == "big" && s.question == "what is this" && s.image == "a b.png" && s.yolo && s.skills == ["one", "two"] && s.effort == "low" && s.last && !s.once
+    assert start_options(["-q", "x", "--oneshot"])? is .Some(o) && o.once
+    for other in ["cron", "-x", "--task"] { assert start_options([other.clone()])? is .None }
+    for bad in ["-q", "--oneshot", "-m"] { let failed = try { let _ = start_options([bad.clone()])?; false } catch { Failed { msg: _ } => true }; assert failed }
+    let level = try { let _ = start_options(["--reasoning", "much"])?; "" } catch { Failed { msg } => msg }
+    assert level.contains("xhigh")
+}

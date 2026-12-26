@@ -70,11 +70,11 @@ Path: `scripts/fetch_gdelt.py`
 
 ```bash
 # Recent news mentioning an entity
-python3 SKILL_DIR/scripts/fetch_gdelt.py --query "Nous Research" \
+python3 SKILL_DIR/scripts/fetch_gdelt.py --query "Acme Corporation" \
     --timespan 6m --out data/gdelt.csv
 
 # Phrase-exact (use double quotes inside single quotes for the shell)
-python3 SKILL_DIR/scripts/fetch_gdelt.py --query '"Dillon Rolnick"' \
+python3 SKILL_DIR/scripts/fetch_gdelt.py --query '"Jane Goodall"' \
     --timespan 1y --out data/gdelt.csv
 
 # Filter to a country / language

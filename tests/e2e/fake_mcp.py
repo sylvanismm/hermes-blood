@@ -17,7 +17,7 @@ sessions = set()
 writing = threading.Lock()  # two requests at once would tear each other's line
 
 def log(**x):
-    with writing, open(LOG, "a", encoding="utf-8") as f: f.write(json.dumps({"pid": os.getpid(), **x}) + "\n")
+    with writing, open(LOG, "a", encoding="utf-8") as f: f.write(json.dumps({"pid": os.getpid(), "at": time.time(), **x}) + "\n")
 
 def t(name, about="A tool.", schema=None, **more): return {"name": name, "description": about, "inputSchema": schema or {"type": "object", "properties": {"text": {"type": "string"}}}, **more}
 
@@ -60,6 +60,8 @@ def answer(m, say):
         if KIND == "strict" and not sessions: os._exit(1)
         if KIND == "mute" and method == "server/discover": return None
     if method == "tools/list": return ok(tools(p.get("cursor")))
+    if method == "resources/list" and KIND in ("new", "old"): return ok({"resources": [{"uri": "note://one", "name": "One", "description": "the first note"}]})
+    if method == "resources/read" and p["uri"] == "note://one": return ok({"contents": [{"uri": "note://one", "text": "inside the note"}, {"uri": "note://one#p", "mimeType": "image/png", "blob": "AAAA"}]})
     if method == "tools/call": return ok(call(p["name"], p["arguments"], say))
     return no(-32601, "Method not found")
 

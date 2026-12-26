@@ -30,11 +30,15 @@ pub fn Agent.take_back(mut a: Agent, n: u64) -> str needs { ConsoleInput, std.sy
     text
 }
 
-pub fn Agent.undo(mut a: Agent, rest: str) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio } fails { Failed } {
+/// Takes the last questions back. The oldest of them stands in the line again.
+pub fn Agent.undo(mut a: Agent, all: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Failed } {
+    let (rest, yes) = without_yes(all)
     let n = if rest.is_empty() { 1 } else { std.text.parse_u64(rest) ?? 0 }
     if n == 0 { fail Failed { msg: "use /undo, or /undo N for the last N questions" } }
+    if !yes && !a.sure("Take back ${if n == 1 { "the last question" } else { "the last $n questions" }}?", "What followed ${if n == 1 { "it" } else { "them" }} goes too. The text comes back into the line.", watch) { return }
     let text = a.take_back(n)?
     a.unsent = ""
+    if a.live.on { a.live.set(text) }
     let files = if a.edits.is_empty() { "" } else { " Files stay as they are; see /rollback." }
     a.ui.tell("${a.ui.dim(clean("took back: ${one_line(text, 200)}\n${a.msgs.len()} messages left.$files"))}\n")
 }

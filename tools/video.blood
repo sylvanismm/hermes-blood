@@ -30,7 +30,7 @@ pub fn video_size(ratio: str, resolution: str) -> str {
 
 /// Orders a video, waits for it and saves it. Every provider here works in these three steps, with small differences.
 fn Agent.order_video(mut a: Agent, f: Fallback, step: str, body: str, path: str, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Net, std.sys.Random, ConsoleInput, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let v = a.ask_media(f, "/videos$step", json_lines(body), watch)?
     let id = "${field(v, "request_id")}${if field(v, "request_id").is_empty() { field(v, "id") } else { "" }}"
     if !whole_match("[A-Za-z0-9._:-]+", id) { fail Failed { msg: "the provider gave no order number" } }
@@ -72,7 +72,7 @@ fn Agent.video_path(mut a: Agent, given: str, watch: std.sys.SignalWatcher) -> s
 
 /// The three tools that make a video.
 pub fn Agent.make_video(mut a: Agent, name: str, x: VideoArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Dns, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Net, std.sys.Random, std.sys.Dns, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     a.mark(name, x.prompt)
     let .Some(f) = a.cfg.video_model.clone() else { fail Failed { msg: "no video model is set. The user can set one with /video-model" } }
     if x.prompt.trim().is_empty() { fail Failed { msg: "the prompt is empty" } }

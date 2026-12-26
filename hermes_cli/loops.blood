@@ -1,0 +1,170 @@
+/// /loop: the same task again and again in this chat, which stays free in between.
+namespace hermes
+
+/// Runs of a loop without a limit of its own.
+const LOOP_RUNS: u64 = 100
+const LOOP_END: str = "LOOP_COMPLETE"
+/// The pause of a loop that finds its own: the shortest one, doubled up to the longest while nothing changes.
+const PACE_FROM: u64 = 60
+const PACE_TO: u64 = 900
+const LOOP_USE: str = "use /loop 5m TASK, with 30s, 5m, 2h or the like, and --times N, --until WHAT, --later or --forever if you want. For tasks that go on without this chat, see /cron"
+
+// shortcut: a loop lives as long as this window; keep it in the session's folder if one should outlast it.
+pub struct Loop {
+    /// Empty when there's none.
+    pub task: str = ""
+    pub until: str = ""
+    pub every: u64 = 0
+    /// Without a time of its own, `every` follows what the replies say.
+    pub paces: bool = false
+    pub times: u64 = LOOP_RUNS
+    pub runs: u64 = 0
+    /// When the next run begins, in seconds of the clock that only goes on.
+    pub due: u64 = 0
+    pub later: bool = false
+    pub paused: bool = false
+    said: str = ""
+}
+
+/// `text` without the word `--name`, and whether it was there.
+fn without_flag(text: str, name: str) -> (str, bool) {
+    let left = [w.clone() for w in text.split(" ") if w != "--$name"]
+    (std.text.join(left, " ").trim(), left.len() < text.split(" ").len())
+}
+
+/// "30s", "5m", "2h" or "1h30m" in seconds, 0 for anything else. A bare number is part of the task.
+pub fn loop_time(word: str) -> u64 {
+    let total: u64 = 0
+    let from: u64 = 0
+    let w = std.text.ascii_lower_str(word)
+    while from < w.len() {
+        let digits = std.text.skip_bytes(w, from) { b => b >= '0' && b <= '9' }
+        let end = std.text.skip_bytes(w, digits) { b => b >= 'a' && b <= 'z' }
+        if digits == from || end == digits { return 0 }
+        let n = std.text.parse_u64(w[from..digits]) ?? return 0
+        let unit = w[digits..end].clone()
+        let one: u64 = if unit == "s" || unit == "sec" || unit == "secs" { 1 } else { duration_of("1$unit").to_u64() }
+        if one == 0 || n > 8760 * 3600 { return 0 }
+        total += n * one
+        from = end
+    }
+    total
+}
+
+/// "5m do it --times 3 --until it works" as a loop. An empty task means it can't be read.
+pub fn loop_args(rest: str) -> Loop fails { Failed } {
+    let (text, forever) = without_flag(rest, "forever")
+    let (left, later) = without_flag(text, "later")
+    let out = Loop { later }
+    if forever { out.times = u64.MAX }
+    let at = std.text.find(" $left", " --times ") ?? u64.MAX
+    if at < u64.MAX {
+        let after = " $left"[at + 9..].trim()
+        let word = std.text.splitn(after, " ", 2)[0].clone()
+        out.times = std.text.parse_u64(word) ?? 0
+        if out.times == 0 { fail Failed { msg: "--times needs a number, such as --times 3" } }
+        left = "${" $left"[..at]} ${after[word.len()..].trim()}".trim()
+    }
+    at = std.text.find(left, " --until ") ?? u64.MAX
+    if at < u64.MAX { out.until = left[at + 9..].trim(); left = left[..at].trim() }
+    if left.starts_with("every ") { left = left[6..].trim() }
+    let parts = std.text.splitn(left, " ", 2)
+    out.every = if parts.is_empty() { 0 } else { loop_time(parts[0]) }
+    out.paces = out.every == 0
+    if out.paces { out.every = PACE_FROM } else { out.every = std.num.max(out.every, 30); left = if parts.len() > 1 { parts[1].trim() } else { "" } }
+    out.task = left
+    out
+}
+
+fn duration_text(s: u64) -> str { if s % 3600 == 0 { "${s / 3600} h" } else if s % 60 == 0 { "${s / 60} min" } else if s > 60 { short_time(s) } else { "$s s" } }
+
+/// How the loop stands: `every 5 min · run 2 · next in 4m`.
+pub fn Loop.note(l: Loop, now: u64) -> str {
+    let runs = "run ${l.runs}${if l.times < LOOP_RUNS { " of ${l.times}" } else { "" }}"
+    let next = if l.paused { "paused · /loop resume goes on" } else if l.due > now { "next in ${short_time(l.due - now)}" } else { "next when it's quiet" }
+    "${if l.paces { "about " } else { "" }}every ${duration_text(l.every)} · ${if l.runs == 0 { "" } else { "$runs · " }}$next"
+}
+
+/// The next pause of a loop that finds its own. Numbers don't count as news: they're times and counters.
+fn Loop.pace(mut l: Loop, reply: str) {
+    if !l.paces { return }
+    let said = std.text.join([w.clone() for w in std.text.split_whitespace(reply) if std.text.skip_bytes(w, 0) { b => b < '0' || b > '9' } == w.len()], " ")
+    l.every = if said == l.said { std.num.min(l.every * 2, PACE_TO) } else { PACE_FROM }
+    l.said = said
+}
+
+fn clock_seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000_000 }
+
+/// The row above the box follows the loop.
+pub fn Agent.show_loop(mut a: Agent) needs { std.sys.Clock } {
+    a.live.task = one_line(a.round.task, 300)
+    a.live.task_waits = a.round.paused
+    if !a.live.looped && !a.round.task.is_empty() { a.live.task_note = a.round.note(clock_seconds()) }
+}
+
+pub fn Agent.loop_due(a: Agent) -> bool needs { std.sys.Clock } { !a.round.task.is_empty() && !a.round.paused && clock_seconds() >= a.round.due }
+
+/// `/loop`
+pub fn Agent.repeat(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let word = std.text.ascii_lower_str(rest)
+    let now = clock_seconds()
+    if ["", "status", "show", "pause", "resume", "stop", "clear", "off"].any({ w => w == word }) {
+        if a.round.task.is_empty() { a.ui.tell("${a.ui.dim("no loop. $LOOP_USE")}\n"); return }
+        if word == "pause" { a.round.paused = true }
+        if word == "resume" { a.round.paused = false; a.round.due = now }
+        if word == "stop" || word == "clear" || word == "off" { a.end_loop("the loop is stopped after ${a.round.runs} run${if a.round.runs == 1 { "" } else { "s" }}"); return }
+        a.show_loop()
+        a.ui.tell("${a.ui.dim(clean("loop: ${a.round.task}\n${a.round.note(now)}${if a.round.until.is_empty() { "" } else { "\nuntil: ${a.round.until}" }}"))}\n")
+        return
+    }
+    let next = loop_args(rest)?
+    if next.task.is_empty() || ["/loop", "/quit", "/exit"].any({ n => is_command(next.task) && command_name(next.task) == n }) { fail Failed { msg: LOOP_USE } }
+    if !a.round.task.is_empty() { a.ui.tell("${a.ui.dim("this replaces the loop before")}\n") }
+    a.round = next
+    a.round.due = if a.round.later { now + a.round.every } else { now }
+    a.show_loop()
+    a.ui.tell("${a.ui.dim("↻ ${if a.round.paces { "at its own pace" } else { "every ${duration_text(a.round.every)}" }}. The chat stays free: /loop pause, /loop resume, /loop stop")}\n")
+    // Without a live box nothing can be typed in between, so it waits here.
+    while !a.live.on && !a.round.task.is_empty() && !a.round.paused {
+        if a.loop_due() { a.loop_turn(watch) } else if !a.pause(watch) { a.end_loop("loop ended") }
+    }
+}
+
+fn Agent.end_loop(mut a: Agent, why: str) needs { ConsoleInput, std.sys.Stdio } {
+    a.round = Loop {}
+    a.live.task = ""
+    a.ui.tell("${a.ui.dim(why)}\n")
+}
+
+/// One run of the loop.
+pub fn Agent.loop_turn(mut a: Agent, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let start = clock_seconds()
+    a.round.runs += 1
+    let l = a.round.clone()
+    a.live.task = one_line(l.task, 300)
+    a.live.task_note = "${if l.paces { "about " } else { "" }}every ${duration_text(l.every)} · run ${l.runs}${if l.times < LOOP_RUNS { " of ${l.times}" } else { "" }}"
+    a.live.looped = true
+    defer { a.live.looped = false; a.show_loop() }
+    a.stop = false
+    let reply = ""
+    if is_command(l.task) {
+        a.echo_command(l.task)
+        let _ = try { a.command(l.task, watch)? } catch { Failed { msg } => { say_error(a.ui, msg); true } }
+    } else {
+        let until = if l.until.is_empty() { "If it's finished for good, " } else { "It ends when this is so: ${l.until}\nLook for that afresh and say what shows it. If it is so, or the task makes no sense any more, " }
+        let ok = a.turn("[/loop, run ${l.runs}] ${l.task}\n\nThis runs again on its own every ${l.every} seconds. ${until}end your reply with a line that says $LOOP_END.", watch)
+        a.read_aloud(watch)
+        if ok { reply = a.msgs[a.msgs.len() - 1].content.clone() }
+    }
+    // The run itself may have ended or changed it.
+    if a.round.task != l.task || a.round.paused { return }
+    if a.stop || a.live.stopped { a.round.paused = true; a.ui.tell("${a.ui.dim("the loop is paused. /loop resume goes on, /loop stop ends it")}\n"); return }
+    if reply.lines().any({ s => s.trim() == LOOP_END }) { a.end_loop("the loop is finished"); return }
+    if l.runs >= l.times { a.end_loop("the loop ended after ${l.runs} runs"); return }
+    a.round.pace(reply)
+    a.round.due = std.num.max(start + a.round.every, clock_seconds())
+    // The row above the box says the same, and counts.
+    if !a.live.on { a.ui.tell("${a.ui.dim("next run in ${duration_text(a.round.every)}. Ctrl+C ends the loop")}\n") }
+}

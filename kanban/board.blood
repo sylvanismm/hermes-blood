@@ -50,6 +50,12 @@ pub struct Card {
     @std.Json(omit_empty: true) pub comments: Vec<Note> = []
     @std.Json(omit_empty: true) pub events: Vec<Note> = []
     pub made: i64 = 0
+    /// The task graph it's a step of. Only /flow works on those: see dag.blood.
+    @std.Json(omit_empty: true) pub graph: str = ""
+    /// The files and folders a step may write.
+    @std.Json(omit_empty: true) pub writes: Vec<str> = []
+    /// A command that hermes-blood runs itself, in place of a worker.
+    @std.Json(omit_empty: true) pub check: str = ""
 }
 
 @derive(std.Json)
@@ -67,6 +73,13 @@ const BOARD_STATES: [str; 9] = ["triage", "todo", "scheduled", "ready", "running
 const MAX_CARDS: u64 = 500
 const CARD_SECONDS: u64 = 3600
 const MAX_ATTACHMENT: u64 = 25_000_000
+/// A graph's step without a sign of life for this long is over: the window it ran in was closed.
+const BEAT_SECONDS: i64 = 30
+const DEAD_SECONDS: i64 = 120
+/// Lines of a worker's output that `board log` can show.
+const LOG_LINES: u64 = 5000
+const BY_CTRL_C: str = "interrupted"
+const BY_USER: str = "stopped by the user"
 
 const BOARD_TOOLS: str = r#"
 {"type":"function","function":{"name":"kanban_show","description":"Read a card of the kanban board: text, parents' results, comments and events. Do this first when you work on one.","parameters":{"type":"object","properties":{"task_id":{"type":"string","description":"Your own card when left out."}}}}},
@@ -92,7 +105,7 @@ const SPLIT_PROMPT: str = "You are the planner of a kanban board. Don't do the w
 
 fn board_dir(home: str) -> str { path_join(root_dir(home), "kanban") }
 
-/// The board in use: the worker's, or the one picked with `kanban boards use`.
+/// The board in use: the worker's, or the one picked with `board boards use`.
 fn board_name(home: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let name = std.sys.Env.var_non_empty("HERMES_KANBAN_BOARD") ?? (read_if_exists(path_join(board_dir(home), "current")) ?? "").trim()
     if valid_skill_name(name) { name } else { "default" }
@@ -137,7 +150,7 @@ fn is_free(cards: Vec<Card>, c: Card) -> bool { c.parents.all({ p => !cards.any(
 pub fn promote(mut cards: Vec<Card>, now: i64) {
     for i in 0..cards.len() {
         let c = cards[i].clone()
-        if c.status == "running" && c.running > 0 && now - c.running > limit_of(c).to_i64() + 120 { end_run(mut cards, i, c.claim, "the worker is gone", now) }
+        if c.status == "running" && c.running > 0 && (now - c.running > limit_of(c).to_i64() + 120 || !c.graph.is_empty() && now - c.beat > DEAD_SECONDS) { end_run(mut cards, i, c.claim, "the worker is gone", now) }
         if c.status == "scheduled" && c.wake > 0 && c.wake <= now { cards[i].status = "todo"; cards[i].wake = 0; cards[i].note(now, "board", "its time has come") }
         if c.status == "ready" && !is_free(cards, c) { cards[i].status = "todo" }
         if cards[i].status == "todo" && is_free(cards, c) { cards[i].status = "ready" }
@@ -147,24 +160,43 @@ pub fn promote(mut cards: Vec<Card>, now: i64) {
 fn limit_of(c: Card) -> u64 { if c.max_seconds == 0 { CARD_SECONDS } else { std.num.min(c.max_seconds, 86400) } }
 
 /// A worker is over. When it left its card running it gets one more try, then the card waits for the user.
+/// What the user stopped isn't tried again, and what Ctrl+C ended counts as not begun.
 fn end_run(mut cards: Vec<Card>, i: u64, claim: str, why: str, now: i64) {
     if cards[i].status != "running" || cards[i].claim != claim { return }
-    cards[i].lost += 1
     cards[i].running = 0
     cards[i].claim = ""
-    let again = cards[i].lost < 2
+    if why == BY_CTRL_C { cards[i].status = if cards[i].reviewing { "review" } else { "ready" }; cards[i].note(now, "board", why); return }
+    cards[i].lost += 1
+    let again = cards[i].lost < 2 && why != BY_USER
     cards[i].status = if cards[i].reviewing { "review" } else if again { "ready" } else { "blocked" }
     if !again { cards[i].status = "blocked"; cards[i].kind = "capability" }
     cards[i].note(now, "board", "the run ended without a result: $why${if again { ". Trying once more" } else { "" }}")
 }
 
-/// Takes the next card for a worker. None when there's none, or enough are at work.
-pub fn claim_card(mut cards: Vec<Card>, claim: str, most: u64, now: i64) -> Option<Card> {
+/// Gives card `i` back its state from before a split that made no cards, or the next worker would do it whole. Returns why
+/// it made none, or "" when the planner did its job or asks for something.
+pub fn unsplit(mut cards: Vec<Card>, i: u64, old: Card, before: u64) -> str {
+    let e = cards[i].events
+    let ended = !e.is_empty() && e[e.len() - 1].who == "board"
+    if !ended && (cards[i].status != "done" || cards.len() > before) { return "" }
+    let why = if ended { e[e.len() - 1].text.replace(". Trying once more", "") } else { "the planner made no cards" }
+    cards[i].status = old.status.clone()
+    cards[i].kind = old.kind.clone()
+    cards[i].summary = old.summary.clone()
+    cards[i].lost = old.lost
+    why
+}
+
+/// Takes the next card for a worker, of a graph or of the board itself. None when there's none, or enough are at work.
+pub fn claim_card(mut cards: Vec<Card>, graph: str, claim: str, most: u64, now: i64) -> Option<Card> {
     promote(mut cards, now)
-    if [1u8 for c in cards if c.status == "running"].len() >= std.num.max(most, 1) { return .None }
+    if [1u8 for c in cards if c.status == "running" && c.graph == graph].len() >= std.num.max(most, 1) { return .None }
     let best: Option<u64> = .None
     for i in 0..cards.len() {
-        if cards[i].status != "ready" && !(cards[i].status == "review" && !cards[i].reviewer.is_empty()) { continue }
+        if cards[i].graph != graph || !cards[i].check.is_empty() || cards[i].status != "ready" && !(cards[i].status == "review" && !cards[i].reviewer.is_empty()) { continue }
+        // Nobody checked that these keep out of each other's files, as is done for a graph.
+        let folder = cards[i].folder.clone()
+        if graph.is_empty() && cards[i].workspace == "dir" && cards.any({ c => c.status == "running" && c.workspace == "dir" && c.folder == folder }) { continue }
         if best is .Some(b) && cards[b].priority >= cards[i].priority { continue }
         best = .Some(i)
     }
@@ -225,6 +257,8 @@ fn card_text(cards: Vec<Card>, c: Card, files: Vec<str>) -> str needs { std.sys.
     let out: str = "${c.id}: ${c.title}\nstatus: ${c.status}${if c.kind.is_empty() { "" } else { " (${c.kind})" }}, for ${c.assignee}, priority ${c.priority}\n"
     if !c.reviewer.is_empty() { out.push("reviewer: ${c.reviewer}\n") }
     if c.wake > 0 { out.push("goes on: ${show_time(c.wake)}\n") }
+    if !c.graph.is_empty() { out.push("a step of the flow ${c.graph}, which /flow works on\n") }
+    if !c.check.is_empty() { out.push("hermes-blood itself runs: ${c.check}\n") } else if !c.graph.is_empty() { out.push("may write: ${if c.writes.is_empty() { "nothing" } else { std.text.join(c.writes, ", ") }}\n") }
     if !c.body.is_empty() { out.push("\n${c.body}\n") }
     for p in c.parents { for x in cards { if x.id == p { out.push("\nwaits for ${x.id} (${x.status}): ${x.title}\n${if x.summary.is_empty() { "" } else { "its result: ${clip(x.summary, 4000)}\n" }}${if x.facts.is_empty() { "" } else { "${clip(x.facts, 4000)}\n" }}") } } }
     if !c.summary.is_empty() { out.push("\nresult: ${c.summary}\n${c.facts}\n") }
@@ -310,6 +344,7 @@ pub fn Agent.kanban(mut a: Agent, name: str, x: BoardArgs, watch: std.sys.Signal
         let parts = u.path.split("/")
         return "Kept as ${attach(a.home, board, id, if x.filename.is_empty() { parts[parts.len() - 1] } else { x.filename }, got.body.clone())?}."
     }
+    if name == "kanban_complete" && load_board(a.home, board)?.any({ c => c.id == id && !c.check.is_empty() }) { fail Failed { msg: "hermes-blood completes $id itself, once its check succeeds" } }
     let kept = if name == "kanban_complete" || name == "kanban_request_review" { keep_artifacts(a.home, board, id, a.cwd, x.artifacts) } else { [] }
     let said = change_board(a.home, board) { mut cards =>
         let i = card_at(cards, id)?
@@ -393,61 +428,133 @@ fn workspace_of(home: str, c: Card, watch: std.sys.SignalWatcher) -> str needs {
     dir
 }
 
-/// Runs one worker to its end.
-fn work_card(home: str, board: str, c: Card, split: bool, watch: std.sys.SignalWatcher)
-    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    let why = try {
-        let mark = new_mark()?
-        let cards = load_board(home, board)?
-        let who = if c.reviewing { c.reviewer.clone() } else { c.assignee.clone() }
-        let own_home = profile_home(root_dir(home), who)
-        let text = "${if split { SPLIT_PROMPT } else if c.reviewing { REVIEW_PROMPT } else { WORKER_PROMPT }}\n\n${card_text(cards, c, attached(home, board, c.id))}"
-        let skills = c.skills.clone()
-        if c.reviewing && !skill_dir(own_home, "sdlc-review").is_empty() { skills.push("sdlc-review") }
-        for s in skills { if (try view_skill(own_home, s, "")) is .Ok(t) { text.push("\n\n# Skill '$s'\n\n$t") } }
-        let cmd = std.sys.command(own_exe()?)
-        cmd.args = ["--task"]
-        cmd.cwd = workspace_of(home, c, watch)?
-        cmd.env = .Some(child_env(own_home, ["HERMES_KANBAN_TASK=${c.id}", "HERMES_KANBAN_BOARD=$board", "HERMES_KANBAN_CLAIM=${c.claim}", "HERMES_KANBAN_TURNS=${c.turns}", "HERMES_BLOOD_MODEL=${c.model}", "HERMES_BLOOD_LANE=${if c.reviewing || split { "" } else { c.lane }}"]))
-        let got = std.bytes.Bytes.new()
-        let end = try { run_child(cmd, "$mark\n$text", limit_of(c), watch) { bytes => let _ = push_newest(mut got, bytes, 1_000_000) }? } catch { e => fail Failed { msg: "couldn't start: ${io_text(e)}" } }
-        let out = std.text.from_utf8_lossy(got).replace("\r\n", "\n")
-        save(path_join(path_join(board_dir(home), "logs"), "${c.id}.txt"), out.replace(mark, "")) ?? ()
-        if end is .TimedOut { "it took over ${limit_of(c)} seconds" } else if end is .Interrupted { "interrupted" } else {
-            let lines = [l.clone() for l in out.replace(mark, "").split("\n") if !l.trim().is_empty()]
-            if lines.is_empty() { "it said nothing" } else { lines[lines.len() - 1].clone() }
-        }
-    } catch { Failed { msg } => msg }
-    let now = unix_now()
-    let gave_up = change_board(home, board) { mut cards => let i = card_at(cards, c.id)?; let ran = cards[i].status == "running"; end_run(mut cards, i, c.claim, why, now); ran && cards[i].status == "blocked" }?
-    if gave_up { tell_board(home, board, c.id, watch) }
+/// The workers of a board, or of one graph on it, that run side by side.
+struct Crew {
+    home: str
+    board: str
+    graph: str
+    mark: str
+    /// The user is there to be asked for a yes.
+    asks: bool = false
+    /// Workers in the order they started, and the card each has.
+    workers: Vec<Worker>
+    cards: Vec<Card>
+    /// The board as last read, when that was, and the last sign of life.
+    seen: Vec<Card> = []
+    looked: i64 = 0
+    beat: i64 = 0
 }
 
-/// Starts what is ready on every board, one worker after the other. Windows runs this every minute, side by side.
+fn new_crew(home: str, board: str, graph: str) -> Crew needs { std.sys.Random } fails { Failed } {
+    Crew { home: home.clone(), board: board.clone(), graph: graph.clone(), mark: new_mark()?, workers: Vec.new_linear<Worker>(), cards: [] }
+}
+
+fn close_crew(move c: Crew) needs { std.sys.Process } {
+    let Crew { workers, .. } = move c
+    close_workers(move workers)
+}
+
+/// Starts the worker of a claimed card.
+fn Crew.start(mut k: Crew, c: Card, split: bool, watch: std.sys.SignalWatcher)
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let cards = load_board(k.home, k.board)?
+    let who = if c.reviewing { c.reviewer.clone() } else { c.assignee.clone() }
+    let own_home = profile_home(root_dir(k.home), who)
+    let text = "${if split { SPLIT_PROMPT } else if c.reviewing { REVIEW_PROMPT } else { WORKER_PROMPT }}\n\n${card_text(cards, c, attached(k.home, k.board, c.id))}"
+    let skills = c.skills.clone()
+    if c.reviewing && !skill_dir(own_home, "sdlc-review").is_empty() { skills.push("sdlc-review") }
+    for s in skills { if (try view_skill(own_home, s, "")) is .Ok(t) { text.push("\n\n# Skill '$s'\n\n$t") } }
+    let cmd = std.sys.command(own_exe()?)
+    cmd.args = ["--task"]
+    cmd.cwd = workspace_of(k.home, c, watch)?
+    cmd.env = .Some(child_env(own_home, ["HERMES_KANBAN_TASK=${c.id}", "HERMES_KANBAN_BOARD=${k.board}", "HERMES_KANBAN_CLAIM=${c.claim}", "HERMES_KANBAN_TURNS=${c.turns}", "HERMES_BLOOD_MODEL=${c.model}", "HERMES_BLOOD_LANE=${if c.reviewing || split { "" } else { c.lane }}"]))
+    let w = Worker { n: k.cards.len() + 1, job: start_job(c.id, c.title, cmd)?, start: std.sys.Clock.now(), line: std.bytes.Bytes.new(), story: Story { keep: LOG_LINES } }
+    w.job.give_task(k.mark, if k.asks { text.replace("Nobody is there: no one", "No one") } else { text }, k.asks)
+    k.workers.push_linear(move w)
+    k.cards.push(c.clone())
+}
+
+/// A run is over: keeps what it printed, and settles its card when the worker didn't.
+fn Crew.end(mut k: Crew, c: Card, why: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let now = unix_now()
+    let gave_up = change_board(k.home, k.board) { mut cards => let i = card_at(cards, c.id)?; let ran = cards[i].status == "running"; end_run(mut cards, i, c.claim, why, now); ran && cards[i].status == "blocked" }?
+    if gave_up { tell_board(k.home, k.board, c.id, watch) }
+    k.looked = 0
+}
+
+/// One look at everyone: takes in what they wrote, ends those that are over or in `ends`, and gives free hands the next
+/// cards, up to `most` at once, none with 0. Returns how many run.
+fn Crew.step(mut k: Crew, most: u64, ends: Vec<str>, watch: std.sys.SignalWatcher) -> u64
+    needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let running: u64 = 0
+    let mark = k.mark.clone()
+    for i in 0..k.workers.len() {
+        if !k.workers[i].job.is_running() { continue }
+        let c = k.cards[i].clone()
+        let _ = k.workers[i].read(mark)
+        k.workers[i].took = (std.sys.Clock.now() - k.workers[i].start) / 1_000_000_000
+        let why = if ends.contains(c.id) { BY_USER } else if k.workers[i].took >= limit_of(c) { "it took over ${limit_of(c)} seconds" } else { "" }
+        if !why.is_empty() { k.workers[i].job.stop(why) }
+        if k.workers[i].job.is_running() { running += 1; continue }
+        let said = k.workers[i].answer.trim()
+        save(path_join(path_join(board_dir(k.home), "logs"), "${c.id}.txt"), "${std.text.join(k.workers[i].story.printed(), "\n")}\n$said") ?? ()
+        // The window of a flow still shows it.
+        if k.graph.is_empty() { k.workers[i].story.log.truncate(0) }
+        if why.is_empty() { why = if !said.is_empty() { let l = said.lines(); l[l.len() - 1].clone() } else if k.workers[i].story.last.is_empty() { "it said nothing" } else { k.workers[i].story.last.clone() } }
+        k.end(c, why, watch)?
+    }
+    let now = unix_now()
+    // The board is a file, and most looks find nothing new in it.
+    if most == 0 || now - k.looked < 2 { return running }
+    if running > 0 && now - k.beat >= BEAT_SECONDS {
+        let mine = [k.cards[i].claim.clone() for i in 0..k.workers.len() if k.workers[i].job.is_running()]
+        change_board(k.home, k.board) { mut cards => for i in 0..cards.len() { if mine.contains(cards[i].claim) { cards[i].beat = now } } }?
+        k.beat = now
+    }
+    let graph = k.graph.clone()
+    while true {
+        k.seen = load_board(k.home, k.board)?
+        k.looked = now
+        let probe = k.seen.clone()
+        let claim = new_mark()?
+        if claim_card(mut probe, graph, claim, most, now) is .None { break }
+        let .Some(c) = change_board(k.home, k.board) { mut cards => claim_card(mut cards, graph, claim, most, now) }? else { break }
+        match try k.start(c, false, watch) { .Ok(_) => running += 1, .Err(e) => k.end(c, e.msg, watch)? }
+    }
+    running
+}
+
+/// Ends whoever still runs. Their cards can be taken again.
+fn Crew.stop(mut k: Crew, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    for i in 0..k.workers.len() {
+        if !k.workers[i].job.is_running() { continue }
+        k.workers[i].job.stop(BY_CTRL_C)
+        let c = k.cards[i].clone()
+        k.end(c, BY_CTRL_C, watch)?
+    }
+}
+
+/// Starts what is ready on every board, several at once. Windows runs this every minute, side by side.
 pub fn board_tick(home: str, cfg: Config, watch: std.sys.SignalWatcher)
     needs { ConsoleInput, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     for board in board_names(home) {
-        while true {
-            let claim = new_mark()?
-            // Most minutes nothing is to be done, and then the file stays as it is.
-            let probe = load_board(home, board)?
-            if claim_card(mut probe, claim, cfg.subagents, unix_now()) is .None { break }
-            let .Some(c) = change_board(home, board) { mut cards => claim_card(mut cards, claim, cfg.subagents, unix_now()) }? else { break }
-            work_card(home, board, c, false, watch)?
-        }
+        let crew = new_crew(home, board, "")?
+        defer close_crew(move crew)
+        while crew.step(cfg.subagents, [], watch)? > 0 { if !wait_tick(watch) { crew.stop(watch)?; return } }
     }
 }
 
 const BOARD_USAGE: str = """
-kanban [STATUS]                      the cards
-kanban show ID, log ID               one card; what its last worker printed
-kanban add "TITLE" [--to PROFILE] [--body TEXT] [--after ID] [--in FOLDER] [--worktree FOLDER] [--priority N] [--skill NAME] [--lane NAME] [--triage] [--goal]
-kanban complete ID TEXT, block ID WHY, unblock ID, comment ID TEXT, archive ID
-kanban approve ID, changes ID TEXT   your verdict on a card in review
-kanban assign ID PROFILE, reviewer ID PROFILE, schedule ID TIME, link PARENT CHILD, unlink PARENT CHILD
-kanban split ID                      let a model split a card into smaller ones
-kanban dispatch                      work on what is ready now; with hermes-blood cron on this happens by itself
-kanban boards [use NAME|delete NAME], stats
+board [STATUS]                      the cards
+board show ID, log ID               one card; what its last worker printed
+board add "TITLE" [--to PROFILE] [--body TEXT] [--after ID] [--in FOLDER] [--worktree FOLDER] [--priority N] [--skill NAME] [--lane NAME] [--triage] [--goal]
+board complete ID TEXT, block ID WHY, unblock ID, comment ID TEXT, archive ID
+board approve ID, changes ID TEXT   your verdict on a card in review
+board assign ID PROFILE, reviewer ID PROFILE, schedule ID TIME, link PARENT CHILD, unlink PARENT CHILD
+board split ID                      let a model split a card into smaller ones
+board dispatch                      work on what is ready now, several cards at once; with hermes-blood cron on this happens by itself
+board boards [use NAME|delete NAME], stats
 The model gets its board tools with: hermes-blood tools enable kanban
 """
 
@@ -466,7 +573,7 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
             ui.tell("${ui.white(s)}\n")
             for c in mine { ui.tell("  ${c.id}  ${clean(one_line(c.title, 80))}  ${ui.dim(clean("${c.assignee}${if c.parents.is_empty() { "" } else { ", after ${std.text.join(c.parents, ", ")}" }}"))}\n") }
         }
-        ui.tell("${ui.dim("${cards.len()} cards on the board '$board'. More: kanban help")}\n")
+        ui.tell("${ui.dim("${cards.len()} cards on the board '$board'. More: board help")}\n")
         return
     }
     match what {
@@ -479,9 +586,13 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
                 yes_or_fail(ui, "delete the board '${w[2]}' with all its cards and files?", watch)?
                 try { std.sys.Fs.remove(board_file(home, w[2]))? } catch { e => fail Failed { msg: io_text(e) } }
                 std.sys.Fs.remove_tree(path_parent(files_dir(home, w[2], "x"))) ?? ()
+                ui.tell("${ui.dim("deleted the board ${w[2]}")}\n")
                 return
             }
-            for b in board_names(home) { ui.tell("${if b == board { ui.red("● ") } else { "  " }}$b\n") }
+            let names = board_names(home)
+            // A board has no file before its first card.
+            if !names.contains(board) { names.push(board.clone()) }
+            for b in names { ui.tell("${if b == board { ui.red("● ") } else { "  " }}$b\n") }
             return
         }
         "dispatch" => {
@@ -513,7 +624,7 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
             }
             let c = change_board(home, board) { mut cards => let c = new_card(home, cards, x, cwd, now)?; c.note(now, "user", "made"); cards.push(c.clone()); c }?
             ui.tell("${clean(card_row(c))}\n")
-            if !cron_is_on(home, watch) { ui.tell("${ui.dim("start it with: hermes-blood kanban dispatch, or let Windows do that: hermes-blood cron on")}\n") }
+            if !cron_is_on(home, watch) { ui.tell("${ui.dim("start it with: hermes-blood board dispatch, or let Windows do that: hermes-blood cron on")}\n") }
             return
         }
         _ => {}
@@ -521,19 +632,31 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
     if w.len() < 2 { ui.tell("${BOARD_USAGE.trim()}\n"); return }
     let id = w[1].clone()
     if what == "show" { let cards = load_board(home, board)?; ui.tell("${clean(card_text(cards, cards[card_at(cards, id)?], attached(home, board, id)).trim())}\n"); return }
-    if what == "log" { let _ = card_at(load_board(home, board)?, id)?; ui.tell("${clean(read_if_exists(path_join(path_join(board_dir(home), "logs"), "$id.txt"))?)}\n"); return }
+    if what == "log" {
+        let _ = card_at(load_board(home, board)?, id)?
+        let log = read_if_exists(path_join(path_join(board_dir(home), "logs"), "$id.txt"))?.trim()
+        ui.tell("${if log.is_empty() { ui.dim("no worker has run it yet") } else { clean(log) }}\n")
+        return
+    }
     if what == "split" {
         let claim = new_mark()?
-        let c = change_board(home, board) { mut cards =>
+        let (old, c, before) = change_board(home, board) { mut cards =>
             let i = card_at(cards, id)?
             if !["triage", "todo", "ready", "blocked"].any({ s => s == cards[i].status }) { fail Failed { msg: "$id is ${cards[i].status}" } }
+            let old = cards[i].clone()
             cards[i].status = "running"
             cards[i].running = now
             cards[i].claim = claim.clone()
-            cards[i].clone()
+            (old, cards[i].clone(), cards.len())
         }?
         ui.tell("${ui.dim("splitting it. Ctrl+C stops")}\n")
-        work_card(home, board, c, true, watch)?
+        let crew = new_crew(home, board, "")?
+        defer close_crew(move crew)
+        match try crew.start(c, true, watch) { .Ok(_) => {}, .Err(e) => crew.end(c, e.msg, watch)? }
+        // No new cards for this one.
+        while crew.step(0, [], watch)? > 0 { if !wait_tick(watch) { crew.stop(watch)?; break } }
+        let why = change_board(home, board) { mut cards => let i = card_at(cards, id)?; unsplit(mut cards, i, old, before) }?
+        if !why.is_empty() { fail Failed { msg: "the split of $id didn't work out, so it's ${old.status} as before: $why" } }
         kanban_command(ui, home, cwd, [], watch)?
         return
     }
@@ -548,6 +671,7 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
             }
             _ => {
                 let i = card_at(cards, id)?
+                if what == "approve" && cards[i].status != "review" && !(cards[i].status == "blocked" && cards[i].rounds >= REVIEW_ROUNDS) { fail Failed { msg: "$id is ${cards[i].status}, not in review. To end it anyway: board complete $id TEXT" } }
                 let (tool, x) = match what {
                     "complete" => ("kanban_complete", BoardArgs { summary: if rest.is_empty() { "Done by the user." } else { rest.clone() } })
                     "approve" => ("kanban_complete", BoardArgs { summary: if cards[i].summary.is_empty() { "Approved by the user." } else { cards[i].summary.clone() } })
@@ -557,7 +681,7 @@ pub fn kanban_command(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.S
                     "comment" => ("kanban_comment", BoardArgs { body: rest.clone() })
                     "schedule" => ("kanban_schedule", BoardArgs { until: rest.clone() })
                     "archive" => ("archive", BoardArgs {})
-                    _ => fail Failed { msg: "there's no 'kanban $what'. See: kanban help" }
+                    _ => fail Failed { msg: "there's no 'board $what'. See: board help" }
                 }
                 act_on_card(mut cards, i, tool, x, "user", now)?
             }

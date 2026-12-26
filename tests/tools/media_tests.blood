@@ -3,3 +3,7 @@ namespace hermes
 test "a reply is spoken without code and signs" {
     assert spoken("# Title\n**Bold** and `x`\n```\nrm x\n```\n- end") == "Title\nBold and x\n- end"
 }
+
+test "a word that ends voice mode, but not a question with it" {
+    assert ends_voice("Stop listening.") && ends_voice(" Goodbye! ") && !ends_voice("stop the server") && !ends_voice("")
+}

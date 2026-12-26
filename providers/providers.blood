@@ -131,13 +131,15 @@ pub fn save_providers(home: str, list: Vec<Provider>, now: Provider) needs { std
     cfg.provider = now.name.clone()
     cfg.model = now.model.clone()
     cfg.context_tokens = now.context_tokens
+    cfg.sized = writer_id(Config { base_url: now.base_url.clone(), model: now.model.clone() })
     save_config(home, cfg)?
     // Last, so a failure before this leaves the old settings working.
     if std.sys.Fs.exists(key_path(home)) ?? false { try { std.sys.Fs.remove(key_path(home))? } catch { e => fail Failed { msg: io_text(e) } } }
 }
 
-/// Makes a model of the current server, a saved server, or both the current one.
-pub fn pick_model(home: str, words: Vec<str>) -> Provider needs { std.sys.Fs } fails { Failed } {
+/// Makes a model of the current server, a saved server, or both the current one, with the context size that model has.
+pub fn pick_model(home: str, words: Vec<str>, saves: bool, watch: std.sys.SignalWatcher) -> Provider
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
     // From the files: a chat's own numbers may have been lowered after an overflow.
     let cfg = load_config(home)?
     let list = load_providers(home, mut cfg)?
@@ -150,16 +152,29 @@ pub fn pick_model(home: str, words: Vec<str>) -> Provider needs { std.sys.Fs } f
     }
     let .Some(p) = next else { fail Failed { msg: "the current provider isn't saved. Run: hermes-blood setup" } }
     if words.len() > 2 || model.is_empty() { fail Failed { msg: "use /model MODEL, /model PROVIDER or /model PROVIDER MODEL" } }
-    // shortcut: a new model keeps this provider's context size. Ask /models here if that causes trouble.
+    // A number of the user's own stays with the model it was set for.
+    if p.model != model || p.context_tokens == USUAL_WINDOW {
+        let size = window_of(home, p.base_url, p.active_key(), model, watch) { false }
+        p.context_tokens = if size > 0 { size } else { USUAL_WINDOW }
+    }
     p.model = model
-    save_providers(home, list, p)?
+    if saves { save_providers(home, list, p)? }
     p
 }
 
-/// `/model`
-pub fn Agent.switch_model(mut a: Agent, what: str) needs { std.sys.Fs, std.sys.Env } fails { Failed } {
-    let p = pick_model(a.home, std.text.split_whitespace(what))?
-    a.providers = with_provider(a.providers, p)
+/// `/model [PROVIDER] MODEL [--session | --once | --global]`
+pub fn Agent.switch_model(mut a: Agent, what: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let words = std.text.split_whitespace(what)
+    let once = words.contains("--once")
+    let here = words.contains("--session")
+    words = [w.clone() for w in words if !["--once", "--session", "--global"].any({ f => f == w })]
+    if words.is_empty() { fail Failed { msg: "say which model, such as /model MODEL --session" } }
+    let p = pick_model(a.home, words, !once && !here, watch)?
+    if once { a.once = .Some(p); return }
+    a.once = .None
+    a.cfg.sized = load_config(a.home)?.sized
+    if !here { a.providers = with_provider(a.providers, p) }
     a.use_provider(p)
     // Whoever picks a model wants it tried.
     a.rest = .None
@@ -206,7 +221,7 @@ pub fn Agent.fall_back(mut a: Agent, why: str, busy: Option<u64>) -> bool needs 
         }
         if a.main is .None { a.main = .Some((a.cfg.clone(), a.key.clone())) }
         a.ui.tell("${a.ui.dim("${clean(a.cfg.model)} failed: ${clean(one_line(why, 300))}\nswitching to ${clean(next.model)} at ${clean(p.name)} for this turn")}\n")
-        if next.model != p.model { p.context_tokens = a.cfg.context_tokens }
+        if next.model != p.model { p.context_tokens = USUAL_WINDOW }
         p.model = next.model.clone()
         a.use_provider(p)
         if a.main is .Some(m) { a.cfg.reasoning = if next.effort.is_empty() { m.0.reasoning.clone() } else { next.effort.clone() } }
@@ -237,7 +252,7 @@ pub fn on_lane(cfg: Config, name: str, saved: Vec<Provider>) -> Config fails { F
     c.provider = p.name.clone()
     c.base_url = p.base_url.clone()
     c.model = chain[i].model.clone()
-    if p.model == c.model { c.context_tokens = p.context_tokens }
+    c.context_tokens = if p.model == c.model { p.context_tokens } else { USUAL_WINDOW }
     if !chain[i].effort.is_empty() { c.reasoning = chain[i].effort.clone() }
     c.fallbacks = [chain[k].clone() for k in i + 1..chain.len()]
     c
@@ -291,11 +306,11 @@ pub fn ask_body(cfg: Config, system: str, msgs: Vec<Msg>, tools: str) -> str {
 
 /// A one-off question outside the chat, with an image if `mime` isn't empty.
 pub fn Agent.ask_aside(mut a: Agent, system: str, text: str, mime: str, image: str, watch: std.sys.SignalWatcher, mut r: Reply) -> Outcome
-    needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     a.skip_busy()
     while true {
         let body = if mime.is_empty() { ask_body(a.cfg, system, [Msg.text("user", text)], "") } else { image_body(a.cfg, text, mime, image) }
-        let end = ask_model(a.cfg, a.key, body, watch, mut a.live, false, "", mut r)
+        let end = a.ask_model(body, watch, false, "", mut r)
         if end is .Broken { msg } && a.fall_back(msg, r.busy) { continue }
         return end
     }
@@ -324,9 +339,12 @@ pub fn read_models(text: str) -> Vec<(str, u64)> fails { std.json.Bad } {
 
 /// What the server's /models lists.
 pub fn list_models(base_url: str, key: str, watch: std.sys.SignalWatcher) -> Vec<(str, u64)>
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } { ask_models(base_url, key, 30, watch) { false }? }
+
+fn ask_models(base_url: str, key: str, limit: u64, watch: std.sys.SignalWatcher, wait: || -> bool) -> Vec<(str, u64)>
     needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
     let url = if is_claude_api(base_url) { claude_url(base_url, "models?limit=1000") } else { "${api_root(base_url)}/models" }
-    let body = call_server(base_url, key, curl_lines(url, base_url, key), 30, watch) { false }?
+    let body = call_server(base_url, key, curl_lines(url, base_url, key), limit, watch, wait)?
     try { read_models(body)? } catch { std.json.Bad { .. } => fail Failed { msg: "the answer isn't a list of models" } }
 }
 

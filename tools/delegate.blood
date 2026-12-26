@@ -4,10 +4,10 @@ namespace hermes
 @derive(std.Json)
 struct SubTask { goal: str, context: str = "", lane: str = "" }
 @derive(std.Json)
-pub struct DelegateArgs { tasks: Vec<SubTask> }
+pub struct DelegateArgs { tasks: Vec<SubTask>, background: bool = false }
 
 pub const DELEGATE_TOOLS: str = r#"
-{"type":"function","function":{"name":"delegate_task","description":"Hand work to subagents that run side by side and return only their final answers. Good for reading a lot, or for separate pieces of work; for one tool call, make it yourself. They work in the same folder, know nothing of this chat, can't ask the user, and are refused whatever needs approval, so keep that work here.","parameters":{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"goal":{"type":"string","description":"What to do and what to report back, complete in itself."},"context":{"type":"string","description":"Everything it needs to know: paths, errors, limits, the language to answer in."}},"required":["goal"]}}},"required":["tasks"]}}}
+{"type":"function","function":{"name":"delegate_task","description":"Hand work to subagents that run side by side and return only their final answers. Good for reading a lot, or for separate pieces of work; for one tool call, make it yourself. They work in the same folder, know nothing of this chat, and can't ask the user questions. The user is asked about what needs approval, if someone is there; otherwise it's refused.","parameters":{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"goal":{"type":"string","description":"What to do and what to report back, complete in itself."},"context":{"type":"string","description":"Everything it needs to know: paths, errors, limits, the language to answer in."}},"required":["goal"]}},"background":{"type":"boolean","description":"Return at once and get each answer as a message when it is there. For long work while you or the user go on."}},"required":["tasks"]}}}
 "#
 
 const TASK_PROMPT: str = "You are a subagent: another agent gave you this task and sees only your final reply. Nobody can answer questions, and whatever needs approval is refused; if that stops you, say so. End with what you did, what you found, and what is left."
@@ -18,26 +18,30 @@ struct Worker {
     job: Job
     start: u64
     line: std.bytes.Bytes
-    /// The latest line that wasn't part of the answer: when there's no answer, it says why.
-    last: str = ""
     has_answer: bool = false
     answer: str = ""
-    /// What it did last, and its last lines.
-    doing: str = ""
-    log: Vec<str> = []
+    /// What it waits for a yes for, as it sent it: see Ask.
+    ask: str = ""
+    /// See Mate.ear.
+    mark: str = ""
+    story: Story = Story {}
     took: u64 = 0
 }
 
 fn Worker.row(w: Worker, goal: str) -> Mate {
     let runs = w.job.is_running()
     let good = w.job.ok && w.has_answer
-    Mate { id: "${w.n}", title: goal.clone(), mark: if runs { "●" } else if good { "✓" } else { "✗" }, took: w.took, doing: if runs { w.doing.clone() } else if good { "" } else { clean(one_line(if w.last.is_empty() { w.job.end } else { w.last }, 200)) }, log: w.log.clone() }
+    Mate { id: "${w.n}", ear: w.mark.clone(), title: goal.clone(), mark: if runs { "●" } else if good { "✓" } else { "✗" }, took: w.took, spent: w.story.spent.clone(), doing: if runs { w.story.doing.clone() } else if good { "" } else { clean(one_line(if w.story.last.is_empty() { w.job.end } else { w.story.last }, 200)) }, log: w.shown() }
 }
+
+/// The end of its log. The answer is in there, as it came in.
+fn Worker.shown(w: Worker) -> Vec<Said> { [w.story.log[i].clone() for i in w.story.log.len() - std.num.min(w.story.log.len(), LOG_ROWS)..w.story.log.len()] }
 
 fn task_title(t: SubTask) -> str { if t.lane.is_empty() { t.goal.clone() } else { "${t.lane}: ${t.goal}" } }
 
-/// Sorts new output into progress and the answer, which is everything after the mark.
-fn Worker.read(mut w: Worker, mark: str, of: u64, mut live: Live) needs { std.sys.Process, std.sys.Stdio } {
+/// Sorts new output into progress and the answer, which is everything after the mark. Returns the new steps' lines.
+fn Worker.read(mut w: Worker, mark: str) -> Vec<str> needs { std.sys.Process } {
+    let steps: Vec<str> = []
     w.job.pump()
     let bytes = std.mem.replace(mut w.job.out, std.bytes.Bytes.new())
     for i in 0..bytes.len() {
@@ -46,39 +50,116 @@ fn Worker.read(mut w: Worker, mark: str, of: u64, mut live: Live) needs { std.sy
         w.line.clear()
         if w.has_answer { w.answer.push("$l\n") }
         else if l == mark { w.has_answer = true }
-        else if !l.starts_with(mark) {
-            if !l.trim().is_empty() { w.log.push(clean(l)); if w.log.len() > LOG_ROWS { let _ = w.log.try_remove(0) } }
-            if l.starts_with("• ") {
-                let step = std.text.splitn(clean(one_line(l, 200)), " ", 3)
-                w.doing = "${tool_word(step[1])}${if step.len() > 2 { " ${clip(step[2], 100)}" } else { "" }}"
-                // Its row above the line says so.
-                if live.on {} else if live.ui.color { live.tell("   ${if of > 1 { "[${w.n}/$of] " } else { "" }}• ${tool_word(step[1])}${if step.len() > 2 && !step[2].is_empty() { " ${clip(step[2], 60)}" } else { "" }}\n") } else { say("  ${one_line("${w.n} ${clean(l)}", 110)}\n") }
-            }
-            if !l.trim().is_empty() { w.last = l }
-        }
+        else if l.starts_with("$mark?") { w.ask = l[mark.len() + 1..].clone() }
+        else { w.story.hear(l, mark); if l.starts_with("• ") { steps.push(l) } }
+    }
+    steps
+}
+
+// ---- a yes from the user
+
+/// What a subagent asks the user through the agent that started it: the words of `ask_user`.
+@derive(std.Json)
+struct Ask { what: str, always: str = "", forever: str = "", marks: Vec<str> = [] }
+
+/// Gives a subagent its task on its input, since other programs can read a command line. With `asks`, the input stays open
+/// for the user's answers. A failed write shows as an early end.
+pub fn Job.give_task(mut j: Job, mark: str, text: str, asks: bool) needs { std.sys.Process } {
+    if !asks { j.child[0].write_all("$mark\n$text") ?? (); j.child[0].close_stdin(); return }
+    let told = text.replace("whatever needs approval is refused", "what needs approval is put to the user, whose no is final")
+    j.child[0].write_all("$mark ${told.len()}\n$told") ?? ()
+}
+
+/// A subagent's side: sends the question up and waits for the answer.
+fn Agent.ask_above(a: Agent, ask: Ask) -> Yes needs { std.sys.Stdio } fails { Failed } {
+    say("\n${a.above}?${std.json.encode(ask)}\n")
+    let line = std.bytes.Bytes.new()
+    while line.len() == 0 || line.byte(line.len() - 1) != '\n' { if (std.sys.Stdio.read_in(mut line) ?? 0) == 0 { fail Failed { msg: "this needs the user's approval, and nobody answered. Not done." } } }
+    match std.text.from_utf8_lossy(line).trim() { "once" => .Once, "session" => .Session, "saved" => .Saved, why => fail Failed { msg: why } }
+}
+
+/// The other side: asks the user as for a tool of this agent's own. Returns the line the subagent waits for.
+fn Agent.answer_ask(mut a: Agent, who: str, sent: str, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let ask = std.json.decode<Ask>(sent) ?? return "its question couldn't be read. Not done."
+    // Another subagent with the same question has the same answer. Not for a command whose variables were changed, which
+    // can't be saved: its words say too little about what it does.
+    let same = "${ask.what}\u{0}${ask.always}"
+    let lasts = !ask.forever.is_empty() || ask.always != "this exact command"
+    if lasts && a.grants.asked.contains(same) { return "once" }
+    let marks: Vec<str> = ["asked by agent ${clean(one_line(who, 100))}"]
+    for m in ask.marks { marks.push(m.clone()) }
+    match try a.ask_user(ask.what, ask.always, ask.forever, marks, watch) {
+        .Ok(.Once) => "once"
+        .Ok(.Session) => { a.grants.asked.push(same); "session" }
+        .Ok(.Saved) => { a.grants.asked.push(same); "saved" }
+        .Err(e) => one_line(e.msg, 2000)
     }
 }
 
+/// Puts the questions of subagents to the user, one after the other. That time isn't theirs.
+fn Agent.answer_workers(mut a: Agent, mut workers: Vec<Worker>, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    for i in 0..workers.len() {
+        let ask = std.mem.replace(mut workers[i].ask, "")
+        if ask.is_empty() || !workers[i].job.is_running() || a.stop { continue }
+        let start = std.sys.Clock.now()
+        let said = a.answer_ask("${workers[i].job.id}: ${workers[i].job.title}", ask, watch)
+        workers[i].job.child[0].write_all("$said\n") ?? ()
+        for k in 0..workers.len() { workers[k].start += std.sys.Clock.now() - start }
+    }
+}
+
+/// Whether questions of tasks beside the chat can be shown when they come.
+fn Agent.can_ask_beside(a: Agent) -> bool { a.live.on && a.can_ask && a.phone is .None && a.editor is .None }
+
+/// The same for tasks beside the chat.
+pub fn Agent.answer_tasks(mut a: Agent, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if a.tasks.is_empty() || a.stop || !a.can_ask_beside() { return }
+    for t in a.tasks.clone() {
+        let .Some((title, ask)) = a.jobs.ask_of(t.0, t.1) else { continue }
+        let said = a.answer_ask("${t.0}: $title", ask, watch)
+        a.jobs.answer(t.0, said)
+    }
+}
+
+fn close_workers(move workers: Vec<Worker>) needs { std.sys.Process } {
+    Vec.drain_with(move workers) { move w =>
+        let Worker { job, .. } = move w
+        let jobs = Vec.new_linear<Job>()
+        jobs.push_linear(move job)
+        drop_jobs(move jobs)
+    }
+}
+
+/// Says what a subagent does where no row above the line shows it.
+fn Live.tell_step(mut live: Live, n: u64, of: u64, l: str) needs { std.sys.Stdio } {
+    if live.on { return }
+    let step = std.text.splitn(clean(one_line(l, 200)), " ", 3)
+    if live.ui.color { live.tell("   ${if of > 1 { "[$n/$of] " } else { "" }}• ${tool_word(step[1])}${if step.len() > 2 && !step[2].is_empty() { " ${clip(step[2], 60)}" } else { "" }}\n") } else { say("  ${one_line("$n ${clean(l)}", 110)}\n") }
+}
+
 pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Failed } {
     let all = x.tasks.len()
     let goals = std.text.join([one_line(t.goal, 60) for t in x.tasks], " | ")
     a.marks("delegate_task", "$all task${if all == 1 { "" } else { "s" }}", if all == 1 { goals } else { "${all}x: $goals" })
     if x.tasks.is_empty() { fail Failed { msg: "tasks is empty" } }
     for t in x.tasks { if t.goal.trim().is_empty() { fail Failed { msg: "every task needs a goal" } }; if !t.lane.is_empty() && !a.cfg.lanes.contains(t.lane) { fail Failed { msg: "there's no lane '${t.lane}'" } } }
-    let mark = new_mark()?
+    if x.background { return a.delegate_beside(x)? }
+    let marks: Vec<str> = []
+    for _ in x.tasks { marks.push(new_mark()?) }
     let exe = own_exe()?
     let results: Vec<str> = ["" for _ in x.tasks]
     let workers = Vec.new_linear<Worker>()
     let next: u64 = 0
     a.live.ends = []
-    defer { a.live.leave_crew(); a.live.crew = [] }
+    a.live.holds = false
+    defer { a.keep_crew(goals); a.live.holds = false; a.live.leave_crew(); a.live.crew = [] }
     while true {
         let running: u64 = 0
         let ends = std.mem.replace(mut a.live.ends, [])
         for i in 0..workers.len() {
             if !workers[i].job.is_running() { continue }
-            workers[i].read(mark, all, mut a.live)
+            for l in workers[i].read(marks[workers[i].n - 1]) { a.live.tell_step(workers[i].n, all, l) }
             let took = (std.sys.Clock.now() - workers[i].start) / 1_000_000_000
             workers[i].took = took
             if took >= a.cfg.subagent_seconds { workers[i].job.stop("stopped after ${a.cfg.subagent_seconds} seconds") }
@@ -86,45 +167,64 @@ pub fn Agent.delegate(mut a: Agent, x: DelegateArgs, watch: std.sys.SignalWatche
             if workers[i].job.is_running() { running += 1; continue }
             let w = workers[i]
             let good = w.job.ok && w.has_answer
-            results[w.n - 1] = if good { w.answer.trim() } else { "failed: ${w.job.end}. ${w.last}" }
-            if !a.ui.color { say("  ${w.n} ${if good { "done" } else { "failed" }}, $took s\n") } else { a.live.tell("  ${if good { "✓" } else { "✗" }} [${w.n}/$all] ${clean(one_line(x.tasks[w.n - 1].goal, 40))}  (${took}s)${if good { "" } else { " — ${clean(one_line(w.last, 120))}" }}\n") }
+            results[w.n - 1] = if good { w.answer.trim() } else { "failed: ${w.job.end}. ${w.story.last}" }
+            if !a.ui.color { say("  ${w.n} ${if good { "done" } else { "failed" }}, $took s\n") } else { a.live.tell("  ${if good { "✓" } else { "✗" }} [${w.n}/$all] ${clean(one_line(x.tasks[w.n - 1].goal, 40))}  (${std.text.join(w.story.spent.words("${took}s"), " · ")})${if good { "" } else { " — ${clean(one_line(w.story.last, 120))}" }}\n") }
         }
-        if next < x.tasks.len() && running < std.num.max(a.cfg.subagents, 1) {
+        if next < x.tasks.len() && running < std.num.max(a.cfg.subagents, 1) && !a.live.holds {
             let t = x.tasks[next]
             next += 1
             a.note(clean(one_line("$next start: ${t.goal}", 110)))
-            let cmd = std.sys.command(exe)
-            cmd.args = ["--task"]
-            cmd.cwd = a.cwd.clone()
-            cmd.env = .Some(child_env(a.home, if t.lane.is_empty() { [] } else { ["HERMES_BLOOD_LANE=${t.lane}", "HERMES_BLOOD_MODEL="] }))
+            let cmd = a.task_command(exe, t.lane)
             match try start_job("$next", t.goal, cmd) {
                 .Ok(j) => {
-                    let w = Worker { n: next, job: j, start: std.sys.Clock.now(), line: std.bytes.Bytes.new() }
-                    // On its input, since other programs can read a command line. A failed write shows as an early end.
-                    w.job.child[0].write_all("$mark\n$TASK_PROMPT\n\nTask: ${t.goal}\n\n${t.context}") ?? ()
-                    w.job.child[0].close_stdin()
+                    let w = Worker { n: next, job: j, start: std.sys.Clock.now(), line: std.bytes.Bytes.new(), mark: marks[next - 1].clone() }
+                    w.job.give_task(marks[next - 1], "$TASK_PROMPT\n\nTask: ${t.goal}\n\n${t.context}", a.can_ask)
                     workers.push_linear(move w)
                 }
                 .Err(e) => results[next - 1] = "failed: ${e.msg}"
             }
             continue
         }
-        if running == 0 { break }
         a.live.crew = [workers[i].row(task_title(x.tasks[workers[i].n - 1])) for i in 0..workers.len()]
         for n in next..x.tasks.len() { a.live.crew.push(Mate { id: "${n + 1}", title: task_title(x.tasks[n]), mark: "○" }) }
+        // An agent whose window is open is still being read.
+        if running == 0 && next >= x.tasks.len() && !a.live.looks_in() { break }
+        a.answer_workers(mut workers, watch)
         if !a.pause(watch) { break }
     }
     a.live.wipe()
-    Vec.drain_with(move workers) { move w =>
-        let Worker { job, .. } = move w
-        let jobs = Vec.new_linear<Job>()
-        jobs.push_linear(move job)
-        drop_jobs(move jobs)
-    }
+    close_workers(move workers)
+    // One of them may have saved a yes for good.
+    a.reload_allowed() ?? ()
     if a.stop { fail Failed { msg: "interrupted by the user. The subagents were stopped." } }
     let out: str = ""
     for i in 0..results.len() { out.push("[task ${i + 1}]\n${squeeze(results[i], 30000)}\n\n") }
     out.trim()
+}
+
+fn Agent.task_command(a: Agent, exe: str, lane: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--task"]
+    cmd.cwd = a.cwd.clone()
+    cmd.env = .Some(child_env(a.home, if lane.is_empty() { [] } else { ["HERMES_BLOOD_LANE=$lane", "HERMES_BLOOD_MODEL="] }))
+    cmd
+}
+
+/// Starts them as jobs beside the chat. `ended_tasks` brings their answers.
+fn Agent.delegate_beside(mut a: Agent, x: DelegateArgs) -> str needs { std.sys.Random, ConsoleInput, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failed } {
+    if !a.can_ask { fail Failed { msg: "nobody is here to get the answers later. Leave out background" } }
+    let most = std.num.max(a.cfg.subagents, 1)
+    if a.tasks.len() + x.tasks.len() > most { fail Failed { msg: "only $most can run at once, and ${a.tasks.len()} do" } }
+    let exe = own_exe()?
+    let ids: Vec<str> = []
+    for t in x.tasks {
+        let mark = new_mark()?
+        let id = a.jobs.start_task(task_title(t), a.task_command(exe, t.lane), mark, "$TASK_PROMPT\n\nTask: ${t.goal}\n\n${t.context}", a.can_ask_beside())?
+        a.tasks.push((id.clone(), mark))
+        a.awaited.push(id.clone())
+        ids.push(id)
+    }
+    "Started ${std.text.join(ids, ", ")}. You'll get a message with each answer, so go on with something else or end your turn. process_manage can stop them."
 }
 
 /// The path of the running hermes-blood.exe. Its name alone could find another program.
@@ -137,11 +237,22 @@ fn own_exe() -> str needs { ConsoleInput } fails { Failed } {
     path
 }
 
-/// What a subagent is given on its input: the mark for its answer, and the task.
-pub fn read_task() -> (str, str) needs { std.sys.Stdio } fails { Failed } {
+/// What a subagent is given on its input: the mark for its answer, the task, and whether the user can be asked through it.
+/// Then the first line also has the length of the task, since the input stays open.
+pub fn read_task() -> (str, str, bool) needs { std.sys.Stdio } fails { Failed } {
     let buf = std.bytes.Bytes.new()
-    try { while std.sys.Stdio.read_in(mut buf)? > 0 {} } catch { std.sys.IoError { .. } => {} }
+    let whole: u64 = 0
+    while (std.sys.Stdio.read_in(mut buf) ?? 0) > 0 {
+        let text = std.text.from_utf8_lossy(buf)
+        let end = std.text.find(text, "\n") ?? 0
+        if whole == 0 && end > 0 {
+            let first = text[0..end].clone().split(" ")
+            whole = if first.len() == 2 { end + 1 + (std.text.parse_u64(first[1]) ?? 0) } else { 1_000_000_000 }
+        }
+        if whole > 0 && buf.len() >= whole { break }
+    }
     let parts = std.text.splitn(std.text.from_utf8_lossy(buf), "\n", 2)
     if parts.len() < 2 { fail Failed { msg: "no task on the input" } }
-    (parts[0].clone(), parts[1].clone())
+    let first = parts[0].split(" ")
+    (first[0].clone(), parts[1].clone(), first.len() == 2)
 }

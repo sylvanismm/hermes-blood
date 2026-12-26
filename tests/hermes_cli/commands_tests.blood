@@ -7,9 +7,27 @@ test "a verdict is found in what a model says around it" {
 }
 
 test "a loop needs a time of its own and never runs too often" {
-    let five = loop_args("5m check the build")
-    assert five.0 == 300 && five.1 == "check the build" && loop_args("1s x").0 == 30 && loop_args("45s x").0 == 45 && loop_args("2h x").0 == 7200
-    for bad in ["", "5m", "check it", "0m x", "minutes matter", "h x"] { assert loop_args(bad).0 == 0 }
+    let five = loop_args("5m check the build")?
+    assert five.every == 300 && five.task == "check the build" && !five.paces && five.times == 100
+    assert loop_args("1s x")?.every == 30 && loop_args("45s x")?.every == 45 && loop_args("every 1h30m x")?.every == 5400
+    let all = loop_args("2h look --times 3 at it --later --until it is 5m old")?
+    assert all.every == 7200 && all.task == "look at it" && all.times == 3 && all.later && all.until == "it is 5m old"
+    for own in ["check it", "0m x", "minutes matter", "h x", "3 things"] { let l = loop_args(own)?; assert l.paces && l.every == 60 && l.task == own }
+    for bad in ["", "5m"] { assert loop_args(bad)?.task.is_empty() }
+    let refused = try { let _ = loop_args("5m x --times many")?; false } catch { Failed { msg: _ } => true }
+    assert refused
+    // At its own pace: longer while the replies differ in numbers only.
+    let l = loop_args("look")?
+    l.pace("3 files at 14:02")
+    l.pace("4 files at 14:05")
+    assert l.every == 120
+    for _ in 0..9 { l.pace("5 files at 15:00") }
+    assert l.every == 900
+    l.pace("all gone")
+    assert l.every == 60
+    l.runs = 2
+    l.due = 100
+    assert l.note(40) == "about every 1 min · run 2 · next in 1m"
 }
 
 test "a path in quotes keeps its spaces" {

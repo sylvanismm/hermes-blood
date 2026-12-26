@@ -2,7 +2,7 @@
 namespace hermes
 
 @derive(std.Json)
-struct ShellArgs { command: str, timeout: u64 = 180, workdir: str = "", background: bool = false }
+struct ShellArgs { command: str, timeout: u64 = 180, workdir: str = "", background: bool = false, notify: bool = false, watch: str = "" }
 
 /// What earlier commands left behind. Each command is a new PowerShell that starts from this.
 pub struct Shell {
@@ -39,12 +39,14 @@ fn is_other_repo(dir: str, cwd: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     if x.command.trim().is_empty() { fail Failed { msg: "the command is empty" } }
+    if !x.background && (x.notify || !x.watch.is_empty()) { fail Failed { msg: "notify and watch are for background commands" } }
+    let ear = line_matcher(x.watch)?
     if a.far is .Some(_) { return a.run_far(x, watch)? }
     if !(std.sys.Fs.exists(a.shell.dir) ?? false) { a.shell.dir = "" }
     let dir = if !x.workdir.is_empty() { full_path(x.workdir, a.cwd) } else if a.shell.dir.is_empty() { a.cwd.clone() } else { a.shell.dir.clone() }
-    a.mark("terminal", x.command)
+    a.marks("terminal", x.command, without_cd(x.command))
     let outside = read_needs_ok(dir, a.cwd, a.home)
     let is_git = std.text.ascii_lower_str(x.command.trim()).starts_with("git")
     let looks = is_read_only(x.command) && !outside && !(is_git && is_other_repo(dir, a.cwd))
@@ -80,9 +82,9 @@ pub fn Agent.run_terminal(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatch
     cmd.args = ["-NoProfile", "-NonInteractive", "-Command",
         "${git}[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$ProgressPreference = 'SilentlyContinue'; $before\n${x.command}\n$$ok = $$?; $after\nif ($$LASTEXITCODE) { exit $$LASTEXITCODE }; if (-not $$ok) { exit 1 }"]
     if x.background {
-        let id = a.jobs.start(x.command, cmd, "")?
+        let id = a.jobs.start(x.command, cmd, "", x.notify, move ear)?
         a.note("started as $id")
-        return "Started as $id. Use process_manage to read it, wait for it or stop it."
+        return started_text(id, x)
     }
     let limit = if x.timeout == 0 || x.timeout > 600 { 600 } else { x.timeout }
     let raw_out = std.bytes.Bytes.new()
@@ -121,6 +123,11 @@ pub fn Agent.forget_shell(mut a: Agent) needs { std.sys.Process } {
     a.yolo = false
     a.goal = ""
     a.gate = ""
+    a.planning = false
+    a.round = Loop {}
+    a.live.task = ""
+    a.awaited = []
+    a.news = []
     a.given = []
     a.shell = Shell { env: [] }
     if a.far.clone() is .Some(f) { f.dir = ""; f.env = ""; a.far = .Some(f) }

@@ -22,6 +22,13 @@ pub fn fit(s: str, width: u64) -> str {
     out.finish()
 }
 
+/// Turns that begin by themselves until the user writes again. Each costs a request.
+const MAX_WAKES: u64 = 20
+pub const WAKE_TEXT: str = "[note from hermes-blood, not the user: this turn began because background work you asked to hear about has news, given below. Go on with what it was for. If there's nothing to do, say so in a few words.]"
+
+/// Nobody is typing, choosing or looking at an agent.
+fn Live.is_quiet(l: Live) -> bool { l.text.is_empty() && l.editing == 0 && l.crew_at == 0 && l.asks.is_empty() && !l.finding && l.full.page.is_empty() }
+
 fn job_run(j: CronJob) -> str { "${j.id} ${j.last}" }
 
 /// What the box says: a line for each job that runs, and more for each that has just ended.
@@ -47,12 +54,14 @@ fn box_rows(ui: Ui, home: str, jobs: Vec<CronJob>, cfg: Config, now: i64, width:
 }
 
 /// The next message, with the screen kept alive while nothing is sent.
-pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
+pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if !a.live.on {
-        for t in a.ended_tasks() { a.ui.tell("\n$t") }
+        for t in a.ended_tasks(false) { a.ui.tell("\n$t") }
         say("\n${a.ui.strong(PROMPT_INK, "❯")} ")
         return a.input.message(a.ui, watch)
     }
+    take_lines(false)
+    defer take_lines(true)
     a.live.stopped = false
     a.live.cut = false
     a.live.doing = ""
@@ -65,26 +74,38 @@ pub fn Agent.prompt(mut a: Agent, watch: std.sys.SignalWatcher) -> Line needs { 
     a.wear_pet(watch)
     while got is .None {
         a.hear_asides()
+        a.mouse_wants(watch)
         for id in std.mem.replace(mut a.live.ends, []) { a.stop_job(id, watch) }
-        if a.live.crew_at > 0 { a.live.crew = a.crew_now(); if a.live.crew.is_empty() { a.live.leave_crew() } }
+        if a.live.crew_at > 0 { a.watch_crew() }
+        if a.live.is_quiet() { a.answer_tasks(watch); a.stop = false }
         let clock = std.sys.Clock.now()
         if looked == 0 || clock - looked > 1_000_000_000 {
             looked = clock
             a.refresh_live()
-            for t in a.ended_tasks() { a.live.tell("\n${a.ui.margin(t)}") }
+            a.watch_crew()
+            a.say_tips()
+            a.show_loop()
+            for t in a.ended_tasks(false) { a.live.tell("\n${a.ui.margin(t)}") }
+            if a.live.is_quiet() && a.wakes < MAX_WAKES && (!a.news.is_empty() || a.jobs.calls()) { a.woken = true; got = .Some(.Text { s: "" }) }
+            else if a.live.is_quiet() && a.loop_due() { a.live.looped = true; got = .Some(.Text { s: "" }) }
             let now = unix_now()
             let jobs = [j.clone() for j in load_cron(a.home) ?? [] if j.chat == a.id && (j.is_busy(a.cfg, now) || (j.unread && !a.cron_told.contains(job_run(j))))]
             jobs.truncate(BOX_JOBS)
             ended = [job_run(j) for j in jobs if !j.is_busy(a.cfg, now)]
             a.live.above = box_rows(a.ui, a.home, jobs, a.cfg, now, std.num.max(a.ui.width, 24) - 1)
+            // Not while something is typed: its Enter could be taken for a yes.
+            if !a.live.is_quiet() && a.tasks.any({ t => a.jobs.ask_of(t.0, t.1) is .Some(_) }) { a.live.above.push("  ${a.ui.strong(WARN, "A subagent waits for your yes.")} ${a.ui.ink(BAR_DIM, "Send or clear what is typed to see it")}") }
         }
         // Ctrl+C takes back what is typed, and leaves when there is nothing.
         if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { let none = a.live.take_back(); if a.live.editing > 0 { a.cancel_edit() } else if none { got = .Some(.CtrlC) } }
         for act in a.live.listen() {
             match act {
+                .Send { s } if s == "/paste" && a.live.editing == 0 => a.paste_picture(watch)
+                .Stash => a.live.pick_stash(watch)
                 .Send { s } => if got is .None { if (a.live.editing == 0 || a.send_edit(s)) && !s.is_empty() { got = .Some(.Text { s: s.clone() }) } } else if !s.is_empty() { a.queue.push(s.clone()) }
                 .Leave => got = .Some(.End)
                 .Find => a.live.find_past(watch)
+                .Edit => { take_lines(true); a.edit_line(watch); take_lines(false) }
                 .Back => try { a.go_back(watch)? } catch { Failed { msg } => say_error(a.ui, msg) }
                 _ => {}
             }

@@ -172,7 +172,61 @@ fn journey(home: str) -> Vec<(i64, str, str)> needs { std.sys.Fs } {
     out
 }
 
-pub fn journey_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+/// Changes a memory in the user's editor. A skill opens as its own file.
+fn edit_learned(ui: Ui, home: str, id: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Random } fails { Failed } {
+    let p = std.text.splitn(id, ":", 2)
+    if p.len() == 2 && p[0] == "skill" {
+        let dir = skill_dir(home, p[1])
+        if dir.is_empty() { fail Failed { msg: "there's no $id" } }
+        open_editor(path_join(dir, "SKILL.md"), watch)?
+        ui.tell("${ui.dim("done")}\n")
+        return
+    }
+    let old = learned(home, id)?
+    let file = path_join(home, "edit-${new_mark()?.trim_matches(":")[0..8]}.md")
+    save(file, "$old\n")?
+    defer std.sys.Fs.remove(file) ?? ()
+    open_editor(file, watch)?
+    let new = read_if_exists(file)?.trim()
+    if new.is_empty() || new == old { ui.tell("${ui.dim("nothing changed")}\n"); return }
+    let _ = run_memory(home, MemArgs { target: p[0].clone(), operations: [MemOp { action: "patch", old_text: old, content: new.clone() }] })?
+    ui.tell("${ui.dim(clean("now: ${one_line(new, 200)}"))}\n")
+}
+
+/// The whole text of `memory:2` or `user:1`.
+fn learned(home: str, id: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let p = std.text.splitn(id, ":", 2)
+    if p.len() < 2 || p[0] != "memory" && p[0] != "user" { fail Failed { msg: "an id looks like memory:2 or skill:NAME" } }
+    let list = parse_entries(read_if_exists(memory_path(home, p[0]))?)
+    let n = std.text.parse_u64(p[1]) ?? 0
+    if n == 0 || n > list.len() { fail Failed { msg: "there's no $id" } }
+    list[n - 1].clone()
+}
+
+/// /journey without words: the newest first, to read, and to forget with Del twice.
+pub fn Agent.browse_journey(mut a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Random } fails { Failed } {
+    let at: u64 = 0
+    while true {
+        let all = journey(a.home)
+        if all.is_empty() { a.ui.tell("${a.ui.dim("nothing learned yet")}\n"); return }
+        let list: Vec<Choice> = []
+        for i in 0..all.len() {
+            let x = all[all.len() - 1 - i]
+            let day = show_time(x.0)[0..10].clone()
+            let n = [1u8 for y in all if show_time(y.0)[0..10] == day].len()
+            list.push(Choice { text: one_line(if x.1.starts_with("skill:") { x.1[6..].clone() } else { x.2.clone() }, 60), note: x.1.split(":")[0].clone(), head: "$day  ${"█".repeat(std.num.min(n, 30))} $n" })
+        }
+        let .Some((n, gone)) = a.live.choose_or_drop("Journey", list, std.num.min(at, list.len() - 1), "", 0, watch) else { return }
+        let x = all[all.len() - 1 - n].clone()
+        at = n
+        if gone { journey_command(a.ui, a.home, ["delete", x.1.clone()], watch)?; continue }
+        a.ui.tell("${a.ui.white(clean(x.1))}  ${a.ui.dim(show_time(x.0))}\n${clean(x.2)}\n${a.ui.dim(clean("/journey edit ${x.1} changes it, /journey delete ${x.1} forgets it"))}\n")
+        return
+    }
+}
+
+pub fn journey_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Random } fails { Failed } {
+    if w.len() == 2 && w[0] == "edit" { edit_learned(ui, home, w[1], watch)?; return }
     if w.is_empty() || w[0] == "list" {
         let day = ""
         for (at, id, text) in journey(home) {
@@ -180,19 +234,16 @@ pub fn journey_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.s
             if d != day { ui.tell("${ui.white(d)}\n"); day = d }
             ui.tell("  ${clean(id)}  ${ui.dim(clean(one_line(text, 100)))}\n")
         }
-        ui.tell("${ui.dim(if day.is_empty() { "nothing learned yet" } else { "/journey delete ID forgets one" })}\n")
+        ui.tell("${ui.dim(if day.is_empty() { "nothing learned yet" } else { "/journey delete ID forgets one, /journey edit ID changes it" })}\n")
         return
     }
-    if w.len() != 2 || w[0] != "delete" { fail Failed { msg: "use /journey, or /journey delete ID with an id such as memory:2 or skill:NAME" } }
+    if w.len() != 2 || w[0] != "delete" { fail Failed { msg: "use /journey, /journey edit ID or /journey delete ID, with an id such as memory:2 or skill:NAME" } }
     let p = std.text.splitn(w[1], ":", 2)
     if p.len() < 2 { fail Failed { msg: "an id looks like memory:2 or skill:NAME" } }
     if p[0] == "skill" { archive_skill(home, p[1])?; ui.tell("${ui.dim("put away. Back with: /curator restore ${p[1]}")}\n"); return }
-    if p[0] != "memory" && p[0] != "user" { fail Failed { msg: "an id looks like memory:2 or skill:NAME" } }
-    let list = parse_entries(read_if_exists(memory_path(home, p[0]))?)
-    let n = std.text.parse_u64(p[1]) ?? 0
-    if n == 0 || n > list.len() { fail Failed { msg: "there's no ${w[1]}" } }
-    let _ = run_memory(home, MemArgs { target: p[0].clone(), operations: [MemOp { action: "remove", old_text: list[n - 1].clone() }] })?
-    ui.tell("${ui.dim(clean("forgot: ${one_line(list[n - 1], 200)}"))}\n")
+    let old = learned(home, w[1])?
+    let _ = run_memory(home, MemArgs { target: p[0].clone(), operations: [MemOp { action: "remove", old_text: old.clone() }] })?
+    ui.tell("${ui.dim(clean("forgot: ${one_line(old, 200)}"))}\n")
 }
 
 // ---- memory and skill writes that wait for a yes
@@ -330,9 +381,9 @@ pub fn suggestions_command(ui: Ui, home: str, cwd: str, w: Vec<str>) needs { std
 // ---- groups of tools
 
 /// (name, its tools, whether it's off until asked for, what it's for)
-const TOOLSETS: [(str, str, bool, str); 20] = [
+const TOOLSETS: [(str, str, bool, str); 24] = [
     ("web", "web_search web_extract", false, "search the web and read pages"),
-    ("files", "read_file write_file patch search_files", false, "read, write and search files"),
+    ("files", "read_file write_file patch search_files notebook_edit", false, "read, write and search files"),
     ("terminal", "terminal process_manage", false, "run commands"),
     ("code", "execute_code", false, "Python scripts that call tools"),
     ("browser", "browser", false, "drive a real browser"),
@@ -341,6 +392,10 @@ const TOOLSETS: [(str, str, bool, str); 20] = [
     ("skills", "skills_list skill_view skill_manage", false, "read and write skills"),
     ("todo", "todo_list", false, "a task list"),
     ("clarify", "clarify", false, "ask you questions"),
+    ("lsp", "lsp", false, "ask language servers about code"),
+    ("plan", "plan_mode", false, "agree on a plan before changing things"),
+    ("notify", "notify", false, "Windows notifications"),
+    ("resources", "read_resource", false, "read what MCP servers offer beside tools"),
     ("delegation", "delegate_task", false, "subagents"),
     ("cron", "cronjob_manage", false, "scheduled jobs"),
     ("media", "image_generate text_to_speech", false, "pictures and speech"),

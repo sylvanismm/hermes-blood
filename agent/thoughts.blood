@@ -1,0 +1,65 @@
+/// Thinking that a model writes into its answer between tags such as <think>. It's kept apart from the answer.
+namespace hermes
+
+/// The names the original knows. Three Chinese ones are "think", "reflect" and the like.
+const THINK_TAGS: [str; 10] = ["think", "thinking", "reasoning", "thought", "reasoning_scratchpad", "思考", "反思", "推理", "推敲", "mm:think"]
+
+/// The first tag in `s`: where it begins and how long it is.
+fn first_tag(s: str, closing: bool) -> Option<(u64, u64)> {
+    let low = std.text.ascii_lower_str(s)
+    let best: Option<(u64, u64)> = .None
+    for t in THINK_TAGS {
+        let tag = "${if closing { "</" } else { "<" }}$t>"
+        let at = std.text.find(low, tag) ?? continue
+        if best is .Some(b) && b.0 <= at { continue }
+        best = .Some((at, tag.len()))
+    }
+    best
+}
+
+/// How many bytes at the end of `s` may be the start of a tag.
+fn half_tag(s: str, closing: bool) -> u64 {
+    let at = std.text.rfind(s, "<") ?? return 0
+    let end = std.text.ascii_lower_str(s[at..].clone())
+    if THINK_TAGS.any({ t => "${if closing { "</" } else { "<" }}$t>".starts_with(end) }) { end.len() } else { 0 }
+}
+
+/// Takes a piece of the answer and returns what of it is to be read. The thinking goes to `reasoning`.
+/// Only a tag that begins a line opens it: a sentence may well name one.
+fn Reply.sift(mut r: Reply, added: str) -> str {
+    let buf = "${std.mem.replace(mut r.half, "")}$added"
+    let out: str = ""
+    while !buf.is_empty() {
+        let .Some((at, len)) = first_tag(buf, r.thinks) else {
+            let cut = buf.len() - half_tag(buf, r.thinks)
+            if r.thinks { r.reasoning.push(buf[0..cut]) } else { r.show(mut out, buf[0..cut].clone()) }
+            r.half = buf[cut..].clone()
+            break
+        }
+        let rest = buf[at + len..].clone()
+        if r.thinks { r.reasoning.push(buf[0..at]); r.thinks = false; r.fresh = true; r.skips = true; buf = rest; continue }
+        r.show(mut out, buf[0..at].clone())
+        if r.fresh { r.thinks = true } else { r.show(mut out, buf[at..at + len].clone()) }
+        buf = rest
+    }
+    out
+}
+
+/// Adds to the answer, and notes whether its last line has nothing in it yet.
+fn Reply.show(mut r: Reply, mut out: str, all: str) {
+    // Blank lines between the thinking and the answer belong to neither.
+    let s = if r.skips { all.trim_start() } else { all.clone() }
+    if s.is_empty() { return }
+    r.skips = false
+    out.push(s)
+    let nl = std.text.rfind(s, "\n") ?? s.len()
+    r.fresh = if nl < s.len() { s[nl + 1..].trim().is_empty() } else { r.fresh && s.trim().is_empty() }
+}
+
+/// What was held back at the end of the answer, since it looked like half a tag.
+pub fn Reply.rest(mut r: Reply) -> str {
+    let s = std.mem.replace(mut r.half, "")
+    if r.thinks { r.reasoning.push(s); return "" }
+    r.content.push(s)
+    s
+}

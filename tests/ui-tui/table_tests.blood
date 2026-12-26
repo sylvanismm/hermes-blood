@@ -1,0 +1,31 @@
+namespace hermes
+
+test "a table fits its window, by wrapping or as cards" {
+    let ui = Ui { color: true }
+    let rows: Vec<str> = ["| Name | What it does |", "|:--|--:|", "| `a|b` | short |", "| x \\| y | ${"many words go here ".repeat(6)}end |"]
+    let text = std.text.join(rows, "\n")
+    assert split_cells(rows[2]) == ["`a|b`", "short"] && split_cells(rows[3])[0] == "x | y"
+    for w in 12..140 {
+        let out = ui.markdown(text, w)
+        assert out.all({ r => seen_width(r) <= w && !r.contains("…") })
+        let all = bare(std.text.join(out, " ")).replace(" ", "")
+        assert all.contains("a|b") && all.contains("x|y") && all.contains("end")
+    }
+    assert bare(ui.markdown(text, 14)[0]).trim() == "Name: a|b"
+    // Numbers line up at the right.
+    assert ui.markdown("|a|n|\n|-|--:|\n|x|1|\n|y|2000|", 40).any({ r => bare(r) == "  x       1" })
+}
+
+test "links keep their address in every row" {
+    let ui = Ui { color: true }
+    let url = "https://example.com/${"long/".repeat(12)}"
+    let rows = ui.markdown("See [the docs](https://a.test/x) and $url. (http://b.test/q)", 30)
+    let all = std.text.join(rows, "")
+    assert all.contains("\u{1b}]8;;https://a.test/x\u{7}") && all.contains("\u{1b}]8;;$url\u{7}") && all.contains("\u{1b}]8;;http://b.test/q\u{7}")
+    for r in rows { assert seen_width(r) <= 30 && r.split("\u{1b}]8;;").len() % 2 == 1 }
+    assert bare(ui.inline("", "<https://a.test> x")) == "https://a.test x"
+    // One that names another address than its own says so.
+    assert bare(ui.inline("", "[https://bank.test](https://evil.test)")) == "https://bank.test (https://evil.test)"
+    assert bare(cut_row(ui.inline("", "[$url]($url)"), 10)).ends_with("…") && cut_row(ui.inline("", "[$url]($url)"), 10).contains(LINK_END)
+    assert clean("a\u{1b}[31mred\u{1b}[0m \u{1b}]0;t\u{7}b") == "ared b" && clean("a\u{1b}]8;;x\nstays") == "a]8;;x\nstays"
+}

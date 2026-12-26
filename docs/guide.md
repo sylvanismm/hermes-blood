@@ -17,6 +17,7 @@ Everything Hermes Blood can do, in detail. New here? Start with the [README](../
 - [Isolated runs](#isolated-runs)
 - [Other agents](#other-agents)
 - [MCP servers](#mcp-servers)
+- [If something goes wrong](#if-something-goes-wrong)
 
 ## Where it works, and the web
 
@@ -28,28 +29,45 @@ In a chat, a pasted block is one message, and a line that ends in `\` goes on in
 
 ## In a chat
 
-The screen is kept quiet: white and grey text with one red, a line per tool call, and at the bottom a place to type with the model, how full the chat is and the time under it. Amber means it waits for your permission. It works like the original command line, and `/skin gold` brings back its colors. `/skin NAME` picks one of ten color sets, and a terminal with a light background gets darker ones by itself (`HERMES_LIGHT=0` or `1` overrules that). With `NO_COLOR` set, or when the output goes to a file or another program, it's plain text.
+The screen is kept quiet: white and grey text with one red, a line per tool call, and at the bottom of the window one place to type, with the agent, the model, how full the chat is and the folder under it. Amber means it waits for your permission. It works like the original command line, and `/skin gold` brings back its colors. `/skin NAME` picks one of ten color sets, `/skin new NAME` makes a file with one of your own, and a terminal with a light background gets darker ones by itself (`HERMES_LIGHT=0` or `1` overrules that). With `NO_COLOR` set, or when the output goes to a file or another program, it's plain text.
 
-- Type `/` for a menu of commands and `@` for files. Up and down bring back earlier messages, and the right arrow takes the grey suggestion.
-- You can type during a reply. Enter stops it and goes on with your line, Tab sends the line afterwards. `/busy` changes what Enter does.
-- Ctrl+C stops a reply, clears what is typed, and leaves when there's nothing of either.
-- Ctrl+P finds a command or skill by a part of its name, and Ctrl+R a message you typed before. Ctrl+Z takes typing back. A long paste stands in the line as `[Pasted #1: 40 lines]` and is sent in full.
+- Type `/` for a menu of all commands and `@` for files: the arrows go through it, Tab takes the lit row, and Enter runs a lit command. Without a menu, up and down bring back earlier messages, and the right arrow takes the grey suggestion.
+- You can type during a reply. Enter stops it and goes on with your line, Tab sends the line afterwards. `/busy` changes what Enter does. What waits stands above the line: the up arrow brings it back to change it, Enter twice sends the first one now. Commands that leave the reply alone, such as `/usage` or `!ls`, run at once.
+- Ctrl+C or Esc twice stops a reply; Ctrl+C also clears what is typed, and leaves when there's nothing of either.
+- Ctrl+P finds a command or skill by a part of its name, and Ctrl+R a message you typed before. Ctrl+Z takes typing back and Ctrl+Y brings it again. Ctrl+O switches the model, Shift+Tab turns the questions about risky commands off and on, and Ctrl+G opens the line in your editor. A paste never sends itself. A long paste stands in the line as `[Pasted #1: 40 lines]` and is sent in full.
 - Esc twice drops what is typed. On an empty line it goes back to an earlier question, to change it or to go on from there in a copy, like `/rewind`.
+- `/new`, `/clear` and `/undo` ask before they take something away; `/new now` doesn't, and "Always" stops the question.
+- Longer thinking is folded: Alt+T or a click opens it in the full window, `/reasoning full` always shows all of it, `/reasoning hide` none.
 - The model names a new chat and guesses your next message, which Tab takes. Each is one more small request: `"auto_titles": false` and `"suggestions": "off"` in `config.json` stop them.
 - Questions about permission are a list: arrows and Enter, or a number. Enter alone means "Allow once". `▲` marks the commands known to be dangerous and says why, such as `git push --force`. No mark doesn't mean safe. The last choice says no and lets you write what to do instead.
-- `/resume` and `/model` open a list: arrows and Enter pick, typing narrows it down.
-- The plan of a longer task stays above the line, and Ctrl+T folds it. While subagents run, each has a row there: the down arrow goes to them, Enter shows an agent's last lines, and x twice stops it. `/agents` shows the same for `/bg` tasks and background commands.
-- The terminal rings when a turn of more than 10 seconds ends and when you're asked for permission, and Windows Terminal shows progress in the taskbar. `/alerts off` stops both.
+- `/resume` and `/model` open a list: arrows and Enter pick, typing narrows it down. `/model` shows the models of every saved provider, with the context window of each, and asks next how long the model thinks. `/model NAME --session` is for this chat only, `--once` for the next message. A chat you open again goes on in its folder and with its model.
+- `/skills` and `/plugins` are lists too: Enter adds a skill that comes with Hermes Blood, or uses, shows or puts away one you have, and turns a plugin on or off. `/journey` lists what was learned.
+- Ctrl+X lists the chats at work. `/bg TASK` starts one beside this one, and once it's done Enter opens it to go on there. What it needs a yes for is asked here.
+- In the full window (`--tui`), drag with the mouse to mark text, or double-click a word: letting go copies it, a right click pastes. `/mouse off` leaves the mouse to the terminal.
+- Ctrl+S sets the line aside and brings one back, Alt+P unfolds a long paste, and `{!git log -3}` in a message is replaced by what the command prints. `@` also finds files by a part of their name. A picture you drop on the window or paste with Alt+V goes with the message, and is shown in the chat; `"pictures": false` in `config.json` stops the showing.
+- `/voice on` and Ctrl+B: speak, and it's sent when you pause. After the reply it listens again, until you say "stop", press Ctrl+C or say nothing three times. It needs `/voice-model`. `/voice tts` reads replies aloud.
+- `/statusbar fields` lists the figures the status line can show, such as cost, speed and time. `/verbose focus` only counts tool calls.
+- What `/status`, `/context`, `/usage`, `/config`, `/help`, `/tools` and other commands show stands on the box until you type or press Esc. The up and down arrows scroll it; the left and right ones go from status to context, usage and settings.
+- `/session` or `/resume` lists a new chat, this one and the earlier ones by day. Enter opens one, typing narrows the list, and Del pressed twice deletes one for good.
+- The todos of a longer task hang under the row that says what goes on, and stand above the line in between. Ctrl+T folds them, `/todos` shows them all. A goal or loop has a row of its own there: the turn it's at, or that it's paused. While subagents run, each has a row there with its time, the tokens in its context, the lines it added and removed, and what it does now. A click on one, or the down arrow and Enter, opens its own window: what it thinks, the tools it uses, its edits as a diff, and what it says. There the arrows scroll and go to the other agents, x twice stops it, s tells it something, and Esc closes it. In the rows, p holds back those that haven't begun. `/replay` opens the agents of an earlier turn again. While agents run, marking text needs Shift. The wheel scrolls the terminal from its second notch on, and for some seconds after it, or until you press a key, clicks don't reach the agents. `/todos` prints the whole plan, also during a reply. `/agents` shows the same for `/bg` tasks and background commands.
+- The terminal rings when a turn of more than 10 seconds ends and when you're asked for permission, and Windows Terminal shows progress in the taskbar. `/alerts off` stops both, and `/alerts text` adds a note on the desktop where the terminal can show one. F7 folds the running programs.
 
-`hermes-blood --tui` is the other interface: the chat takes the whole window and scrolls above the line you type in, with PgUp, PgDn and the mouse wheel. Hold Shift to mark text with the mouse. `"interface": "tui"` in `config.json` makes it the usual one, and `hermes-blood --cli` is the way back.
+`hermes-blood --tui` is the other interface: the chat takes the whole window and scrolls above the line you type in, with PgUp, PgDn and the mouse wheel. `"interface": "tui"` in `config.json` makes it the usual one, and `hermes-blood --cli` is the way back.
 
 `/pet list` shows small mascots from petdex.dev that react to what goes on above the prompt; `/pet NAME` puts one there and `/pet off` takes it away. `/hatch a tiny cyber fox` has your image model draw a new one, which takes about ten image requests and some minutes.
 
 `/help` lists every command. Some to know:
 
-- `/goal TEXT` works on something turn after turn until another look says it's done, 20 turns at most. `/loop 10m TASK` repeats a task in this chat, `/bg TASK` runs one beside it.
+- `/goal TEXT` works on something turn after turn until another look says it's done, 20 turns at most. `/loop 10m TASK` repeats a task in this chat, which stays free in between: `--times 5` or `--until "the build is green"` end it, without a time it finds its own pace, and `/loop pause`, `resume` and `stop` steer it. It ends with the window; `/cron` jobs don't.
+- `/agents TEXT` has the model split a task among subagents, look after them in this chat and check the result. Use it for quick work, and `/flow` when steps depend on each other or a command should decide at the end. `/agents` alone shows the ones at work.
+- `/flow TEXT` splits a goal into steps for several agents. You see the plan as a tree, with the files each step may write and the command that decides at the end, and say yes once; "Deny, and say what to do instead" gets you another plan.
+  - Steps that don't wait for each other run side by side. A plan where two of those write the same files is refused, and each step can only write its own files with the file tools. Commands you have allowed to run aren't held to that.
+  - At the end Hermes Blood runs the check itself: what the agents say doesn't count. If it fails, an agent gets the output and repairs, twice at most. With `/goal gate` set, that command is the check.
+  - What an agent needs a yes for is asked here, with its name. `allow_commands` lets them run tests without asking.
+  - Ctrl+C stops, x twice stops one step. `/flow` shows where it stands, `/flow resume` goes on, also in a new window, and `/flow clear` drops it. The steps are cards on the board: `/board show ID`, `/board log ID`. Edits made by the agents aren't covered by `/rollback`, so commit first.
 - `/goal gate "npm test"` gives the goal a check of its own: it only counts as reached once that command succeeds, and what failed goes back to the model, which is asked for another approach each time. A command you name here runs without asking. After four failures, or three turns that bring nothing new, the goal pauses. It's kept with the chat: `/goal resume` goes on after a restart.
-- `/plan`, `/review`, `/diff` and `/rollback` plan work, check it, show it and undo Hermes Blood's own edits.
+- `/plan`, `/review`, `/diff` and `/rollback` plan work, check it, show it and undo Hermes Blood's own edits. `/diff session` shows only those, `/rollback diff 2` the newest two, and `/rollback 2 FILE` undoes them in one file.
+- `hermes-blood -w NAME` works in a git worktree with a branch of its own. When you leave, one with nothing new goes away; for the others you choose: keep it, archive and remove it (`hermes-blood worktree restore NAME` brings it back), or lose it. Files git ignores aren't archived.
 - `/btw QUESTION` asks something outside the chat. `/moa QUESTION` first asks the models in `"advisors": [{"provider": "openai", "model": "MODEL"}]` in `config.json`, which see the chat so far.
 - `/yolo` stops the questions in this chat, except about files that hold secrets, Hermes Blood's own folder and commands or scripts that can wreck the PC. It recognizes those by their usual names only, so it can miss some: use it for work you could lose.
 - `/busy` says what a line typed during a reply does: `interrupt` it, `steer` it or `queue`.
@@ -59,6 +77,7 @@ The screen is kept quiet: white and grey text with one red, a line per tool call
 ## Browser, Python, pictures and speech
 
 - Hermes Blood drives your Chrome or Edge without a window, with a profile of its own. It asks for each new site, before it clicks or types on one, and before it opens a local HTML file. To log in to sites for it, run `hermes-blood browser`. `"browser_window": true` in `config.json` shows the window. While Hermes Blood has the browser open, `hermes-blood browser` and other chats can't use it.
+- It reads Jupyter notebooks cell by cell and changes one without touching the others.
 - It can write Python scripts that call its tools. You see each script and are asked first; a script can do anything you can. Needs Python on the PATH.
 - `/image-model MODEL PROVIDER` lets it make pictures, and `/voice-model whisper-1 openai` turns on `/voice`: speak, press Enter, and it's sent as your message. `/voice FILE` takes a recording. `/speak` reads replies aloud with Windows' voice, or with a service after `/speech-model`. The same picture tool changes pictures you already have.
 
@@ -90,11 +109,11 @@ A plugin is a folder with a `plugin.json`, installed with `hermes-blood plugins 
       "commands": { "standup": "Sum up what changed in git since yesterday" }
     }
 
-A tool's command is PowerShell and gets its arguments as JSON on the input. The original's Python plugins don't run here.
+A tool's command is PowerShell and gets its arguments as JSON on the input. Python plugins don't run here.
 
 ## Hooks
 
-Your own PowerShell commands around tool calls and turns, in `config.json`, in the original's format:
+Your own PowerShell commands around tool calls and turns, in `config.json`:
 
     "hooks": {
       "pre_tool_call": [{ "matcher": "write_file|patch", "command": "python check.py", "timeout": 60 }],
@@ -110,18 +129,23 @@ A hook gets JSON on its input (`tool_name`, `tool_input`, `session_id`, `cwd`, `
 - Commands and scripts don't get variables that look like keys or tokens. Name the ones they need in `env_passthrough`.
 - Background commands and subagents end when Hermes Blood does, even if its window is closed or it crashes. The chat is saved before each step, so `hermes-blood -c` goes on from there.
 
+- The model can have a background command or subagent call it back: when it ends, or prints a line that matches. That starts a turn by itself while you aren't typing, 20 in a row at most, and each costs a request. `/stop` ends them all.
+- For a large or unclear task the model can plan first. Until you agree to the plan, it can only look, and the status line says "planning".
+- `lsp` asks language servers where code is defined and used, what calls it and what is wrong with it. It works with the ones you have installed: `rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`, `clangd` and Blood's own. You're asked before one starts, since it may run the project's build scripts.
+- `notify` shows a Windows notification when long work is done or needs you. `/tools off notify` stops that, and works for every other tool too.
+
 Settings to add by hand in `config.json`:
 
 - `allow_commands`: commands that run without asking, also with `-q` and in subagents: `["npm test", "cargo build *"]`. Everything must match; `*` stands for plain arguments, never for `;`, `|`, `$`, quotes or a new line. It also matches any option of that program, so don't use it for programs that can run others. Not used while a command has changed variables.
 - `env_passthrough`: variables that look like keys but that commands may have: `["GH_TOKEN", "NPM_TOKEN"]`.
 - `security_guidance`: `true` gives the model a note when code it wrote has something that often opens a security hole.
 - `guards`: small checks on the model's own work, on unless this is `false`. It is told when the same call keeps giving the same result, when an edit leaves a JSON, Python or JavaScript file that doesn't parse, and when it says "done" though the last test run failed (English replies only). A call that has failed five times in the same way isn't run again in that turn.
-- `subagents`: how many run at once (3).
+- `subagents`: how many run at once (3). It counts for the steps of `/flow` and for cards on the board too.
 - `subagent_seconds`: how long each may take (900).
 
 ## The board, the API and editors
 
-- `hermes-blood kanban` keeps a board of tasks. Cards wait for each other, go to profiles of Hermes Blood that work on them by themselves, and come back for review. After three rounds of review a card waits for a person. `hermes-blood kanban help` lists the commands.
+- `hermes-blood board` keeps a board of tasks. Cards wait for each other, go to profiles of Hermes Blood that work on them by themselves, and come back for review. Several are worked on at once, as many as `subagents` says, but never two in the same folder (`--worktree` gives each its own copy). After three rounds of review a card waits for a person. `hermes-blood board help` lists the commands. The old names `kanban` and `/dag` still work.
 - `hermes-blood serve` offers an OpenAI-style API at `http://127.0.0.1:8642/v1`, on this PC only, with the key from `serve_key.txt` in the data folder. `hermes-blood webhook add NAME "TASK"` lets signed requests, such as GitHub's, start a task there. Both refuse whatever needs approval.
 - `hermes-blood acp` talks to editors with the Agent Client Protocol. In Zed's settings:
 
@@ -139,7 +163,7 @@ Settings to add by hand in `config.json`:
 
     "fallbacks": [{"provider": "anthropic", "model": "claude-sonnet-5-6"}]
 
-`context_tokens` there is the model's context window. Setup fills it in when the server says what it is.
+`context_tokens` there is the model's context window. Setup, `/model` and the first message to a new model fill it in: from the server, or else from the public list at models.dev, which is fetched at most once a day and gets nothing but that request. A number you set yourself stays until you switch models. Servers nearby are only asked themselves.
 
 After "too many requests" the chosen model is left alone for as long as its service asks, or for a minute that doubles each time, and the fallbacks take over until then. `/model NAME` tries it again right away.
 
@@ -148,7 +172,7 @@ After "too many requests" the chosen model is left alone for as long as its serv
     hermes-blood lanes add quick openrouter MODEL low      the effort is optional
     hermes-blood lanes add deep anthropic MODEL high       a second one for a lane is its fallback
     hermes-blood lanes check                               whether each service still lists its model
-    hermes-blood kanban add "Fix the typo" --lane quick
+    hermes-blood board add "Fix the typo" --lane quick
 
 **Models on this PC**: setup looks for Ollama, LM Studio, llama.cpp and vLLM and lists what they offer. Before the first message Hermes Blood asks such a server how much of a chat it really takes, uses that number, and warns when it is too small: Ollama often gives 4,096 tokens, and cuts off the rest without a word. Some of these models write their tool calls into the answer as plain text; those are recognized and run like any other call, with the same questions. `"repair_calls": "off"` in `config.json` stops that, `"always"` does it for servers elsewhere too.
 
@@ -226,4 +250,13 @@ Add them to `config.json` in the data folder. A project can't add any.
       "web": { "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${MY_TOKEN}" }, "timeout": 60 }
     }
 
-Every call asks first, unless `trust` is `true` or lists that tool. `${NAME}` in `env` and `headers` is read from the environment. Programs run in the data folder unless `cwd` says otherwise, and get only basic variables plus `env`. `"disabled": true` turns a server off; `/mcp` shows them all. When servers and plugins bring more tools than fit, the model gets three tools to search and call them instead.
+Every call asks first, unless `trust` is `true` or lists that tool. `${NAME}` in `env` and `headers` is read from the environment. Programs run in the data folder unless `cwd` says otherwise, and get only basic variables plus `env`. `"disabled": true` turns a server off; `/mcp` shows them all. What a server offers beside tools, such as files or records, is read with `read_resource`, which asks once for each server and session. When servers and plugins bring more tools than fit, the model gets three tools to search and call them instead.
+
+## If something goes wrong
+
+| You see | Do this |
+|---|---|
+| `blood` or `hermes-blood` is not recognized | Open a new terminal, or run `.\hermes-blood.exe` in its folder |
+| Something about `clang` or `lld-link` | Install LLVM again |
+| Missing Windows or C++ libraries | Run the Build Tools line again |
+| The key is refused, or the model is unknown | `hermes-blood setup` |

@@ -30,7 +30,7 @@ pub fn image_body(cfg: Config, question: str, mime: str, data: str) -> str {
 }
 
 pub fn Agent.look_at(mut a: Agent, x: VisionArgs, watch: std.sys.SignalWatcher) -> str
-    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let path = full_path(x.image_path.trim_matches("\""), a.cwd)
     if x.question.trim().is_empty() { fail Failed { msg: "the question is empty" } }
     if !a.given.contains(path) && read_needs_ok(path, a.cwd, a.home) { a.approve("  send $path to the model", watch)? }

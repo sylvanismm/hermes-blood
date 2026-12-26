@@ -399,7 +399,7 @@ fn start_helper(name: str, cmd: std.sys.Command, log: str) -> Job needs { std.sy
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: log.clone() }, stderr: .MergeStdout, own_group: true, reset_sigpipe: false })? } catch { e => fail Failed { msg: "couldn't start the $name: ${io_text(e)}" } }
     let running = Vec.new_linear<std.sys.IoChild>()
     running.push_linear(move child)
-    Job { id: name.clone(), title: log.clone(), child: running, out: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new() }
+    Job { id: name.clone(), title: log.clone(), child: running, out: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() }
 }
 
 /// Fails until a bridge is there and logged in.

@@ -1,0 +1,107 @@
+namespace hermes
+
+fn typing(mut l: Live, s: str) needs { std.sys.Env, std.sys.Fs } { for c in s.chars() { let _ = l.press(Key { vk: if c == 13 { 13 } else { 0 }, char: c }, false) } }
+fn a_key(vk: u32) -> Key { Key { vk, char: 0 } }
+
+test "queued lines can be changed from the line" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true }, on: true, home: "E:\\no\\such" }
+        l.busy = true
+        l.later = ["one", "two", "three"]
+        let _ = l.press(a_key(38), false)
+        assert l.text == "three" && l.queued == 3
+        let _ = l.press(a_key(38), false)
+        typing(mut l, "!\r")
+        assert l.later == ["one", "two!", "three"] && l.queued == 0 && l.text.is_empty()
+        let _ = l.press(a_key(38), false)
+        for _ in 0..5 { let _ = l.press(Key { vk: 8, char: 8 }, false) }
+        typing(mut l, "\r")
+        assert l.later == ["one", "two!"]
+        // The second Enter in a row sends the first one now.
+        l.now = 1_000_000_000
+        typing(mut l, "\r")
+        assert !l.cut
+        l.now = 1_300_000_000
+        typing(mut l, "\r")
+        assert l.cut && l.heard == ["one"] && l.later == ["two!"]
+    }
+}
+
+test "keys for words, lines and typing again" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true }, on: true, home: "E:\\no\\such" }
+        typing(mut l, "one two")
+        let _ = l.press(Key { vk: 90, char: 26, ctrl: true }, false)
+        let less = l.text.clone()
+        let _ = l.press(Key { vk: 89, char: 25, ctrl: true }, false)
+        assert less.len() < 7 && l.text == "one two"
+        let _ = l.press(Key { vk: 66, char: 'b', alt: true }, false)
+        assert l.at == 4
+        let _ = l.press(Key { vk: 68, char: 'd', alt: true }, false)
+        assert l.text == "one "
+        l.set("a\nb")
+        for _ in 0..2 { let _ = l.press(Key { vk: 85, char: 21, ctrl: true }, false) }
+        assert l.text == "a"
+        assert l.press(Key { vk: 9, char: 9, shift: true }, false) is .Send { s: "/yolo" }
+        assert l.press(Key { vk: 71, char: 7, ctrl: true }, false) is .Edit
+    }
+}
+
+test "a paste between a terminal's marks never sends itself" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true }, on: true, home: "E:\\no\\such" }
+        let keys = [Key { vk: 0, char: c } for c in "\u{1b}[200~ls\rrm x\r\u{1b}[201~!".chars()]
+        let out = l.without_marks(keys)
+        let text: str = ""
+        for k in out { let _ = text.push_scalar(k.char) }
+        assert text == "ls\nrm x!" && !l.pasting
+        assert l.without_marks([Key { vk: 27, char: 27 }]).len() == 1
+    }
+}
+
+test "the wheel speeds up, and the chat stays where it was scrolled to" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true }, on: true, home: "E:\\no\\such" }
+        l.now = 10_000_000_000
+        let up = a_key(WHEEL_UP)
+        assert [l.wheel_rows(up) for _ in 0..8] == [1, 2, 3, 4, 5, 6, 6, 6] && l.wheel_rows(a_key(WHEEL_DOWN)) == 1 && l.wheel_rows(Key { vk: WHEEL_DOWN, char: 0, ctrl: true }) == 1
+        l.full = Full { on: true, wide: 60 }
+        l.full.blocks = [Part { kind: "answer", text: std.text.join(["line $i\n" for i in 0..60], "\n") }]
+        l.ui.width = 56
+        let _ = l.full_frame(0, 60, 20)
+        l.full.up = 10
+        let before = l.full_frame(0, 60, 20).0[0].clone()
+        l.full.blocks[0].text.push("\nmore\n\nand more")
+        l.full.blocks[0].wide = 0
+        assert bare(l.full_frame(0, 60, 20).0[0]).trim().starts_with(bare(before).trim().split(" ")[0])
+        assert bare(l.full_frame(0, 60, 20).0[0]).split(" ")[3] == bare(before).split(" ")[3]
+    }
+}
+
+test "thinking opens by a click and by a key" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true }, on: true, home: "E:\\no\\such" }
+        l.full = Full { on: true, wide: 60 }
+        l.full.blocks = [Part { kind: "trail", idea: "deep thought" }, Part { kind: "answer", text: "done" }]
+        assert !l.full_frame(0, 60, 20).0.any({ r => r.contains("deep thought") })
+        let _ = l.press(Key { vk: CLICK, char: 0, y: 0 }, false)
+        assert l.full_frame(0, 60, 20).0.any({ r => r.contains("deep thought") })
+        let _ = l.press(Key { vk: CLICK, char: 0, y: 0 }, false)
+        let _ = l.press(Key { vk: 84, char: 't', alt: true }, false)
+        assert l.full_frame(0, 60, 20).0.any({ r => r.contains("deep thought") })
+        l.thoughts = "hide"
+        l.full.blocks[0].wide = 0
+        assert !l.full_frame(0, 60, 20).0.any({ r => bare(r).contains("thought") })
+    }
+}
+
+test "the wheel gives the mouse back to the terminal until a key is pressed" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true }, on: true, home: "E:\\no\\such", crew: [Mate { id: "a", title: "one" }], busy: true }
+        l.now = 1
+        let _ = l.press(a_key(WHEEL_UP), false)
+        assert l.scrolls == SCROLL_NS + 1
+        let _ = l.press(Key { vk: 65, char: 'a' }, false)
+        assert l.scrolls == 0 && l.text == "a"
+    }
+}

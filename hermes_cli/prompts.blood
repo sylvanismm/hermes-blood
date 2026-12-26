@@ -1,4 +1,4 @@
-/// The commands that hand the model a prepared task: /plan, /learn, /init and /refine. Shortened from Hermes's own.
+/// The commands that hand the model a prepared task: /plan, /learn, /init, /agents and /refine. Shortened from Hermes's own.
 namespace hermes
 
 const PLAN_TASK: str = """
@@ -38,12 +38,22 @@ Leave out: one-off tasks, things that failed because something wasn't installed 
 If nothing is worth keeping, say so. Else say in a line or two what you saved.
 """
 
-/// What /plan, /learn, /init or /refine asks of the model.
+const AGENTS_TASK: str = """
+Split this among subagents with delegate_task, and look after the whole yourself.
+- Look first at what you need to split it well. Pieces that don't need each other go into one call and run side by side; what needs an earlier result goes into a later call. If it can't be split usefully, say so and do it yourself.
+- Tell each one its files, the names and formats the others rely on, and what to report. No two of them change the same file.
+- They can't ask questions, so settle those here first. The user is asked about what needs approval.
+- What they report may be wrong. When all are back, check the result yourself: read what changed and run the project's own tests if it has any.
+At the end, say in a few lines what each one did, what you checked and how it came out, and what is left.
+"""
+
+/// What /plan, /learn, /init, /agents or /refine asks of the model.
 pub fn task_prompt(command: str, rest: str) -> str {
     match command {
         "/plan" => "[/plan] ${if rest.is_empty() { "Plan what we've been discussing." } else { "Plan this: $rest" }}\n\n${PLAN_TASK.trim()}"
         "/learn" => "[/learn] Make a reusable skill from ${if rest.is_empty() { "what we just did in this chat" } else { "this: $rest" }}\n\n${LEARN_TASK.trim()}"
         "/init" => "[/init] Write or update AGENTS.md in the working folder.${if rest.is_empty() { "" } else { " The user adds: $rest" }}\n\n${INIT_TASK.trim()}"
+        "/agents" => "[/agents] The task: $rest\n\n${AGENTS_TASK.trim()}"
         _ => "[/refine] ${REFINE_TASK.trim()}${if rest.is_empty() { "" } else { "\nThe user adds: $rest" }}"
     }
 }

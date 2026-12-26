@@ -1,0 +1,170 @@
+/// What a subagent thinks, does, changes and uses: how it sends that up, and how its window shows it.
+/// A subagent prints plain lines. What only the agent above is to see stands in lines that begin with its mark, a `~`, and a
+/// letter for the kind; every other reader of its output leaves out all lines with the mark.
+namespace hermes
+
+/// An entry of an agent's log.
+pub struct Said {
+    /// 0: a line it printed, 's' a tool, 'n' a note about it, 'p' one that the change below it makes needless, 't' and 'T' a line and the end of its thinking, 'f' a changed
+    /// file, '@', '+', '-' and ' ' the lines of the change as diff_lines has them, 'm' how many more there are.
+    pub kind: u32 = 0
+    pub text: str = ""
+    /// Of a tool that is over: how long it took, and why it failed.
+    pub over: bool = false
+    pub ms: u64 = 0
+    pub bad: bool = false
+    pub why: str = ""
+}
+
+/// What an agent has used: tokens in its context, the most that fit there, tokens it wrote, and lines its edits added and removed.
+pub struct Spent { pub used: u64 = 0, pub room: u64 = 0, pub wrote: u64 = 0, pub came: u64 = 0, pub gone: u64 = 0 }
+
+fn Spent.edits(s: Spent) -> bool { s.came + s.gone > 0 }
+
+/// `12s`, `12.4K tokens`, `+5 -2`: those there are.
+fn Spent.words(s: Spent, took: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !took.is_empty() { out.push(took.clone()) }
+    if s.used > 0 { out.push("${short_tokens(s.used)} tokens") }
+    if s.edits() { out.push("+${s.came} -${s.gone}") }
+    out
+}
+
+// ---- the subagent's side
+
+/// Sends a line up: a letter for its kind, and the text. Nothing without someone above.
+fn Live.send(l: Live, s: str) needs { std.sys.Stdio } { if !l.feed.is_empty() { say("\n${l.feed}~$s\n") } }
+
+fn Agent.send_spent(a: Agent) needs { std.sys.Stdio } {
+    if !a.live.feed.is_empty() { a.live.send("u${a.used_tokens()} ${a.cfg.context_tokens} ${a.live.out} ${a.came} ${a.gone}") }
+}
+
+/// A tool is over, and what it changed.
+fn Agent.send_done(mut a: Agent, name: str, out: str, ms: u64, edited: bool) needs { std.sys.Stdio } {
+    let (failed, why) = a.how_ended(name, out)
+    a.live.send("d$name $ms ${if failed { "1" } else { "0" }} ${clean(one_line(why, 200))}")
+    if !edited || failed || name != "patch" && name != "write_file" { return }
+    let e = a.edits[a.edits.len() - 1].clone()
+    let lines = diff_lines(if e.before is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }, e.after)
+    if lines.is_empty() { return }
+    for (sign, _) in lines { if sign == '+' { a.came += 1 } else if sign == '-' { a.gone += 1 } }
+    a.live.send("f${clean(path_in(a.cwd, e.path))}")
+    for i in 0..std.num.min(lines.len(), DIFF_ROWS) {
+        let (sign, text) = lines[i]
+        a.live.send("${match sign { '+' => "+", '-' => "-", '@' => "@", _ => " " }}${clean(text.replace("\t", "    "))}")
+    }
+    if lines.len() > DIFF_ROWS { a.live.send("m… ${lines.len() - DIFF_ROWS} more lines") }
+    a.send_spent()
+}
+
+// ---- the side of the agent above
+
+/// A subagent's output, taken in line by line.
+pub struct Story {
+    pub log: Vec<Said> = []
+    /// Lines of it that are kept.
+    pub keep: u64 = LOG_ROWS
+    /// What it does now.
+    pub doing: str = ""
+    /// The latest line it printed: when there's no answer, it says why.
+    pub last: str = ""
+    pub spent: Spent = Spent {}
+    /// An empty line came in.
+    gap: bool = false
+}
+
+fn Story.add(mut s: Story, kind: u32, text: str) { s.log.push(Said { kind, text: text.clone() }); if s.log.len() > s.keep { let _ = s.log.try_remove(0) } }
+
+pub fn Story.hear(mut s: Story, l: str, mark: str) {
+    if !mark.is_empty() && l.starts_with(mark) { if l.starts_with("$mark~") && l.len() > mark.len() + 1 { s.hear_sent(l[mark.len() + 1..].clone()) }; return }
+    let text = clean(l).trim_end()
+    if text.is_empty() { s.gap = true; return }
+    let before = if s.log.is_empty() { Said { kind: 'x' } } else { s.log[s.log.len() - 1].clone() }
+    if text.starts_with("• ") {
+        let step = std.text.splitn(one_line(text, 200), " ", 3)
+        s.doing = "${tool_word(step[1])}${if step.len() > 2 { " ${clip(step[2], 100)}" } else { "" }}"
+        s.add('s', std.text.splitn(text, " ", 2)[1])
+    } else if text.starts_with("  ") && (before.kind == 's' && !before.over || before.kind == 'n') { s.add('n', text.trim()) }
+    else {
+        // Its paragraphs stay apart.
+        if s.gap && before.kind == 0 { s.add(0, "") }
+        s.add(0, text)
+    }
+    s.gap = false
+    s.last = text
+}
+
+fn Story.hear_sent(mut s: Story, sent: str) {
+    // Every kind is a plain ASCII sign.
+    let kind = sent.byte(0).to_u32()
+    let text = sent[1..].clone()
+    match kind {
+        'u' => {
+            let n = [std.text.parse_u64(x) ?? 0 for x in text.split(" ")]
+            if n.len() == 5 { s.spent = Spent { used: n[0], room: n[1], wrote: n[2], came: n[3], gone: n[4] } }
+        }
+        'd' => {
+            let w = std.text.splitn(text, " ", 4)
+            if w.len() < 4 { return }
+            let bad = w[2] == "1"
+            // The plain line about the error says the same.
+            if bad && !s.log.is_empty() && s.log[s.log.len() - 1].kind == 0 && s.log[s.log.len() - 1].text.starts_with("✗ ") { s.log.truncate(s.log.len() - 1) }
+            let at = s.log.len()
+            while at > 0 && (s.log[at - 1].kind != 's' || s.log[at - 1].over || std.text.splitn(s.log[at - 1].text, " ", 2)[0] != w[0]) { at -= 1 }
+            // One that failed before it said what it does.
+            if at == 0 { if !bad { return }; s.add('s', w[0]); at = s.log.len() }
+            s.log[at - 1].over = true
+            s.log[at - 1].ms = std.text.parse_u64(w[1]) ?? 0
+            s.log[at - 1].bad = bad
+            s.log[at - 1].why = w[3].clone()
+        }
+        't' => { s.doing = "Thinking"; if !text.is_empty() { s.add('t', text) } }
+        _ => {
+            if kind == 'f' { let at = s.log.len(); while at > 0 && s.log[at - 1].kind == 'n' { at -= 1; s.log[at].kind = 'p' } }
+            s.add(kind, text)
+        }
+    }
+}
+
+/// Only what it printed, for a file.
+fn Story.printed(s: Story) -> Vec<str> { [match x.kind { 's' => "• ${x.text}", 'n' | 'p' => "  ${x.text}", _ => x.text.clone() } for x in s.log if x.kind == 0 || x.kind == 's' || x.kind == 'n' || x.kind == 'p'] }
+
+/// Thinking, work and text stand apart from each other.
+fn Said.part(s: Said) -> u64 { match s.kind { 0 => 0, 't' | 'T' => 1, _ => 2 } }
+
+fn is_change(kind: u32) -> bool { kind == '@' || kind == '+' || kind == '-' || kind == ' ' }
+
+/// An agent's log the way the chat shows its own work.
+pub fn story_rows(ui: Ui, log: Vec<Said>, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let side = "      ${ui.ink(RULE, "│")}"
+    let i: u64 = 0
+    while i < log.len() {
+        let s = log[i].clone()
+        if s.kind == 'p' { i += 1; continue }
+        if i > 0 && log[i - 1].part() != s.part() { out.push("") }
+        i += 1
+        if is_change(s.kind) {
+            let lines: Vec<(u32, str)> = [(s.kind, s.text.clone())]
+            while i < log.len() && is_change(log[i].kind) { lines.push((log[i].kind, log[i].text.clone())); i += 1 }
+            for r in diff_rows(ui, lines, w - 5) { out.push("$side $r") }
+            continue
+        }
+        match s.kind {
+            's' => {
+                let step = std.text.splitn(clean(one_line(s.text, 2000)), " ", 2)
+                let word = tool_word(step[0])
+                let rows = folded_lines(["$word${if step.len() > 1 { " ${step[1]}" } else { "" }}"], w)
+                let end = "${if s.ms >= 100 { "  ${ui.ink(BAR_DIM, "${s.ms / 1000}.${s.ms / 100 % 10}s")}" } else { "" }}${if s.why.is_empty() { "" } else { ui.ink(BAD, "  ${clean(s.why)}") }}"
+                for k in 0..rows.len() { out.push("  ${if k > 0 { " " } else if s.bad { ui.ink(BAD, "✗") } else { ui.ink(if s.over { BAR_DIM } else { ACCENT }, "•") }} ${if k == 0 && rows[0].starts_with(word) { "${ui.ink(BANNER_TEXT, word)}${ui.ink(BANNER_DIM, rows[0][word.len()..].clone())}" } else { ui.ink(BANNER_DIM, rows[k]) }}${if k + 1 == rows.len() { end.clone() } else { "" }}") }
+            }
+            'f' => out.push("$side ${ui.bold(clean(s.text))}")
+            'm' => out.push("$side ${ui.dim(clean(s.text))}")
+            'n' => for r in folded_lines([clean(s.text)], w - 2) { out.push("      ${ui.ink(BAR_DIM, r)}") }
+            't' => for r in folded_lines([clean(s.text)], w) { out.push("    ${ui.ink(BAR_DIM, r)}") }
+            'T' => out.push("    ${ui.paint("$ITALIC${color_code(ui.hue(BAR_DIM), 38)}", clean(s.text))}")
+            _ => if s.text.is_empty() { out.push("") } else { for r in folded_lines([clean(s.text)], w) { out.push("    ${ui.ink(BANNER_TEXT, r)}") } }
+        }
+    }
+    out
+}

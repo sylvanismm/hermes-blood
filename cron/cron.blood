@@ -295,7 +295,7 @@ pub fn child_env(home: str, more: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for (k, v) in std.sys.Env.vars() {
         let name = std.text.ascii_upper_str(k)
-        if name == "HERMES_BLOOD_HOME" || name == "HERMES_BLOOD_LANE" || name.starts_with("HERMES_KANBAN_") || more.any({ m => m.starts_with("$name=") }) { continue }
+        if name == "HERMES_BLOOD_HOME" || name == "HERMES_BLOOD_LANE" || name == "HERMES_BLOOD_CHAT" || name.starts_with("HERMES_KANBAN_") || more.any({ m => m.starts_with("$name=") }) { continue }
         env.push("$k=$v")
     }
     env.push("HERMES_BLOOD_HOME=$home")

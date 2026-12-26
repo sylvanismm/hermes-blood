@@ -91,6 +91,9 @@ pub struct SearchArgs {
     pub path: str = "."
     pub file_glob: str = ""
     pub limit: u64 = 50
+    pub context: u64 = 0
+    /// lines, files or count.
+    pub output: str = "lines"
 }
 
 fn is_skipped_dir(name: str) -> bool {
@@ -109,7 +112,7 @@ pub fn search_files(root: str, a: SearchArgs, watch: std.sys.SignalWatcher, mut 
     let skipped: u64 = 0
     let queue: Vec<str> = [root.clone()]
     let stat = try { std.sys.Fs.stat(root)? } catch { e => fail Failed { msg: io_text(e) } }
-    if stat.kind is .File { let hits = search_one(root, root, m, max, mut found, mut skipped); return if hits.is_empty() { "No matches." } else { hits } }
+    if stat.kind is .File { let hits = search_one(root, root, m, a, max, mut found, mut skipped); return if hits.is_empty() { "No matches." } else { hits } }
     while !queue.is_empty() && found < max {
         let dir = queue.pop()?? ""
         if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { stop = true; fail Failed { msg: "interrupted by the user" } }
@@ -127,7 +130,7 @@ pub fn search_files(root: str, a: SearchArgs, watch: std.sys.SignalWatcher, mut 
             if by_name {
                 if glob(a.pattern, e.name) { out.push("${path_relative(root, path)}\n"); found += 1 }
             } else if a.file_glob.is_empty() || glob(a.file_glob, e.name) {
-                out.push(search_one(root, path, m, max, mut found, mut skipped))
+                out.push(search_one(root, path, m, a, max, mut found, mut skipped))
             }
         }
     }
@@ -138,17 +141,30 @@ pub fn search_files(root: str, a: SearchArgs, watch: std.sys.SignalWatcher, mut 
     squeeze(out, 50000)
 }
 
-/// Matching lines of one file as `path:line: text`. Binary and very large files are left out.
-fn search_one(root: str, path: str, m: regex.Matcher, max: u64, mut found: u64, mut skipped: u64) -> str needs { std.sys.Fs } {
+/// Matching lines of one file as `path:line: text`, those around them as `path-line- text`. Binary and very large files are left out.
+fn search_one(root: str, path: str, m: regex.Matcher, a: SearchArgs, max: u64, mut found: u64, mut skipped: u64) -> str needs { std.sys.Fs } {
     let out: str = ""
     let bytes = try { std.sys.Fs.read_regular_bounded(path, 2_000_000)? } catch { std.sys.IoError { .. } => { skipped += 1; return out } }
     let text = try { bytes.into_str()? } catch { std.Malformed { .. } => { skipped += 1; return out } }
     if text.contains("\u{0}") { skipped += 1; return out }
     let name = if path == root { path.clone() } else { path_relative(root, path) }
     let lines = text.lines()
+    let around = std.num.min(a.context, 10)
+    let hits: u64 = 0
+    // The first line that isn't shown yet.
+    let next: u64 = 0
     for i in 0..lines.len() {
         if found >= max { break }
-        if regex.is_match(m, lines[i]) { out.push("$name:${i + 1}: ${clip(lines[i], 300)}\n"); found += 1 }
+        if !regex.is_match(m, lines[i]) { continue }
+        hits += 1
+        if a.output == "files" { break }
+        if a.output == "count" { continue }
+        found += 1
+        let from = std.num.max(next, i - std.num.min(i, around))
+        if around > 0 && next > 0 && from > next { out.push("--\n") }
+        next = std.num.max(next, std.num.min(i + around + 1, lines.len()))
+        for k in from..next { let c = if k == i || regex.is_match(m, lines[k]) { ":" } else { "-" }; out.push("$name$c${k + 1}$c ${clip(lines[k], 300)}\n") }
     }
+    if hits > 0 && (a.output == "files" || a.output == "count") { found += 1; out.push(if a.output == "files" { "$name\n" } else { "$name: $hits\n" }) }
     out
 }

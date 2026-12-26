@@ -81,6 +81,12 @@ pub struct Reply {
     /// What the Responses API sent, as it goes back, and whether sealed reasoning is in it.
     pub items: Vec<str> = []
     pub sealed: bool = false
+    /// Inside of thinking that is written into the answer, what may be half a tag, and whether the line has nothing in it yet.
+    thinks: bool = false
+    half: str = ""
+    fresh: bool = true
+    /// The thinking has just ended.
+    skips: bool = false
 }
 
 pub fn Reply.new() -> Reply { Reply { calls: [], details: [], index: [], blocks: [] } }
@@ -96,7 +102,7 @@ pub fn Reply.feed(mut r: Reply, line: str) -> str {
     let data = l[5..].trim()
     if data == "[DONE]" {
         if r.finish.is_empty() { r.finish = "stop" }
-        return ""
+        return r.rest()
     }
     try { r.event(data)? } catch {
         std.json.Bad { .. } => {
@@ -136,7 +142,7 @@ fn Reply.event(mut r: Reply, data: str) -> str fails { std.json.Bad } {
         for i in 0..list.len() { if list.at(i) is .Some(d) { r.details.push(d.to_value().encode()) } }
     }
     let .Some(text) = delta.get("content") else { return "" }
-    let added = text.as_str() ?? ""
+    let added = r.sift(text.as_str() ?? "")
     r.content.push(added)
     added
 }

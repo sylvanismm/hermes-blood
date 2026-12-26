@@ -1,7 +1,8 @@
 /// What the user allowed ahead of time: `allow_commands` in the settings, and "always" answers for this session.
 namespace hermes
 
-pub struct Grants { pub commands: Vec<str>, pub reads: Vec<str>, pub writes: Vec<str>, pub sites: Vec<str> }
+/// `asked` are the questions of subagents that got a yes for the session.
+pub struct Grants { pub commands: Vec<str>, pub reads: Vec<str>, pub writes: Vec<str>, pub sites: Vec<str>, pub asked: Vec<str> = [] }
 
 /// What `*` can stand for. Nothing here can end a PowerShell command, start another one or name a variable.
 fn is_plain(b: u8) -> bool {

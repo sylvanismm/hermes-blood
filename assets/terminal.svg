@@ -52,7 +52,7 @@
   <circle cx="261" cy="113" r="6" fill="#4a4a53"/>
   <circle cx="282" cy="113" r="6" fill="#e5484d"/>
   <text x="600" y="119" text-anchor="middle" font-size="16" font-weight="600" letter-spacing=".4" fill="#b9b9c2">hermes blood</text>
-  <text class="m" x="964" y="119" text-anchor="end" font-size="14" fill="#696973">~/projects</text>
+  <text class="m" x="964" y="119" text-anchor="end" font-size="14" fill="#696973">~\projects</text>
 
   <!-- Chat -->
   <text class="m" x="244" y="187" font-size="23" font-weight="700" fill="#e5484d">›</text>
@@ -71,11 +71,16 @@
   <text x="266" y="352" font-size="21" fill="#a9a9b3">Growth came from two enterprise launches.</text>
   <text x="266" y="381" font-size="21" fill="#a9a9b3">The full breakdown is in the report.</text>
 
-  <!-- Prompt -->
-  <path d="M206 438H994" stroke="#ffffff" stroke-opacity=".08"/>
-  <text class="m" x="244" y="479" font-size="23" font-weight="700" fill="#e5484d">›</text>
-  <rect x="268" y="460" width="10" height="23" rx="1.5" fill="#e5484d" opacity=".85"/>
-  <text class="m" x="964" y="476" text-anchor="end" font-size="14" fill="#696973">auto  ·  42%  ·  14:05</text>
+  <!-- Prompt: the red bar, the line to type in, and the status line -->
+  <rect x="244" y="418" width="3" height="42" rx="1.5" fill="#e5484d"/>
+  <text x="266" y="446" font-size="19" fill="#696973">Ask anything, or type / for commands…</text>
+  <circle cx="252" cy="484" r="4" fill="#696973"/>
+  <text class="m" x="268" y="489" font-size="14" fill="#a9a9b3">hermes</text>
+  <text class="m" x="338" y="489" font-size="14" fill="#f0f0f2">your-model</text>
+  <rect x="440" y="482" width="110" height="3" rx="1.5" fill="#3a3a42"/>
+  <rect x="440" y="482" width="34" height="3" rx="1.5" fill="#d9d9de"/>
+  <text class="m" x="562" y="489" font-size="14" fill="#a9a9b3">31% of 128K</text>
+  <text class="m" x="964" y="489" text-anchor="end" font-size="14" fill="#696973">~\projects</text>
 
   <!-- Floating 3D cubes -->
   <g>

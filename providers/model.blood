@@ -69,29 +69,31 @@ pub fn wait_tick(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, 
 
 /// A moment of a wait in a chat, with the screen kept alive. False when the user wants it over; then `a.stop` is set.
 /// `Live.wipe` has to follow the wait.
-pub fn Agent.pause(mut a: Agent, watch: std.sys.SignalWatcher) -> bool needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+pub fn Agent.pause(mut a: Agent, watch: std.sys.SignalWatcher) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    a.answer_tasks(watch)
     if a.live.tick(watch) || !wait_tick(watch) { a.stop = true }
+    a.run_calls(watch)
     !a.stop
 }
 
 /// Asks the model, streaming the answer into `r` and printing the text as it comes if `show`.
 /// With `tools`, an answer that is a tool call written as text becomes that call.
 /// Tries again after a passing failure, but not once text is on screen: it would appear twice.
-pub fn ask_model(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, tools: str, mut r: Reply) -> Outcome
-    needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+pub fn Agent.ask_model(mut a: Agent, body: str, watch: std.sys.SignalWatcher, show: bool, tools: str, mut r: Reply) -> Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let delay: u64 = 1
     for attempt in 0..RETRIES + 1 {
         r = Reply.new()
         let passing = false
         let asked: u64 = 0
-        let end = send_once(cfg, key, body, watch, mut live, show, tools, mut r, mut passing, mut asked)
+        let end = a.send_once(body, watch, show, tools, mut r, mut passing, mut asked)
         let .Broken { msg } = end else { return end }
         if !passing || attempt == RETRIES || (show && !r.content.is_empty()) { return .Broken { msg: msg.clone() } }
         if asked > MAX_WAIT_S { return .Broken { msg: "$msg (the server asks to wait $asked seconds)" } }
         let wait = std.num.max(delay, asked)
-        live.tell(live.ui.margin("${live.ui.dim("${clean(msg)}; trying again in ${wait}s (${attempt + 1} of $RETRIES)")}\n"))
-        for _ in 0..wait * 20 { if live.tick(watch) || !wait_tick(watch) { live.wipe(); return .Interrupted } }
-        live.wipe()
+        a.live.tell(a.ui.margin("${a.ui.dim("${clean(msg)}; trying again in ${wait}s (${attempt + 1} of $RETRIES)")}\n"))
+        for _ in 0..wait * 20 { if !a.pause(watch) { a.live.wipe(); return .Interrupted } }
+        a.live.wipe()
         delay *= 2
     }
     .Interrupted
@@ -99,8 +101,9 @@ pub fn ask_model(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher,
 
 /// One request. On failure, `passing` says whether trying again may help, and `asked` how many seconds
 /// the server wants first.
-fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut live: Live, show: bool, tools: str, mut r: Reply, mut passing: bool, mut asked: u64) -> Outcome
-    needs { std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+fn Agent.send_once(mut a: Agent, body: str, watch: std.sys.SignalWatcher, show: bool, tools: str, mut r: Reply, mut passing: bool, mut asked: u64) -> Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Fs, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let (cfg, key) = (a.cfg.clone(), a.key.clone())
     let why = check_url(cfg.base_url, key)
     if !why.is_empty() { return .Broken { msg: why } }
     let cmd = std.sys.command(system32("curl.exe"))
@@ -112,7 +115,8 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
     // What may turn out to be a call isn't shown until that's clear.
     let held = ""
     let holds = !tools.is_empty()
-    live.think()
+    a.live.think()
+    let (began, first) = (std.sys.Clock.now(), 0u64)
     let end = try {
         run_watched(cmd, curl_config(cfg.base_url, key, body), 3600, watch) { bytes =>
             for i in 0..bytes.len {
@@ -125,23 +129,27 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
                     asked = std.text.parse_u64(parts.get(1) ?? "") ?? 0
                 } else {
                     let added = r.feed(text)
-                    screen.think(mut live, r.reasoning)
+                    screen.think(mut a.live, r.reasoning)
                     holds = holds && may_be_call(r.content)
                     held.push(added)
-                    if !holds { screen.text(mut live, held); held = "" }
+                    if !holds { screen.text(mut a.live, held); held = "" }
                 }
             }
-            live.tick(watch)
+            if first == 0 && (!r.content.is_empty() || !r.reasoning.is_empty() || !r.calls.is_empty()) { first = std.sys.Clock.now() }
+            let over = a.live.tick(watch)
+            a.run_calls(watch)
+            over
         }?
-    } catch { e => { screen.finish(mut live); return .Broken { msg: "couldn't run curl.exe: ${io_text(e)}" } } }
+    } catch { e => { screen.finish(mut a.live); return .Broken { msg: "couldn't run curl.exe: ${io_text(e)}" } } }
+    // A server may end without a word that it's over.
+    held.push(r.rest())
     if !tools.is_empty() && r.calls.is_empty() && r.failure.is_empty() && !r.finish.is_empty() && r.finish != "length" && leaked_calls(r.content, tools) is .Some(x) {
-        r.calls = x.0.clone()
+        r.calls = x.clone()
         r.content = ""
-        if !x.1.is_empty() { r.reasoning.push(x.1) }
         held = ""
     }
-    screen.text(mut live, held)
-    screen.finish(mut live)
+    screen.text(mut a.live, held)
+    screen.finish(mut a.live)
     match end {
         .Interrupted => return .Interrupted
         .TimedOut => return .Broken { msg: "the server took over an hour" }
@@ -163,6 +171,7 @@ fn send_once(cfg: Config, key: str, body: str, watch: std.sys.SignalWatcher, mut
         let more = if r.other.is_empty() { "" } else { " (HTTP $status: ${error_text(r.other)})" }
         return .Broken { msg: "the reply ended early$more" }
     }
-    live.out += if r.out > 0 { r.out } else { r.content.len() / 4 }
+    a.live.out += if r.out > 0 { r.out } else { r.content.len() / 4 }
+    if show { a.live.stats.count(r, began, first, std.sys.Clock.now()) }
     .Done
 }

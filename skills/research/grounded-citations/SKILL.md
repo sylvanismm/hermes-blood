@@ -2,7 +2,6 @@
 name: grounded-citations
 description: "Ground answers and documents in cited, verifiable sources."
 version: 1.3.0
-author: Hermes Agent + Teknium
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
@@ -155,8 +154,8 @@ with every claim attributed to the platform it came from:
 | X/Twitter | `xurl` (needs API access) | announcements, developer chatter |
 
 The `reddit-reading` and `rss-feeds` skills are optional. If absent, install with
-`hermes-blood skills install NousResearch/hermes-agent/optional-skills/social-media/reddit-reading` or
-`hermes-blood skills install NousResearch/hermes-agent/optional-skills/research/rss-feeds` before using them.
+`hermes-blood skills install reddit-reading` or
+`hermes-blood skills install rss-feeds` before using them.
 
 Register every URL from every route in the ledger as it arrives (step ②). Keep
 opinion and measurement apart: a Reddit thread is evidence that users *report*

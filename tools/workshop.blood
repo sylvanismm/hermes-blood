@@ -33,6 +33,72 @@ pub fn new_worktree(cwd: str, name: str, watch: std.sys.SignalWatcher) -> str ne
     dir
 }
 
+/// What becomes of a chat's worktree when the chat ends.
+enum Leaving { Keep, Clean, Archive, Discard }
+
+const ARCHIVED: str = "refs/hermes-blood/archive/"
+
+fn tree_name(dir: str) -> str { let parts = path_clean(dir).replace("/", "\\").split("\\"); parts[parts.len() - 1].clone() }
+
+/// Asks what to do with the worktree of a chat that ends. One without anything new goes without a question.
+fn Agent.ask_tree(mut a: Agent, dir: str, began: str, watch: std.sys.SignalWatcher) -> Leaving
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, ConsoleInput, std.sys.Env } {
+    // Whatever git can't tell stays. Ignored files count too: git would delete them without a word.
+    let files = git_text(dir, ["status", "--porcelain", "--ignored"], watch) ?? return .Keep
+    let head = (git_text(dir, ["rev-parse", "HEAD"], watch) ?? return .Keep).trim()
+    let made = std.text.parse_u64((git_text(dir, ["rev-list", "--count", "$began..HEAD"], watch) ?? "0").trim()) ?? 0
+    if files.trim().is_empty() && head == began { return .Clean }
+    if !a.live.on { return .Keep }
+    let ignored = [1u8 for l in files.lines() if l.starts_with("!!")].len()
+    let open = [1u8 for l in files.lines() if !l.trim().is_empty()].len() - ignored
+    let what = std.text.join([s.clone() for s in [if made > 0 { some(made, "commit") } else { "" }, if open > 0 { some(open, "changed file") } else { "" }, if ignored > 0 { "$ignored ignored" } else { "" }] if !s.is_empty()], ", ")
+    match a.live.choose(clean("The worktree $dir has $what"), [
+        Choice { text: "Keep it", note: "go on there later" },
+        Choice { text: "Archive and remove", note: "git keeps it${if ignored > 0 { ", but not what it ignores" } else { "" }}; hermes-blood worktree restore ${tree_name(dir)}" },
+        Choice { text: "Remove and lose it", note: "the files, the commits and the branch are gone" },
+    ], 0, "", watch) { .Some(1) => .Archive, .Some(2) => .Discard, _ => .Keep }
+}
+
+fn leave_tree(ui: Ui, dir: str, how: Leaving, watch: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let top = main_tree(dir, watch)?
+    let name = tree_name(dir)
+    match how {
+        .Keep => return
+        // Without --force and -D: git itself refuses when something would be lost.
+        .Clean => { let _ = git_text(top, ["worktree", "remove", dir.clone()], watch)?; let _ = git_text(top, ["branch", "-d", "hermes-blood/$name"], watch)? }
+        .Archive | .Discard => {
+            if how is .Archive { archive_tree(dir, name, watch)? }
+            let _ = git_text(top, ["worktree", "remove", "--force", dir.clone()], watch)?
+            let _ = git_text(top, ["branch", "-D", "hermes-blood/$name"], watch)?
+        }
+    }
+    ui.tell("  ${ui.dim(clean(if how is .Archive { "✓ Worktree archived. Back with: hermes-blood worktree restore $name" } else { "✓ Worktree cleaned up" }))}\n")
+}
+
+/// Keeps the commits and the open changes of a worktree under a name of git's that no branch list shows.
+fn archive_tree(dir: str, name: str, watch: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let old = git_text(dir, ["for-each-ref", "--format=%(refname)", "$ARCHIVED$name"], watch)?
+    if !old.trim().is_empty() { fail Failed { msg: "there's already an archived one named $name" } }
+    let _ = git_text(dir, ["add", "-A"], watch)?
+    let files = git_text(dir, ["write-tree"], watch)?.trim()
+    let kept = git_text(dir, ["-c", "user.name=hermes-blood", "-c", "user.email=hermes-blood@localhost", "commit-tree", files, "-p", "HEAD", "-m", "open changes of $name"], watch)?.trim()
+    let _ = git_text(dir, ["update-ref", "$ARCHIVED$name", kept], watch)?
+}
+
+/// Brings an archived worktree back, its open changes as open as they were.
+fn restore_tree(cwd: str, name: str, watch: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if !valid_skill_name(name) { fail Failed { msg: "a worktree's name has lowercase letters, digits, - and _" } }
+    let top = main_tree(cwd, watch)?
+    let kept = "$ARCHIVED$name"
+    if git_text(top, ["for-each-ref", "--format=%(refname)", kept.clone()], watch)?.trim().is_empty() { fail Failed { msg: "there's no archived worktree '$name'" } }
+    let dir = path_join(path_join(top, ".worktrees"), name)
+    let _ = git_text(top, ["worktree", "add", "--quiet", "-b", "hermes-blood/$name", dir.clone(), "$kept^"], watch)?
+    let _ = git_text(dir, ["read-tree", "-m", "-u", "HEAD", kept.clone()], watch)?
+    let _ = git_text(dir, ["reset", "--quiet"], watch)?
+    let _ = git_text(top, ["update-ref", "-d", kept], watch)?
+    dir
+}
+
 fn worktree_command(ui: Ui, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let what = if w.is_empty() { "list" } else { w[0].clone() }
@@ -43,8 +109,13 @@ fn worktree_command(ui: Ui, cwd: str, w: Vec<str>, watch: std.sys.SignalWatcher)
     }
     let top = main_tree(cwd, watch)?
     let ours = path_join(top, ".worktrees")
-    if what == "list" { ui.tell("${clean(git_text(cwd, ["worktree", "list"], watch)?)}\n"); return }
-    if what != "prune" { fail Failed { msg: "use hermes-blood worktree list, new NAME or prune [--dry-run]" } }
+    if what == "list" {
+        ui.tell("${clean(git_text(cwd, ["worktree", "list"], watch)?)}\n")
+        for l in git_text(cwd, ["for-each-ref", "--format=%(refname)", ARCHIVED.clone()], watch)?.lines() { if l.starts_with(ARCHIVED) { let name = clean(l[ARCHIVED.len()..].clone()); ui.tell("$name  ${ui.dim("archived; hermes-blood worktree restore $name")}\n") } }
+        return
+    }
+    if what == "restore" && w.len() == 2 { ui.tell("${clean(restore_tree(cwd, w[1], watch)?)}\n"); return }
+    if what != "prune" { fail Failed { msg: "use hermes-blood worktree list, new NAME, restore NAME or prune [--dry-run]" } }
     let merged = [l.trim_matches("*+ ").clone() for l in git_text(top, ["branch", "--merged"], watch)?.lines()]
     let dry = w.contains("--dry-run")
     let done: u64 = 0
@@ -191,12 +262,21 @@ fn skin_command(ui: Ui, home: str, w: Vec<str>) needs { std.sys.Fs, std.sys.Stdi
     if w.is_empty() {
         let now = load_config(home)?.skin
         for s in SKIN_NAMES { ui.tell("${skinned(ui, s.0).red("●")} ${s.0}  ${ui.dim(s.1)}${if s.0 == now || now.is_empty() && s.0 == "default" { ui.dim("  (now)") } else { "" }}\n") }
-        ui.tell("${ui.dim("/skin NAME picks one, or a color of your own such as #7eb8f6")}\n")
+        for s in own_skins(home) { ui.tell("${skin_from(ui, home, s).red("●")} ${clean(s)}  ${ui.dim("your own${if s == now { "  (now)" } else { "" }}")}\n") }
+        ui.tell("${ui.dim("/skin NAME picks one, or a color of your own such as #7eb8f6. /skin new NAME makes one to edit in ${skins_dir(home)}")}\n")
         return
     }
-    if find_skin(w[0]) is .None { fail Failed { msg: "there's no skin '${w[0]}', and it's no color such as #7eb8f6" } }
+    if w.len() == 2 && w[0] == "new" {
+        let path = path_join(skins_dir(home), "${w[1]}.yaml")
+        if !valid_skill_name(w[1]) || find_skin(w[1]) is .Some(_) || (std.sys.Fs.exists(path) ?? true) { fail Failed { msg: "take a new name of lowercase letters, digits and dashes" } }
+        let rows = ["  ${HUE_KEYS[i]}: \"#${color_name(ui.own_hue(i))}\"" for i in 0..HUE_KEYS.len]
+        save(path, "name: ${w[1]}\ncolors:\n${std.text.join(rows, "\n")}\n")?
+        ui.tell("${ui.dim(clean("made $path. Change its colors, then: /skin ${w[1]}"))}\n")
+        return
+    }
+    if find_skin(w[0]) is .None && own_skin(home, w[0]) is .None { fail Failed { msg: "there's no skin '${w[0]}', and it's no color such as #7eb8f6" } }
     change_config(home) { mut c => c.skin = if w[0] == "default" { "" } else { w[0].clone() } }?
-    ui.tell("${skinned(ui, w[0]).red("●")} ${clean(w[0])}\n")
+    ui.tell("${skin_from(ui, home, w[0]).red("●")} ${clean(w[0])}\n")
 }
 
 // ---- file edits that outlive the program

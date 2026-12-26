@@ -1,0 +1,73 @@
+namespace hermes
+
+test "a name is found as a word, with its column in UTF-16" {
+    let text = "let foobar = 1\nlet x = \"é😀\"; foo(1)\nfoo(2)\n"
+    assert symbol_place(text, "foo", 0) == .Some((1, 15)) && symbol_place(text, "foo", 3) == .Some((2, 0))
+    assert symbol_place(text, "a::foo", 0) == .Some((1, 15)) && symbol_place(text, "foo", 1) is .None && symbol_place(text, "", 0) is .None
+}
+
+test "messages of a language server are taken one by one" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("Content-Length: 4\r\nX: y\r\n\r\né12content-length: 2\r\n\r\n{}Content-Le")
+    assert take_framed(mut buf) == .Some("é12") && take_framed(mut buf) == .Some("{}") && take_framed(mut buf) is .None
+    let short = std.bytes.Bytes.new()
+    short.push_str("Content-Length: 9\r\n\r\n{}")
+    assert take_framed(mut short) is .None && short.len() == 23
+}
+
+test "a path survives becoming an address" {
+    for p in ["C:\\a b\\c#1.rs", "C:\\50%\\é.go"] { assert url_file(file_url(p)) == p }
+    assert url_file("file:///c%3A/x/y.rs") == "C:\\x\\y.rs" && url_file("file:///C:/a%2") == "C:\\a%2"
+}
+
+test "an outline shows what is inside what" {
+    let rows: Vec<str> = []
+    outline(std.json.Value.parse(r#"[{"name":"A","kind":23,"selectionRange":{"start":{"line":4}},"children":[{"name":"b","kind":6,"selectionRange":{"start":{"line":6}}}]},{"name":"c","kind":99,"location":{"range":{"start":{"line":0}}}}]"#)?, 0, mut rows)
+    assert rows == ["5: struct A", "  7: method b", "1: type parameter c"]
+}
+
+const BOOK: str = r#"{"cells":[{"cell_type":"markdown","id":"m1","metadata":{},"source":["Hi\n","there"]},{"cell_type":"code","execution_count":3,"id":"c1","metadata":{"tags":["x"]},"outputs":[{"output_type":"stream","name":"stdout","text":["1\n"]},{"output_type":"display_data","data":{"image/png":"AAAA"}},{"output_type":"error","ename":"E","evalue":"no"}],"source":"print(1)"}],"metadata":{"kernel":"py"},"nbformat":4,"nbformat_minor":5}"#
+
+test "a notebook is shown as its cells" {
+    assert notebook_text(BOOK)? == "--- cell 1, markdown ---\nHi\nthere\n--- cell 2, code ---\nprint(1)\n--- output ---\n1\n--- output ---\n[output that isn't text]\n--- output ---\nE: no"
+    for bad in ["", "{}", "[1]"] { assert (try notebook_text(bad)) is .Err(_) }
+}
+
+test "one cell of a notebook changes and the rest stays" {
+    let edit = NotebookArgs { path: "a", action: "replace", cell: 2, source: "a\nb" }
+    let v = std.json.Value.parse(edit_notebook(BOOK, edit, "new1")?)?
+    let c = dig(v, ["cells"]).at_view(1) ?? fail Failed { msg: "gone" }
+    assert c.encode() == r#"{"cell_type":"code","execution_count":null,"id":"c1","metadata":{"tags":["x"]},"outputs":[],"source":["a\n","b"]}"# && field(dig(v, ["metadata"]), "kernel") == "py"
+    let first = edit_notebook(BOOK, NotebookArgs { path: "a", action: "insert", cell: 0, source: "x", cell_type: "markdown" }, "new1")?
+    assert notebook_text(first)?.starts_with("--- cell 1, markdown ---\nx\n--- cell 2, markdown ---\nHi") && first.contains("new1")
+    // Before 4.5 a cell has no id.
+    assert !edit_notebook(BOOK.replace("\"nbformat_minor\":5", "\"nbformat_minor\":4"), NotebookArgs { path: "a", action: "insert", cell: 2, source: "x" }, "new1")?.contains("new1")
+    assert !notebook_text(edit_notebook(BOOK, NotebookArgs { path: "a", action: "delete", cell: 1 }, "")?)?.contains("Hi")
+    for bad in [NotebookArgs { path: "a", action: "delete", cell: 0 }, NotebookArgs { path: "a", action: "replace", cell: 3 }, NotebookArgs { path: "a", action: "fix", cell: 1 }, NotebookArgs { path: "a", action: "insert", cell: 1, cell_type: "raw" }] { assert (try edit_notebook(BOOK, bad, "i")) is .Err(_) }
+}
+
+test "planning lets nothing through that changes something" {
+    for (name, raw) in [("read_file", "{}"), ("terminal", r#"{"command":"git status"}"#), ("process_manage", r#"{"action":"read","id":"job1"}"#), ("plan_mode", "{}")] { assert plan_refuses(name, raw).is_empty() }
+    for (name, raw) in [("write_file", "{}"), ("terminal", r#"{"command":"git status; rm x"}"#), ("terminal", r#"{"command":"git status","background":true}"#), ("process_manage", r#"{"action":"stop","id":"list"}"#), ("mcp_a_read_file", "{}"), ("tool_call", "{}"), ("delegate_task", "{}"), ("", "{}")] { assert !plan_refuses(name, raw).is_empty() }
+}
+
+test "wanted lines of a job's output are kept, also when they come in pieces" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command(system32("cmd.exe"))
+        cmd.args = ["/c", "exit"]
+        let ear = line_matcher("^(ready|bad)")?
+        let j = start_job("job1", "x", cmd)?
+        j.ear = move ear
+        j.listen(std.bytes.of_str("rea"), false)
+        j.listen(std.bytes.of_str("dy 1\r\nnot ready\nba"), false)
+        assert j.hits == ["ready 1"]
+        j.listen(std.bytes.of_str("d end"), true)
+        for _ in 0..50 { j.listen(std.bytes.of_str("ready\n"), false) }
+        let (n, first, more) = (j.hits.len(), j.hits[1].clone(), j.more_hits)
+        j.stop("stopped")
+        let list = Vec.new_linear<Job>()
+        list.push_linear(move j)
+        drop_jobs(move list)
+        assert n == 40 && first == "bad end" && more == 12 && (try line_matcher("(")) is .Err(_)
+    }
+}

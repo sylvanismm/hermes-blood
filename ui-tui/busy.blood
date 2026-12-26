@@ -1,0 +1,215 @@
+/// What the keys do while a reply runs: commands beside it, the queue that can still be changed, and the chat scrolled up.
+namespace hermes
+
+/// Two Enters on an empty line within this time send what is queued.
+const TWICE_NS: u64 = 450_000_000
+/// Rows of the thinking that show while it goes on, and what classic prints of one that is done.
+const THOUGHT_ROWS: u64 = 10
+/// Turns of the wheel closer together than this speed it up, to so many rows.
+const WHEEL_NS: u64 = 120_000_000
+const WHEEL_ROWS: u64 = 6
+
+// ---- commands
+
+/// A line that is a command, not a message that begins with a path such as `/etc/hosts` or `/mnt/c/x is empty`.
+pub fn is_command(s: str) -> bool {
+    if !s.starts_with("/") { return false }
+    let name = std.text.splitn(s.trim(), " ", 2)[0].split("\n")[0].clone()
+    !name[1..].contains("/") && !name.contains("\\") && !name.contains(".")
+}
+
+fn command_name(s: str) -> str { plain_name(std.text.ascii_lower_str(std.text.splitn(s.trim(), " ", 2)[0]).replace("_", "-")) }
+
+/// Commands that leave a running reply alone, so they needn't wait for it.
+fn runs_beside(s: str) -> bool {
+    if is_view(s) { return true }
+    let parts = std.text.splitn(s.trim(), " ", 2)
+    let rest = if parts.len() > 1 { parts[1].trim() } else { "" }
+    let name = command_name(s)
+    if name == "/agents" { return rest.is_empty() || rest.starts_with("tail ") || rest.starts_with("stop ") }
+    if name == "/loop" { return ["", "status", "show", "pause", "stop", "clear", "off"].any({ w => w == rest }) }
+    if name == "/skills" { return rest.is_empty() }
+    ["/chats", "/paste", "/image", "/pause", "/autoprune", "/queue", "/yolo", "/verbose", "/busy", "/bg", "/btw", "/reasoning", "/statusbar", "/alerts", "/fast", "/timestamps", "/copy", "/history", "/version", "/diff", "/insights", "/title", "/save", "/whoami", "/model", "/skin", "/pet", "/redraw", "/help"].any({ n => n == name })
+}
+
+/// Commands that put another chat, or less of it, in place of this one.
+fn ends_chat(s: str) -> bool { let name = command_name(s); ["/new", "/clear", "/resume", "/sessions", "/undo", "/rewind", "/retry", "/branch", "/compress"].any({ n => n == name }) }
+
+/// Runs the commands that were typed during the reply. It goes on after them.
+pub fn Agent.run_calls(mut a: Agent, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    a.mouse_wants(watch)
+    if a.live.calls.is_empty() { return }
+    let doing = a.live.doing.clone()
+    for s in std.mem.replace(mut a.live.calls, []) {
+        a.live.wipe()
+        a.live.pay()
+        try {
+            if s.starts_with("!") { a.live.show_message(s); a.own_command(s[1..].trim(), watch)? }
+            else if s == "/paste" { a.paste_picture(watch) }
+            else if command_name(s) == "/model" { a.model_later(s, watch)? }
+            else if is_view(s) { a.show_view(s, watch)? }
+            else { a.echo_command(s); let _ = a.command(s, watch)?; if a.live.full.on { a.live.full_page(capital(command_name(s)[1..].clone())) } }
+        } catch { Failed { msg } => say_error(a.ui, msg) }
+        a.live.owed = !a.live.full.on
+    }
+    a.live.doing = doing
+    a.refresh_live()
+}
+
+/// /model during a reply. The reply ends with the model it began with.
+fn Agent.model_later(mut a: Agent, s: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process } fails { Failed } {
+    let parts = std.text.splitn(s.trim(), " ", 2)
+    let name = if parts.len() > 1 { parts[1].trim() } else { a.pick_from_models(false, watch) }
+    if name.is_empty() { return }
+    let _ = a.live.later.insert(0, "/model $name") ?? ()
+    a.live.tell("  ${a.ui.ink(BANNER_DIM, "model → ${clean(name)} (applies next turn)")}\n")
+}
+
+// ---- the queue
+
+/// What waits for the end of the reply, to stand above the box.
+fn Live.queue_rows(l: Live, w: u64) -> Vec<str> {
+    if l.later.is_empty() || !l.asks.is_empty() { return [] }
+    let ui = l.ui
+    let n = l.later.len()
+    let out: Vec<str> = [" ${ui.ink(BANNER_DIM, if l.queued > 0 { "queued ($n) · editing ${l.queued} · Enter keeps it · empty deletes it · Esc Esc leaves it" } else { "queued ($n) · ↑ changes one · Enter Enter sends the first now" })}"]
+    let from = window_from(std.num.max(l.queued, 1) - 1, n, std.num.min(n, 3))
+    for i in from..std.num.min(from + 3, n) { out.push("  ${if i + 1 == l.queued { ui.ink(ACCENT, "▸") } else { " " }} ${ui.ink(BANNER_DIM, "${i + 1}. ${fit(clean(one_line(l.later[i], 300)), std.num.max(w, 26) - 12).trim_end()}")}") }
+    if n > from + 3 { out.push(" ${ui.ink(BANNER_DIM, "  …and ${n - from - 3} more")}") }
+    out
+}
+
+/// The arrows on an empty line go through the queue first. False when they're for something else.
+fn Live.pick_queued(mut l: Live, up: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if l.later.is_empty() || l.back > 0 || l.queued == 0 && (!l.text.is_empty() || !up) { return false }
+    // One that was changed isn't dropped for the next.
+    if l.queued > 0 && l.text != l.later[l.queued - 1] { return true }
+    if l.queued == 0 { l.queued = l.later.len() } else if up { l.queued = std.num.max(l.queued, 2) - 1 } else { l.queued = if l.queued == l.later.len() { 0 } else { l.queued + 1 } }
+    let s = if l.queued == 0 { "" } else { l.later[l.queued - 1].clone() }
+    l.set(s)
+    l.menu_off = true
+    l.menu = []
+    true
+}
+
+/// Enter on one of the queue: it takes its old place, or goes when nothing is left of it.
+fn Live.put_back(mut l: Live) needs { std.sys.Env, std.sys.Fs } {
+    let (n, s) = (l.queued - 1, l.whole().trim())
+    l.queued = 0
+    l.pastes = []
+    l.set("")
+    if n >= l.later.len() { if !s.is_empty() { l.later.push(s) } } else if s.is_empty() { let _ = l.later.try_remove(n) } else { l.later[n] = s }
+}
+
+/// /queue: lines for after this reply.
+pub fn Agent.queue_command(mut a: Agent, rest: str) needs { std.sys.Stdio } fails { Failed } {
+    // At the keyboard they stand above the box.
+    let on = a.live.on
+    let all = if on { a.live.later.clone() } else { a.queue.clone() }
+    let w = std.text.splitn(rest, " ", 2)
+    let more = if w.len() > 1 { w[1].trim() } else { "" }
+    let size = all.len()
+    let told = ""
+    let n = std.text.parse_u64(std.text.splitn(more, " ", 2)[0]) ?? size + 1
+    let digits = std.text.splitn(more, " ", 2)[0].clone()
+    let numbered = !digits.is_empty() && std.text.skip_bytes(digits, 0) { b => b >= '0' && b <= '9' } == digits.len()
+    match w[0] {
+        "" | "list" if more.is_empty() => {
+            if size == 0 { told = "nothing is queued. Use /queue TEXT, or /queue edit N TEXT, rm N, move FROM TO, clear" }
+            else { for i in 0..size { told.push("${if i > 0 { "\n" } else { "" }}${i + 1}. ${one_line(all[i], 200)}") } }
+        }
+        "clear" if more.is_empty() => { all = []; told = if size == 0 { "nothing is queued" } else { "cleared $size queued" } }
+        "rm" | "edit" | "move" if numbered => {
+            if n == 0 || n > size { fail Failed { msg: "there's no number $n in the queue, which holds $size" } }
+            let words = std.text.splitn(more, " ", 2)
+            let last = if words.len() > 1 { words[1].trim() } else { "" }
+            let at = n - 1
+            if w[0] == "rm" { told = "removed $n: ${one_line(all[at], 100)}"; let _ = all.try_remove(at) }
+            else if w[0] == "edit" { if last.is_empty() { fail Failed { msg: "use /queue edit N TEXT" } }; all[at] = last; told = "changed $n: ${one_line(all[at], 100)}" }
+            else {
+                let to = std.text.parse_u64(last) ?? 0
+                if to == 0 || to > size { fail Failed { msg: "use /queue move FROM TO, with numbers from 1 to $size" } }
+                let s = all[at].clone()
+                let _ = all.try_remove(at)
+                let _ = all.insert(to - 1, s) ?? ()
+                told = "moved $n to $to"
+            }
+        }
+        _ => {
+            let text = if w[0] == "add" && !more.is_empty() { more } else { rest.clone() }
+            all.push(text)
+            // Alone it would go off at once, before anything is said about it.
+            if a.live.busy { told = "" }
+        }
+    }
+    if on { a.live.later = all; a.live.queued = 0 } else { a.queue = all }
+    if !told.is_empty() { a.ui.tell("${a.ui.dim(clean(told))}\n") }
+}
+
+// ---- the thinking
+
+/// Alt+T: all of the thinking, or only that there was some.
+fn Live.open_thoughts(mut l: Live) {
+    l.full.open = !l.full.open
+    for i in 0..l.full.blocks.len() { if !l.full.blocks[i].idea.is_empty() { l.full.blocks[i].flipped = false; l.full.blocks[i].wide = 0 } }
+}
+
+/// A click on the row that names a thought opens or folds it.
+fn Live.click_thought(mut l: Live, y: u64) {
+    if !l.full.on || y >= l.full.view || !l.full.page.is_empty() || l.finding { return }
+    let row = l.full.top + y
+    for i in 0..std.num.min(l.full.starts.len(), l.full.blocks.len()) {
+        if l.full.starts[i] != row || l.full.blocks[i].kind != "trail" || l.full.blocks[i].idea.is_empty() || l.thoughts == "hide" { continue }
+        l.full.blocks[i].flipped = !l.full.blocks[i].flipped
+        l.full.blocks[i].wide = 0
+        // What opens grows down, not up.
+        l.full.up = std.num.max(l.full.up, 1)
+    }
+}
+
+// ---- wheel and paste
+
+/// Rows for a turn of the wheel: one, and more the faster it goes. With Ctrl or Alt always one.
+fn Live.wheel_rows(mut l: Live, k: Key) -> u64 {
+    let up = k.vk == WHEEL_UP
+    let quick = up == l.wheel_up && l.now - std.num.min(l.wheeled, l.now) < WHEEL_NS
+    l.wheel = if !quick || k.ctrl || k.alt { 1 } else { std.num.min(l.wheel + 1, WHEEL_ROWS) }
+    l.wheel_up = up
+    l.wheeled = l.now
+    l.wheel
+}
+
+const PASTE_FROM: str = "\u{1b}[200~"
+const PASTE_TO: str = "\u{1b}[201~"
+
+/// Takes out the marks a terminal puts around a paste, and makes the line breaks between them ones that don't send.
+fn Live.without_marks(mut l: Live, keys: Vec<Key>) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let held: Vec<Key> = []
+    for k in keys {
+        let want = if l.pasting { PASTE_TO } else { PASTE_FROM }
+        let next = l.mark.clone()
+        let _ = next.push_scalar(std.num.max(k.char, 1))
+        if want.starts_with(next) && next.len() > 0 && k.char != 0 {
+            l.mark = next
+            held.push(k)
+            if l.mark == want {
+                l.pasting = !l.pasting
+                // It waits in the line, also when a line break ends it.
+                if !l.pasting { while !out.is_empty() && out[out.len() - 1].char == 10 { out.truncate(out.len() - 1) } }
+                l.mark = ""
+                held = []
+            }
+            continue
+        }
+        l.mark = ""
+        for h in std.mem.replace(mut held, []) { out.push(h) }
+        out.push(if l.pasting && k.char == 13 { Key { vk: 0, char: 10 } } else { k })
+    }
+    // Esc alone is a key; more than that may be a mark that is cut in two.
+    // shortcut: a mark split between two looks is taken as typed text; keep it if a terminal ever sends it so.
+    l.mark = ""
+    for h in held { out.push(h) }
+    out
+}

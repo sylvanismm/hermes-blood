@@ -1,0 +1,93 @@
+/// How much of a chat a model takes, in tokens: from its server, or else from models.dev, a public list of models.
+namespace hermes
+
+const CATALOG_URL: str = "https://models.dev/models.json"
+/// What stands in the settings until the real size is known.
+pub const USUAL_WINDOW: u64 = 128000
+
+/// `vendor/Model-5.6:free` as `model-5-6`: every server writes names its own way.
+fn catalog_name(model: str) -> str {
+    let parts = std.text.ascii_lower_str(model).split("/")
+    parts[parts.len() - 1].split(":")[0].replace(".", "-")
+}
+
+/// The catalog as sizes by name. 0 is for models that don't write text, such as those that draw.
+pub fn read_catalog(text: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let .Ok(v) = (try std.json.Value.parse(text)) else { return out }
+    let .Object { keys, values } = v else { return out }
+    for i in 0..keys.len() {
+        let kinds = dig(values[i], ["modalities", "output"])
+        let writes = kinds.len() == 0
+        for k in 0..kinds.len() { if kinds.at_view(k) is .Some(x) && (x.as_str() ?? "") == "text" { writes = true } }
+        let size = dig(values[i], ["limit", "context"]).as_u64() ?? 0
+        if !writes { out.insert(catalog_name(keys[i]), 0) } else if size >= 4000 && size <= 100_000_000 { out.insert(catalog_name(keys[i]), size) }
+    }
+    out
+}
+
+/// The size of `model`. A name with a date or a word more than the catalog's is taken for the same model.
+pub fn size_in(known: Map<str, u64>, model: str) -> Option<u64> {
+    let name = catalog_name(model)
+    while true {
+        if (try known.get(name)) is .Ok(n) { return .Some(n) }
+        let cut = std.text.rfind(name, "-") ?? 0
+        let end = name[cut..].clone().replace("-", "")
+        // A short number is a version, and another version is another model.
+        if !name[0..cut].contains("-") || end.len() < 4 && (std.text.skip_bytes(end, 0) { b => b >= '0' && b <= '9' }) == end.len() { return .None }
+        name = name[0..cut].clone()
+    }
+    .None
+}
+
+/// The catalog, fetched once a day. Nothing about the user or the chat is sent. Without a network it's the last one, or empty.
+pub fn catalog(home: str, watch: std.sys.SignalWatcher, wait: || -> bool) -> Map<str, u64>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } {
+    let path = path_join(home, "model_sizes.json")
+    let old = try { std.json.decode<Map<str, u64>>(read_if_exists(path)?)? } catch { _ => Map.new() }
+    let age = if (try std.sys.Fs.stat(path)) is .Ok(s) { unix_now() - s.modified.ns / 1_000_000_000 } else { 86400 }
+    if age < 86400 && !old.is_empty() { return old }
+    let url = if test_port() > 0 { "http://127.0.0.1:${test_port()}/catalog.json" } else { CATALOG_URL }
+    let text = try { call_server(url, "", "${curl_lines(url, url, "")}compressed\n", 10, watch, wait)? } catch { _ => return old }
+    let new = read_catalog(text)
+    if new.is_empty() { return old }
+    let _ = try save(path, std.json.encode(new))
+    new
+}
+
+/// Whether only the server itself can say how much it takes: one nearby is set up by its owner.
+fn sizes_itself(base_url: str) -> bool needs { std.sys.Env } { is_near(base_url) && test_port() == 0 }
+
+/// The window of `model` at a server, or 0 when nobody knows.
+pub fn window_of(home: str, base_url: str, key: str, model: str, watch: std.sys.SignalWatcher, wait: || -> bool) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } {
+    let listed = try { ask_models(base_url, key, 10, watch, wait)? } catch { _ => [] }
+    for m in listed { if m.0 == model && m.1 > 0 { return m.1 } }
+    if sizes_itself(base_url) { 0 } else { size_in(catalog(home, watch, wait), model) ?? 0 }
+}
+
+/// Before the first message to a model whose window was never looked up: does that, once.
+fn Agent.size_far(mut a: Agent, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    let who = writer_id(a.cfg)
+    // Any other number was set by someone.
+    if a.sized == who || a.cfg.sized == who || a.cfg.context_tokens != USUAL_WINDOW || sizes_itself(a.cfg.base_url) { return }
+    a.sized = who.clone()
+    a.live.doing = "Looking up how much ${clean(a.cfg.model)} takes"
+    let (c, key, home) = (a.cfg.clone(), a.key.clone(), a.home.clone())
+    let size = window_of(home, c.base_url, key, c.model, watch) { if a.live.tick(watch) { a.stop = true }; a.stop }
+    a.live.wipe()
+    a.live.doing = ""
+    if a.stop { a.sized = ""; return }
+    if size > 0 { a.cfg.context_tokens = size }
+    let _ = try a.keep_size(who)
+}
+
+/// Saves it, unless the settings are about another model by now.
+fn Agent.keep_size(mut a: Agent, who: str) needs { std.sys.Fs } fails { Failed } {
+    let c = load_config(a.home)?
+    if !c.provider.is_empty() && c.provider != a.cfg.provider || c.model != a.cfg.model || c.context_tokens != USUAL_WINDOW { return }
+    c.context_tokens = a.cfg.context_tokens
+    c.sized = who.clone()
+    a.cfg.sized = who.clone()
+    save_config(a.home, c)?
+}

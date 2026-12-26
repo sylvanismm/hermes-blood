@@ -421,8 +421,15 @@ fn McpServer.answer(mut s: McpServer, v: std.json.Value) {
     try { s.child[0].write_all("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},$rest}\n")? } catch { std.sys.IoError { .. } => {} }
 }
 
-/// Runs a tool. `args` is a JSON object. `stop` is set when the user pressed Ctrl+C, or typed something that ends the wait.
+/// Runs a tool. `args` is a JSON object.
 pub fn McpServer.call(mut s: McpServer, home: str, tool: str, args: str, watch: std.sys.SignalWatcher, mut live: Live, mut stop: bool) -> str
+    needs { ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    tool_answer(s.ask(home, "tools/call", "\"name\":${std.json.encode(tool)},\"arguments\":$args", tool, watch, mut live, mut stop)?)?
+}
+
+/// Sends a request and waits for its response. `name` is the tool or resource it's about. `stop` is set when the user pressed
+/// Ctrl+C, or typed something that ends the wait.
+pub fn McpServer.ask(mut s: McpServer, home: str, method: str, members: str, name: str, watch: std.sys.SignalWatcher, mut live: Live, mut stop: bool) -> std.json.Value
     needs { ConsoleInput, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Failed } {
     for attempt in 0..2 {
         // The answer may have come in the meantime, which clears `stuck`.
@@ -432,7 +439,7 @@ pub fn McpServer.call(mut s: McpServer, home: str, tool: str, args: str, watch: 
         if s.state is .Failed { why } { fail Failed { msg: "the MCP server ${s.name} doesn't work: $why" } }
         if !(s.state is .Ready) { fail Failed { msg: "the MCP server ${s.name} isn't ready" } }
         let id = s.new_id()
-        s.send(id, "tools/call", "\"name\":${std.json.encode(tool)},\"arguments\":$args", tool)?
+        s.send(id, method, members, name)?
         let until = std.sys.Clock.now() + s.spec.timeout_s * 1_000_000_000
         while true {
             // Checked here too, for a server that never stops talking.
@@ -456,7 +463,7 @@ pub fn McpServer.call(mut s: McpServer, home: str, tool: str, args: str, watch: 
                     let own = if v.get_view("id") is .Some(n) { n.as_u64() is .Some(x) && x == id } else { false }
                     if !own && !(s.is_http() && v.get_view("error") is .Some(_)) { continue }
                     if s.is_http() { s.stop() }
-                    return tool_answer(v)?
+                    return v
                 }
                 .Line { .. } => {}
             }

@@ -3,8 +3,13 @@ namespace hermes
 
 const DIM: str = "\u{1b}[2m"
 const BOLD: str = "\u{1b}[1m"
+const STRIKE: str = "\u{1b}[9m"
 const ITALIC: str = "\u{1b}[3m"
 const RESET: str = "\u{1b}[0m"
+
+/// The colors of a skin of the user's own by their place, 0 where it has none, so the first skin's stands.
+@derive(Copy)
+pub struct Own { pub hues: [u64; 23] }
 
 @derive(Copy)
 pub struct Ui {
@@ -14,6 +19,7 @@ pub struct Ui {
     pub skin: u64 = 0
     /// A color of the user's own in place of the skin's accent, as 0xRRGGBB. 0 is none.
     pub accent: u64 = 0
+    pub own: Option<Own> = .None
     /// The terminal has a light background, so the skins' pale colors are swapped for darker ones.
     pub light: bool = false
 }
@@ -36,7 +42,51 @@ pub fn find_skin(name: str) -> Option<(u64, u64)> {
     } else { .None }
 }
 
-pub fn skinned(ui: Ui, name: str) -> Ui { let u = ui; let (skin, accent) = find_skin(name) ?? (0u64, 0u64); u.skin = skin; u.accent = accent; u }
+pub fn skinned(ui: Ui, name: str) -> Ui { let u = ui; let (skin, accent) = find_skin(name) ?? (0u64, 0u64); u.skin = skin; u.accent = accent; u.own = .None; u }
+
+/// The same, where the name can also be that of a file in the folder `skins`.
+pub fn skin_from(ui: Ui, home: str, name: str) -> Ui needs { std.sys.Fs } {
+    let u = skinned(ui, name)
+    if find_skin(name) is .None { u.own = own_skin(home, name) }
+    u
+}
+
+/// What the original calls these colors, in the order of the skins' tables.
+const HUE_KEYS: [str; 23] = ["banner_border", "banner_title", "banner_accent", "banner_dim", "banner_text", "ui_accent", "ui_label", "ui_ok", "ui_error", "ui_warn", "prompt", "input_rule", "status_bar_text", "status_bar_strong", "status_bar_dim",
+    "status_bar_good", "status_bar_warn", "status_bar_bad", "status_bar_critical", "session_label", "session_border", "completion_menu_bg", "completion_menu_current_bg"]
+
+fn skins_dir(home: str) -> str { path_join(home, "skins") }
+
+/// Names of the user's own skins.
+pub fn own_skins(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = [e.name[0..e.name.len() - 5].clone() for e in std.sys.Fs.list(skins_dir(home)) ?? [] if e.name.ends_with(".yaml") && e.name.len() > 5]
+    out.sort()
+    out
+}
+
+/// A skin of the user's own: a line `banner_title: "#F2F2F2"` for each color, as the original's skins have them.
+pub fn own_skin(home: str, name: str) -> Option<Own> needs { std.sys.Fs } {
+    if !valid_skill_name(name) { return .None }
+    let text = read_if_exists(path_join(skins_dir(home), "$name.yaml")) ?? ""
+    read_skin(text)
+}
+
+pub fn read_skin(text: str) -> Option<Own> {
+    let out = Own { hues: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let any = false
+    for l in text.lines() {
+        let p = std.text.splitn(l.trim(), ":", 2)
+        if p.len() < 2 { continue }
+        let at = HUE_KEYS.find_index({ k => k == p[0].trim() }) ?? continue
+        let v = p[1].trim().trim_matches("\"'")
+        if v.len() < 7 || !v.starts_with("#") { continue }
+        let b = std.enc.hex_decode_vec(v[1..7].clone()) ?? continue
+        // 0 means none, and nobody sees the difference to this black.
+        out.hues[at] = std.num.max(b[0].to_u64() << 16 | b[1].to_u64() << 8 | b[2].to_u64(), 1)
+        any = true
+    }
+    if any { .Some(out) } else { .None }
+}
 
 /// A color of the skin, such as ACCENT, as 0xRRGGBB.
 pub fn Ui.hue(u: Ui, which: u64) -> u64 { let c = u.own_hue(which); if u.light { darker(c) } else { c } }
@@ -44,8 +94,11 @@ pub fn Ui.hue(u: Ui, which: u64) -> u64 { let c = u.own_hue(which); if u.light {
 /// The same for text on a background of its own, which is dark in any terminal.
 fn Ui.own_hue(u: Ui, which: u64) -> u64 {
     if u.accent != 0 && (which == ACCENT || which == BANNER_ACCENT || which == BANNER_TITLE || which == BAR_STRONG) { return u.accent }
+    if u.own is .Some(o) && o.hues[which] != 0 { return o.hues[which] }
     SKIN_COLORS[u.skin * SKIN_HUES + which]
 }
+
+fn color_name(rgb: u64) -> str { let b = std.bytes.Bytes.new(); b.push_hex(rgb, 6, .Lower); b.into_str_lossy() }
 
 /// What starts a color on screen, for the text (38) or behind it (48).
 fn color_code(rgb: u64, layer: u64) -> str { "\u{1b}[$layer;2;${rgb >> 16};${rgb >> 8 & 255};${rgb & 255}m" }
@@ -56,6 +109,8 @@ pub fn Ui.strong(u: Ui, which: u64, s: str) -> str { u.paint("$BOLD${color_code(
 pub fn Ui.bold(u: Ui, s: str) -> str { u.paint(BOLD, s) }
 /// The sign before what is typed.
 const CARET: str = "❯"
+/// Beside what the user has sent, so it doesn't look like a line to type in.
+const SAID: str = "▌"
 
 /// The skin's accent, its text color, and quiet text.
 pub fn Ui.red(u: Ui, s: str) -> str { u.ink(ACCENT, s) }
@@ -127,7 +182,7 @@ fn is_hidden_char(c: u32) -> bool {
 }
 
 /// Text from a model, a file or a program, made safe to print.
-pub fn clean(s: str) -> str { without_hidden(s, "") }
+pub fn clean(s: str) -> str { without_hidden(without_codes(s), "") }
 
 /// The same for something the user has to judge: what was taken out leaves a mark.
 pub fn reveal(s: str) -> str { without_hidden(s, "\u{fffd}") }

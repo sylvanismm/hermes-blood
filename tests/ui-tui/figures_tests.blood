@@ -1,0 +1,62 @@
+namespace hermes
+
+test "the status line counts what the answers were like" {
+    let s = Stats {}
+    let r = Reply.new()
+    r.tokens = 1100
+    r.out = 100
+    r.cached = 500
+    s.count(r, 1_000_000_000, 2_000_000_000, 4_000_000_000)
+    assert s.fresh == 50 && s.speed == 500 && s.read == 1000 && s.wrote == 100 && s.waited == 1_000_000_000
+    let l = Live { ui: Ui { color: true, width: 200 }, on: true, stats: s, facts: Facts { model: "m", most: 100, effort: "high", fields: ["speed", "-cache"] } }
+    let row = bare(l.status(180))
+    assert row.contains("m high") && row.contains("50.0 tok/s") && !row.contains("cached")
+    assert bar_shows([], "cache") && !bar_shows([], "speed") && !bar_shows(["-since"], "since")
+}
+
+test "lines are set aside and come back, pastes and pictures with them" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true }, on: true, home: "E:\\no\\such" }
+        let ctrl_s = Key { vk: 83, char: 19, ctrl: true }
+        l.set("look ")
+        l.add_picture("C:\\a\\b.png")
+        assert l.text == "look [Image\u{a0}#1] " && l.whole() == "look [image: C:\\a\\b.png] " && named_pictures(l.whole()) == "look [b.png] "
+        let _ = l.press(ctrl_s, false)
+        assert l.text.is_empty() && l.stash.len() == 1
+        let _ = l.press(ctrl_s, false)
+        assert l.whole() == "look [image: C:\\a\\b.png] " && l.stash.is_empty()
+        // The sign goes in one piece.
+        let _ = l.press(Key { vk: 8, char: 8 }, false)
+        let _ = l.press(Key { vk: 8, char: 8 }, false)
+        assert l.text == "look "
+        let many = std.text.join(["row" for _ in 0..9], "\n")
+        l.put(many)
+        l.fold_paste(5)
+        assert !l.text.contains("row")
+        let _ = l.press(Key { vk: 80, char: 'p', alt: true }, false)
+        assert l.text == "look $many"
+        let _ = l.press(Key { vk: 90, char: 26, ctrl: true }, false)
+        assert !l.text.contains("row") && l.whole() == "look $many"
+        let _ = l.press(ctrl_s, false)
+        l.set("other")
+        let _ = l.press(ctrl_s, false)
+        assert l.press(ctrl_s, false) is .Stash
+        l.set("e\u{301}")
+        assert l.left() == 0
+    }
+}
+
+test "the menu knows files by a part of their name, and the words of a command" {
+    assert fits_path("src/main.rs", "main.rs") > fits_path("src/main.rs", "main") && fits_path("a/main/x.rs", "main") > fits_path("m/a/i/n.rs", "main") && fits_path("abc", "cb") == 0
+    assert command_words("[list | add <name> | <x> | clear]") == ["list", "add ", "clear"] && command_words("[N]").is_empty() && command_words("[on|off]") == ["on", "off"]
+    assert named_skills("do this with /pdf, and /a/b or /pdf") == ["pdf"] && named_skills("/pdf x /doc").is_empty()
+    assert inner_commands("it's {!git status} and {! dir } {!} {!x") == ["git status", "dir"]
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("C:\\w\\src")?
+        save("C:\\w\\src\\main.rs", "x")?
+        let l = Live { ui: Ui { color: true }, on: true, cwd: "C:\\w", home: "E:\\no\\such", more: [("pdf", "reads them")] }
+        assert l.menu_words("see @mai")[0].0 == "see @file:src/main.rs"
+        assert l.menu_words("use /pd") == [("use /pdf", "/pdf", "reads them")] && l.menu_words("/pd").is_empty()
+        assert l.menu_words("in ./s") == [("in ./src/", "./src/", "dir")]
+    }
+}

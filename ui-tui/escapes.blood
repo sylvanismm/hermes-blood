@@ -1,0 +1,109 @@
+/// The codes inside a row of text: its colors, and the addresses behind its links.
+namespace hermes
+
+/// Ends a link.
+const LINK_END: str = "\u{1b}]8;;\u{7}"
+
+/// Follows the codes: 0 is text, all else inside of one. What begins a code leaves 0, and its last character gives 0 again.
+fn code_step(at: u32, c: u32) -> u32 {
+    match at {
+        0 => if c == 27 { 1 } else { 0 }
+        // A color or a move, an address or a title, a set of characters, or a single letter.
+        1 => if c == '[' { 2 } else if c == ']' { 3 } else if c == '(' || c == ')' { 5 } else { 0 }
+        2 => if c >= '@' && c <= '~' { 0 } else { 2 }
+        3 => if c == 7 { 0 } else if c == 27 { 4 } else { 3 }
+        4 => if c == '\\' { 0 } else { 3 }
+        _ => 0
+    }
+}
+
+/// Columns `s` takes, without its codes.
+pub fn seen_width(s: str) -> u64 {
+    let (n, at) = (0u64, 0u32)
+    for c in s.chars() { let now = code_step(at, c); if at == 0 && now == 0 { n += std.text.char_width(c) }; at = now }
+    n
+}
+
+/// Without its codes.
+fn bare(s: str) -> str {
+    if !s.contains("\u{1b}") { return s.clone() }
+    let out = std.text.Builder.new()
+    let at: u32 = 0
+    for c in s.chars() { let now = code_step(at, c); if at == 0 && now == 0 { let _ = out.push_scalar(c) }; at = now }
+    out.finish()
+}
+
+/// The same for text from outside: a code that doesn't end in its line stays, so it can't hide what follows.
+fn without_codes(s: str) -> str {
+    if !s.contains("\u{1b}") { return s.clone() }
+    let out = std.text.Builder.new()
+    let (code, at) = ("", 0u32)
+    for c in s.chars() {
+        let now = code_step(at, c)
+        if at == 0 && now == 0 { let _ = out.push_scalar(c); continue }
+        let _ = code.push_scalar(c)
+        if c == '\n' { out.push_str(code); now = 0 }
+        if now == 0 { code = "" }
+        at = now
+    }
+    out.push_str(code)
+    out.finish()
+}
+
+/// Only the colors and links of `s`: what moves the cursor has no place in the chat.
+fn only_colors(s: str) -> str {
+    let out = std.text.Builder.new()
+    let (code, at) = ("", 0u32)
+    for c in s.chars() {
+        let now = code_step(at, c)
+        if at == 0 && now == 0 { if c >= 32 || c == '\n' { let _ = out.push_scalar(c) } else if c == '\t' { out.push_str("    ") }; continue }
+        let _ = code.push_scalar(c)
+        if now == 0 { if code.starts_with("\u{1b}[") && c == 'm' || code.starts_with("\u{1b}]8;") { out.push_str(code) }; code = "" }
+        at = now
+    }
+    out.finish()
+}
+
+/// Cuts a row to `width` columns.
+fn cut_row(s: str, width: u64) -> str {
+    if seen_width(s) <= width { return s.clone() }
+    let out: str = ""
+    let (used, at) = (0u64, 0u32)
+    for c in s.chars() {
+        let now = code_step(at, c)
+        if at == 0 && now == 0 {
+            let w = std.text.char_width(c)
+            if used + w >= width { out.push("${if out.contains("\u{1b}]8;") { LINK_END } else { "" }}$RESET…"); break }
+            used += w
+        }
+        at = now
+        let _ = out.push_scalar(c)
+    }
+    out
+}
+
+/// Breaks a row that still is too wide, wherever that is. Its color and its link go on in the next one.
+pub fn fold_row(s: str, width: u64) -> Vec<str> {
+    if seen_width(s) <= width { return [s.clone()] }
+    let out: Vec<str> = []
+    let row = std.text.Builder.new()
+    let (used, code, on, link, at) = (0u64, "", "", "", 0u32)
+    for c in s.chars() {
+        let now = code_step(at, c)
+        if at != 0 || now != 0 {
+            let _ = code.push_scalar(c)
+            at = now
+            if now != 0 { continue }
+            row.push_str(code)
+            if code.starts_with("\u{1b}]") { link = if code == LINK_END { "" } else { code.clone() } } else { on = if code == RESET { "" } else { "$on$code" } }
+            code = ""
+            continue
+        }
+        let w = std.text.char_width(c)
+        if used + w > width { out.push("${row.finish()}${if link.is_empty() { "" } else { LINK_END }}$RESET"); row = std.text.Builder.new(); row.push_str("$link$on"); used = 0 }
+        let _ = row.push_scalar(c)
+        used += w
+    }
+    out.push(row.finish())
+    out
+}

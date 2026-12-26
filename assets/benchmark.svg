@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" role="img" aria-labelledby="t d"><title id="t">Original Hermes and Hermes Blood, side by side</title>
+<desc id="d">First answer of the day: original 10.5 s, Hermes Blood 0.13 s; Every answer after it: original 1.50 s, Hermes Blood 0.13 s; Most memory in use: original 440 MB, Hermes Blood 8 MB; Sent to the model for “hi”: original 44 kB, Hermes Blood 20 kB. Shorter bars are better.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#17171a"/><stop offset="1" stop-color="#08080a"/></linearGradient><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8a8a93"/><stop offset="1" stop-color="#5b5b63"/></linearGradient><linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f0696d"/><stop offset="1" stop-color="#c2363b"/></linearGradient><style>text{font-family:"Segoe UI",system-ui,-apple-system,Helvetica,Arial,sans-serif}</style></defs>
+<rect width="1200" height="520" rx="24" fill="url(#bg)"/>
+<path d="M60 56l12-6h14l-12 6z" fill="#b9b9c2"/><rect x="60" y="56" width="14" height="12" fill="url(#g)"/><path d="M74 56l12-6v12l-12 6z" fill="#45454c"/><text x="98" y="68" font-size="19" fill="#b9b9c2">Original Hermes</text>
+<path d="M280 56l12-6h14l-12 6z" fill="#f8a5a8"/><rect x="280" y="56" width="14" height="12" fill="url(#r)"/><path d="M294 56l12-6v12l-12 6z" fill="#7d2226"/><text x="318" y="68" font-size="19" font-weight="600" fill="#f3f3f5">Hermes Blood</text>
+<text x="1140" y="68" text-anchor="end" font-size="17" fill="#8f8f99">shorter is better</text>
+<text x="60" y="150" font-size="21" fill="#e4e4e8">First answer of the day</text>
+<path d="M400 112l12-7h560l-12 7z" fill="#b9b9c2"/><rect x="400" y="112" width="560" height="24" fill="url(#g)"/><path d="M960 112l12-7v24l-12 7z" fill="#45454c"/><text x="988" y="131" font-size="20" fill="#b9b9c2">10.5 s</text>
+<path d="M400 150l12-7h7l-12 7z" fill="#f8a5a8"/><rect x="400" y="150" width="7" height="24" fill="url(#r)"/><path d="M407 150l12-7v24l-12 7z" fill="#7d2226"/><text x="435" y="169" font-size="20" font-weight="700" fill="#f3f3f5">0.13 s</text>
+<text x="60" y="250" font-size="21" fill="#e4e4e8">Every answer after it</text>
+<path d="M400 212l12-7h560l-12 7z" fill="#b9b9c2"/><rect x="400" y="212" width="560" height="24" fill="url(#g)"/><path d="M960 212l12-7v24l-12 7z" fill="#45454c"/><text x="988" y="231" font-size="20" fill="#b9b9c2">1.50 s</text>
+<path d="M400 250l12-7h49l-12 7z" fill="#f8a5a8"/><rect x="400" y="250" width="49" height="24" fill="url(#r)"/><path d="M449 250l12-7v24l-12 7z" fill="#7d2226"/><text x="477" y="269" font-size="20" font-weight="700" fill="#f3f3f5">0.13 s</text>
+<text x="60" y="350" font-size="21" fill="#e4e4e8">Most memory in use</text>
+<path d="M400 312l12-7h560l-12 7z" fill="#b9b9c2"/><rect x="400" y="312" width="560" height="24" fill="url(#g)"/><path d="M960 312l12-7v24l-12 7z" fill="#45454c"/><text x="988" y="331" font-size="20" fill="#b9b9c2">440 MB</text>
+<path d="M400 350l12-7h10l-12 7z" fill="#f8a5a8"/><rect x="400" y="350" width="10" height="24" fill="url(#r)"/><path d="M410 350l12-7v24l-12 7z" fill="#7d2226"/><text x="438" y="369" font-size="20" font-weight="700" fill="#f3f3f5">8 MB</text>
+<text x="60" y="450" font-size="21" fill="#e4e4e8">Sent to the model for “hi”</text>
+<path d="M400 412l12-7h560l-12 7z" fill="#b9b9c2"/><rect x="400" y="412" width="560" height="24" fill="url(#g)"/><path d="M960 412l12-7v24l-12 7z" fill="#45454c"/><text x="988" y="431" font-size="20" fill="#b9b9c2">44 kB</text>
+<path d="M400 450l12-7h252l-12 7z" fill="#f8a5a8"/><rect x="400" y="450" width="252" height="24" fill="url(#r)"/><path d="M652 450l12-7v24l-12 7z" fill="#7d2226"/><text x="680" y="469" font-size="20" font-weight="700" fill="#f3f3f5">20 kB</text>
+</svg>

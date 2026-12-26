@@ -1,0 +1,93 @@
+/// Lists to pick from: the skills, the plugins, and the chats at work beside this one.
+namespace hermes
+
+/// A chat that works beside this one, or was left for one that did.
+pub struct Beside {
+    /// The job that runs it. Empty for one that was left.
+    job: str = ""
+    id: str
+    what: str
+    /// When it ended, or 0.
+    at: i64 = 0
+    ok: bool = true
+}
+
+const ADDS_MORE: str = "Can be added"
+
+/// /skills at the keyboard: what is installed and what comes with hermes-blood, by its kind.
+pub fn Agent.browse_skills(mut a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Random } fails { Failed } {
+    let at: u64 = 0
+    while true {
+        let have = find_skills(a.home)
+        have.sort_by({ x, y => "${x.category} ${x.name}".cmp("${y.category} ${y.name}") })
+        let more: Vec<Skill> = []
+        for from in ["skills", "optional-skills"] { for s in shipped_skills(from) { if skill_dir(a.home, s.name).is_empty() { more.push(s.clone()) } } }
+        more.sort_by({ x, y => "${x.category} ${x.name}".cmp("${y.category} ${y.name}") })
+        let list = [Choice { text: s.name.clone(), note: one_line(s.description, 100), head: if s.category.is_empty() { "Your own" } else { capital(s.category) } } for s in have]
+        for s in more { list.push(Choice { text: s.name.clone(), note: one_line(s.description, 100), head: "$ADDS_MORE  ${s.category}" }) }
+        if list.is_empty() { a.ui.tell("${a.ui.dim("no skills yet")}\n"); return }
+        let .Some(n) = a.live.choose("Skills", list, std.num.min(at, list.len() - 1), "", watch) else { return }
+        at = n
+        if n >= have.len() { skills_command(a.ui, a.home, a.cwd, ["install", more[n - have.len()].name.clone()], watch)?; continue }
+        let s = have[n].clone()
+        match a.live.choose(clean(s.name), [Choice { text: "Use it", note: "/${s.name} and what you want" }, Choice { text: "Read it", note: one_line(s.dir, 100) }, Choice { text: "Put it away", note: "/curator restore ${s.name} brings it back" }], 0, "", watch) {
+            .Some(0) => { a.live.set("/${s.name} "); return }
+            .Some(1) => { a.ui.tell("${clean(view_skill(a.home, s.name, "")?)}\n"); return }
+            .Some(_) => { archive_skill(a.home, s.name)?; a.ui.tell("${a.ui.dim(clean("put away ${s.name}. Back with: /curator restore ${s.name}"))}\n") }
+            .None => {}
+        }
+    }
+}
+
+/// /plugins at the keyboard: Enter turns one on or off.
+pub fn Agent.browse_plugins(mut a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Random } fails { Failed } {
+    let at: u64 = 0
+    while true {
+        let names = [e.name.clone() for e in std.sys.Fs.list(plugins_dir(a.home)) ?? [] if e.kind is .Dir]
+        let list: Vec<Choice> = []
+        for name in names {
+            let on = !(std.sys.Fs.exists(path_join(plugin_dir(a.home, name), ".off")) ?? false)
+            let what = match try read_plugin(plugin_dir(a.home, name), name) { .Ok(p) => "${some(p.tools.len(), "tool")}, ${some(p.hooks.keys().len(), "hook")}  ${p.description}", .Err(x) => "can't be used: ${x.msg}" }
+            list.push(Choice { text: "${if on { "●" } else { "○" }} $name", note: one_line("${if on { "on " } else { "off" }}  $what", 160) })
+        }
+        list.push(Choice { text: "+ Add a plugin", note: "a folder, or OWNER/REPO/FOLDER on GitHub" })
+        let .Some(n) = a.live.choose("Plugins", list, std.num.min(at, list.len() - 1), "", watch) else { return }
+        at = n
+        if n == names.len() { a.live.set("/plugins install "); return }
+        plugins_command(a.ui, a.home, a.cwd, [if list[n].text.starts_with("●") { "disable" } else { "enable" }, names[n].clone()], watch)?
+        a.reload_settings()?
+    }
+}
+
+/// Whether the chat `id` is still being written by an agent beside this one.
+fn Agent.is_beside(a: Agent, id: str) -> bool { a.chats.any({ c => c.id == id && !c.job.is_empty() && a.tasks.any({ t => t.0 == c.job }) }) }
+
+/// Ctrl+X: this chat, those beside it, and a new one.
+pub fn Agent.browse_chats(mut a: Agent, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let now = unix_now()
+    a.watch_crew()
+    let list: Vec<Choice> = [Choice { text: "+ New chat beside this one", note: "/bg and what it's to do" }]
+    list.push(Choice { text: if a.msgs.is_empty() { "This chat" } else { title_of(a.home, a.id, a.msgs) }, note: if a.live.busy { "this one, working" } else { "this one" } })
+    // The newest first.
+    let all = [a.chats[a.chats.len() - 1 - i].clone() for i in 0..a.chats.len()]
+    for c in all {
+        let asks = a.tasks.any({ t => t.0 == c.job && a.jobs.ask_of(t.0, t.1) is .Some(_) })
+        let ended = a.live.crew.any({ m => m.id == c.job && (m.mark == "✓" || m.mark == "✗") })
+        list.push(Choice { text: c.what.clone(), note: if asks { "waits for your yes" } else if a.is_beside(c.id) && !ended { "working" } else if c.at == 0 { "done" } else { "${if c.ok { "done" } else { "failed" }}  ${ago(now - c.at)}" } })
+    }
+    let .Some(n) = a.live.choose("Chats at work", list, std.num.min(2, list.len() - 1), "", watch) else { return }
+    if n == 0 { a.live.set("/bg "); return }
+    if n == 1 { return }
+    let c = all[n - 2].clone()
+    if a.is_beside(c.id) {
+        a.watch_crew()
+        if a.live.crew.find_index({ m => m.id == c.job }) is .Some(i) { a.live.crew_at = i + 1; a.live.crew_open = true }
+        return
+    }
+    if !(std.sys.Fs.exists(session_path(a.home, c.id)) ?? false) { a.ui.tell("${a.ui.dim("that chat ended before it had anything to keep")}\n"); return }
+    if a.live.busy { let _ = a.live.later.insert(0, "/resume ${c.id}") ?? (); a.ui.tell("${a.ui.dim("it opens once this reply is over")}\n"); return }
+    a.chats = [x.clone() for x in a.chats if x.id != c.id && x.id != a.id]
+    if !a.msgs.is_empty() { a.chats.push(Beside { id: a.id.clone(), what: title_of(a.home, a.id, a.msgs), at: now }) }
+    a.resume(c.id)?
+}

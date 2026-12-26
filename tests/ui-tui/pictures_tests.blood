@@ -1,0 +1,7 @@
+namespace hermes
+
+test "a picture becomes rows of half blocks, and what makes no sense none" {
+    let rows = picture_rows("2 2\r\nff0000......0000ff00ff00\r\n")
+    assert rows.len() == 1 && rows[0].contains("▀") && rows[0].contains("▄") && rows[0].contains("255;0;0")
+    for bad in ["", "2 2\nff0000", "900 2\nff", "x"] { assert picture_rows(bad).is_empty() }
+}

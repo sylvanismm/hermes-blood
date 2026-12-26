@@ -67,7 +67,8 @@ for step in sys.argv[cut + 1:]:
     elif op == "ctrlc": send("\x03")
     elif op == "close": threading.Thread(target=k.ClosePseudoConsole, args=(pc,), daemon=True).start(); time.sleep(2)
     elif op == "key": send(arg)
-    elif op == "type": send(arg + "\r"); time.sleep(0.4)
+    # So many keys at once are a paste, and that never sends itself: Enter comes by itself, as from a person.
+    elif op == "type": send(arg); time.sleep(0.2 if len(arg) > 50 else 0); send("\r"); time.sleep(0.4)
 code = W.DWORD(); k.WaitForSingleObject(pi.proc, 300); k.GetExitCodeProcess(pi.proc, C.byref(code))
 running = code.value == 259
 if running: k.TerminateProcess(pi.proc, 1)

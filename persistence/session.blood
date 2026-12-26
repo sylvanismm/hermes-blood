@@ -106,6 +106,14 @@ pub fn goal_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id
 
 pub fn load_goal(home: str, id: str) -> Goal needs { std.sys.Fs } { std.json.decode<Goal>(read_if_exists(goal_path(home, id)) ?? "") ?? Goal {} }
 
+/// Where a session worked and with which model, so going on with it finds both again.
+@derive(std.Json)
+pub struct Stand { pub cwd: str = "", pub provider: str = "", pub model: str = "", pub context_tokens: u64 = 0 }
+
+pub fn stand_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.stand") }
+
+pub fn load_stand(home: str, id: str) -> Stand needs { std.sys.Fs } { std.json.decode<Stand>(read_if_exists(stand_path(home, id)) ?? "") ?? Stand {} }
+
 fn title_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.title") }
 
 pub fn has_title(home: str, id: str) -> bool needs { std.sys.Fs } { !(read_if_exists(title_path(home, id)) ?? "x").trim().is_empty() }

@@ -39,8 +39,9 @@ pub fn list_edits(edits: Vec<FileEdit>) -> str {
     out
 }
 
-/// Takes back the newest `n` edits. A file that changed since is left alone, with its older edits.
-pub fn undo_edits(mut edits: Vec<FileEdit>, n: u64) -> str needs { std.sys.Fs } {
+/// Takes back the newest `n` edits, or those among them of the file `only`. A file that changed since is left alone, with its
+/// older edits, unless `force` says otherwise.
+pub fn undo_edits(mut edits: Vec<FileEdit>, n: u64, only: str, force: bool) -> str needs { std.sys.Fs } {
     let out: str = ""
     let skip: Vec<str> = []
     let from = edits.len() - std.num.min(n, edits.len())
@@ -48,10 +49,10 @@ pub fn undo_edits(mut edits: Vec<FileEdit>, n: u64) -> str needs { std.sys.Fs } 
     while i > from {
         i -= 1
         let path = edits[i].path.clone()
-        if skip.contains(path) { continue }
+        if skip.contains(path) || !only.is_empty() && !same_path(path, only) { continue }
         let why = try {
-            let same = false
-            if bytes_now(path)? is .Some(b) { same = std.text.from_utf8_lossy(b) == edits[i].after }
+            let same = force
+            if !force && bytes_now(path)? is .Some(b) { same = std.text.from_utf8_lossy(b) == edits[i].after }
             if !same { "it has changed since" } else {
                 match edits[i].before {
                     .Some(b) => std.sys.Fs.write_atomic(path, b)?
@@ -74,14 +75,51 @@ pub fn undo_edits(mut edits: Vec<FileEdit>, n: u64) -> str needs { std.sys.Fs } 
     out
 }
 
+/// Every file among the newest `n` edits: how it was before the first of them, and how it is now. With `only`, just those.
+pub fn Agent.edited_files(a: Agent, n: u64, only: Vec<str>) -> Vec<(str, str, Vec<(u32, str)>)> needs { std.sys.Fs } {
+    let names = [std.text.ascii_lower_str(a.whole_path(p)) for p in only]
+    let out: Vec<(str, str, Vec<(u32, str)>)> = []
+    let seen: Vec<str> = []
+    for i in a.edits.len() - std.num.min(n, a.edits.len())..a.edits.len() {
+        let e = a.edits[i]
+        if seen.contains(e.path) || !names.is_empty() && !names.contains(std.text.ascii_lower_str(e.path)) { continue }
+        seen.push(e.path.clone())
+        let before = if e.before is .Some(b) { std.text.from_utf8_lossy(std.bytes.Bytes.from_vec(b.clone())) } else { "" }
+        let now = try { bytes_now(e.path)? } catch { _ => .None }
+        let text = if now is .Some(b) { std.text.from_utf8_lossy(std.bytes.Bytes.from_vec(b.clone())) } else { "" }
+        let lines = diff_lines(before, text)
+        if !lines.is_empty() { out.push((path_in(a.cwd, e.path), if now is .None { "deleted" } else if e.before is .None { "new" } else { "" }, lines)) }
+    }
+    out
+}
+
+fn Agent.whole_path(a: Agent, p: str) -> str { path_clean(path_join(a.cwd, p.replace("/", "\\"))) }
+
+/// `/rollback [diff] N [FILE | --all]`
 pub fn Agent.rollback(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
     if a.edits.is_empty() { a.ui.tell("${a.ui.dim("no file edits to undo")}\n"); return }
-    if rest.is_empty() {
-        a.ui.tell("${clean(list_edits(a.edits))}${a.ui.dim("/rollback N undoes the newest N edits")}\n")
+    let w = shell_words(rest)
+    if w.is_empty() {
+        a.ui.tell("${clean(list_edits(a.edits))}${a.ui.dim("/rollback N undoes the newest N edits, /rollback N FILE only those of a file, /rollback diff N shows what they changed. --all also puts back files that changed since")}\n")
         return
     }
-    let n = std.text.parse_u64(rest) ?? 0
-    if n == 0 { fail Failed { msg: "use /rollback N, with a number from the list" } }
-    a.ui.tell(clean(undo_edits(mut a.edits, n)))
+    let force = w.any({ s => s == "--all" || s == "--force" })
+    let left = [s.clone() for s in w if s != "--all" && s != "--force"]
+    let looks = !left.is_empty() && left[0] == "diff"
+    if looks { let _ = left.try_remove(0) }
+    let n = if left.is_empty() { 0 } else { std.text.parse_u64(left[0]) ?? 0 }
+    if n == 0 || left.len() > 2 { fail Failed { msg: "use /rollback N, /rollback N FILE, /rollback N --all or /rollback diff N, with a number from the list" } }
+    let only: Vec<str> = if left.len() == 2 { [left[1].clone()] } else { [] }
+    if looks {
+        let files = a.edited_files(n, only)
+        if files.is_empty() { a.ui.tell("${a.ui.dim("the files are as they were before those edits")}\n") } else { a.show_files("what changed since before edit $n", files, false) }
+        return
+    }
+    let path = if only.is_empty() { "" } else { a.whole_path(only[0]) }
+    let from = a.edits.len() - std.num.min(n, a.edits.len())
+    if !path.is_empty() && ![a.edits[i].path.clone() for i in from..a.edits.len()].any({ p => same_path(p, path) }) { fail Failed { msg: "none of the newest $n edits changed ${only[0]}" } }
+    a.ui.tell(clean(undo_edits(mut a.edits, n, path, force)))
     keep_edits(a.home, a.id, a.edits)
 }
+
+fn same_path(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }

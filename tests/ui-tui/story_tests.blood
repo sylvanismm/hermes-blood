@@ -1,0 +1,27 @@
+namespace hermes
+
+fn told(lines: Vec<str>) -> Story {
+    let s = Story {}
+    for l in lines { s.hear(l, ":ab:") }
+    s
+}
+
+test "a subagent's thinking, tools, changes and tokens are in its log" {
+    let s = told([":ab:~t", ":ab:~tfirst I look", ":ab:~Tthought for 3s", "Looking.", "", "Now.", "• read_file a.txt", ":ab:~dread_file 240 0 ", "• patch a.txt", "✗ no such text", ":ab:~dpatch 10 1 no such text",
+        "• patch a.txt", "  - two", ":ab:~dpatch 10 0 ", ":ab:~fa.txt", ":ab:~@@ -1,2 +1,2 @@".replace("~@@", "~@@@"), ":ab:~ one", ":ab:~-two", ":ab:~+three", ":ab:~u12400 200000 850 1 1", "• terminal make", "  exit code 0, 3 lines", ":ab:?{}", ":ab:"])
+    assert s.spent.used == 12400 && s.spent.words("4s") == ["4s", "12.4K tokens", "+1 -1"] && s.doing == "$$ make"
+    let rows = story_rows(Ui { color: false }, s.log, 60)
+    let page = std.text.join([r.trim_end() for r in rows], "\n")
+    assert page.starts_with("    first I look\n    thought for 3s\n\n    Looking.\n\n    Now.\n\n  • Read a.txt  0.2s\n  ✗ Patch a.txt  no such text\n  • Patch a.txt\n      │ a.txt\n")
+    assert page.contains("1  one\n") && page.contains("2 -two\n") && page.contains("2 +three\n") && page.ends_with("  • $$ make\n      exit code 0, 3 lines")
+    // A file gets only what was printed.
+    let kept = std.text.join(s.printed(), "\n")
+    assert kept.contains("• read_file a.txt") && kept.contains("  - two") && kept.contains("  exit code 0, 3 lines") && !kept.contains("first I look") && !kept.contains("three")
+}
+
+test "a subagent that thinks says so, and what a program prints can't pass for it" {
+    assert told([":ab:~t"]).doing == "Thinking"
+    let s = told([":cd:~u9 9 9 9 9", ":ab:~u1 2"])
+    assert s.spent.used == 0 && s.log.len() == 1 && s.log[0].text == ":cd:~u9 9 9 9 9"
+    assert told([":ab:~dread_file 5 1 not there"]).log[0].why == "not there"
+}

@@ -1,0 +1,99 @@
+/// The figures of the status line: how hard the model thinks, how fast it answers, what came from the cache.
+namespace hermes
+
+/// Each one's name, whether it shows from the start, and what it is. /statusbar NAME on|off changes that.
+const BAR_FIELDS: [(str, bool, str); 7] = [
+    ("effort", true, "how hard the model thinks, and faster service"), ("cache", true, "how much of the last request came from the cache"), ("since", true, "how long ago the last answer ended"),
+    ("speed", false, "tokens per second of the last answer"), ("wait", false, "the usual time until the first word"), ("tokens", false, "tokens read and written so far"), ("time", false, "how long hermes-blood has been open")
+]
+
+/// What the answers of this chat were like. Times in ns.
+pub struct Stats {
+    pub asked: u64 = 0
+    pub read: u64 = 0
+    pub cached: u64 = 0
+    pub wrote: u64 = 0
+    pub waited: u64 = 0
+    /// Of the last one: what came from the cache in percent, tenths of tokens per second, and when it ended.
+    pub fresh: u64 = 0
+    pub speed: u64 = 0
+    pub ended: u64 = 0
+}
+
+/// An answer is there. It was asked for at `began`, and its first word came at `first`.
+pub fn Stats.count(mut s: Stats, r: Reply, began: u64, first: u64, now: u64) {
+    let wrote = if r.out > 0 { r.out } else { (r.content.len() + r.reasoning.len()) / 4 }
+    s.asked += 1
+    s.read += r.tokens - std.num.min(r.tokens, r.out)
+    s.cached += r.cached
+    s.wrote += wrote
+    s.waited += std.num.max(first, began) - began
+    s.fresh = std.num.min(r.cached * 100 / std.num.max(r.tokens - std.num.min(r.tokens, r.out), 1), 100)
+    // An answer that came in one piece says nothing about the speed.
+    s.speed = if first > 0 && now > first + 200_000_000 { wrote * 10_000_000_000 / (now - first) } else { 0 }
+    s.ended = now
+}
+
+/// Whether a field shows: `list` has the ones turned on, and with a minus those turned off.
+pub fn bar_shows(list: Vec<str>, name: str) -> bool { list.contains(name) || !list.contains("-$name") && BAR_FIELDS.any({ f => f.0 == name && f.1 }) }
+
+fn tenths(n: u64) -> str { if n >= 1000 { "${n / 10}" } else { "${n / 10}.${n % 10}" } }
+
+/// The figures that are asked for and known, the most useful first.
+fn Live.figures(l: Live, now: u64) -> Vec<str> {
+    let s = l.stats
+    let f = l.facts
+    let out: Vec<str> = []
+    let all = [
+        ("cache", if s.fresh > 0 { "${s.fresh}% cached" } else { "" }), ("speed", if s.speed > 0 { "${tenths(s.speed)} tok/s" } else { "" }), ("wait", if s.asked > 0 { "${tenths(s.waited / s.asked / 100_000_000)}s to answer" } else { "" }),
+        ("tokens", if s.asked > 0 { "${short_tokens(s.read)} in, ${short_tokens(s.wrote)} out" } else { "" }),
+        ("since", if !l.busy && s.ended > 0 && now > s.ended + 60_000_000_000 { "✓ ${short_time((now - s.ended) / 1_000_000_000)} ago" } else { "" }), ("time", "open ${short_time((now - std.num.min(l.born, now)) / 1_000_000_000)}")
+    ]
+    for (name, text) in all { if !text.is_empty() && bar_shows(f.fields, name) { out.push(l.ui.ink(BAR_DIM, text)) } }
+    out
+}
+
+/// /statusbar: on, off, `fields`, or `NAME [on|off]`.
+pub fn Agent.set_bar(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let w = std.text.split_whitespace(rest)
+    if rest == "fields" {
+        a.ui.tell(a.ui.pairs([(f.0.clone(), "${if bar_shows(a.cfg.status_fields, f.0) { "on " } else { "off" }}  ${f.2}") for f in BAR_FIELDS]))
+        a.ui.tell("\n${a.ui.dim("/statusbar NAME turns one on or off")}\n")
+        return
+    }
+    if w.is_empty() || !BAR_FIELDS.any({ f => f.0 == w[0] }) { a.switch_setting("/statusbar", rest)?; return }
+    let name = w[0].clone()
+    if w.len() > 2 || w.len() == 2 && w[1] != "on" && w[1] != "off" { fail Failed { msg: "use /statusbar $name on or /statusbar $name off" } }
+    let on = if w.len() == 2 { w[1] == "on" } else { !bar_shows(a.cfg.status_fields, name) }
+    let list = [x.clone() for x in a.cfg.status_fields if x != name && x != "-$name"]
+    if on != BAR_FIELDS.any({ f => f.0 == name && f.1 }) { list.push(if on { name.clone() } else { "-$name" }) }
+    change_config(a.home) { mut c => c.status_fields = list.clone() }?
+    a.cfg.status_fields = list.clone()
+    a.live.facts.fields = list.clone()
+    a.ui.tell("${a.ui.dim("$name: ${if on { "on" } else { "off" }}")}\n")
+}
+
+// ---- said once
+
+/// Things worth knowing at the moment they matter. Each is said once ever.
+const HINTS: [(str, str); 5] = [
+    ("queue", "What waits stands above the box: ↑ brings it back to change it, Enter twice sends it now."),
+    ("paste", "A long paste is sent in full. Alt+P opens it in the box."),
+    ("stash", "Set aside. Ctrl+S on an empty box brings it back."),
+    ("focus", "Tool calls are hidden and counted in the line that ends a turn. /verbose focus off shows them."),
+    ("picture", "A picture goes along with your message. Backspace takes it out.")
+]
+
+/// Says the tips asked for that haven't been said before.
+fn Agent.say_tips(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
+    for name in std.mem.replace(mut a.live.tips, []) {
+        let at = HINTS.find_index({ t => t.0 == name }) ?? continue
+        if a.cfg.tips_seen.contains(name) { continue }
+        a.cfg.tips_seen.push(name.clone())
+        let all = a.cfg.tips_seen.clone()
+        change_config(a.home) { mut c => c.tips_seen = all.clone() } ?? ()
+        a.live.owed = true
+        a.live.tell("  ${a.ui.ink(ACCENT, "tip")}  ${a.ui.ink(BANNER_DIM, HINTS[at].1)}\n")
+        a.live.owed = true
+    }
+}

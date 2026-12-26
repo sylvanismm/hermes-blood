@@ -24,6 +24,20 @@ test "search finds lines anywhere in a file, and skips binary ones" {
     }
 }
 
+test "search shows lines around a match once, names only, or counts" {
+    provide { std.sys.MemFs, std.sys.Signals.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "1\nhit 2\n3\nhit 4\n5\n6\n7\nhit 8")?
+        let watch = std.sys.Signals.open([std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move watch)?
+        let stop = false
+        let near = search_files("/w/a.txt", SearchArgs { pattern: "hit", context: 1 }, watch, mut stop)?.replace("/w/a.txt", "a")
+        assert near == "a-1- 1\na:2: hit 2\na-3- 3\na:4: hit 4\na-5- 5\n--\na-7- 7\na:8: hit 8\n"
+        assert search_files("/w", SearchArgs { pattern: "hit", output: "count" }, watch, mut stop)?.trim() == "a.txt: 3" && search_files("/w", SearchArgs { pattern: "hit", output: "files" }, watch, mut stop)?.trim() == "a.txt"
+        assert search_files("/w", SearchArgs { pattern: "nope", output: "count" }, watch, mut stop)? == "No matches."
+    }
+}
+
 test "reading files: ranges, tails and folders" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/a.txt", "one\ntwo\nthree\n")?

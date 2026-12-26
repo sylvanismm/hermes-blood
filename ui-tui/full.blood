@@ -5,7 +5,7 @@ namespace hermes
 /// A call of a tool, as it stands in the chat.
 pub struct Step { pub name: str, pub detail: str, pub ms: u64 = 0, pub since: u64 = 0, pub running: bool = true, pub why: str = "" }
 
-/// A part of the chat. Kinds: "front", "user", "reply" to a question of the model's, "answer", "trail", "slash", "help", "asked" for a question answered line by line, and "text" for what else was printed.
+/// A part of the chat. Kinds: "front", "user", "reply" to a question of the model's, "answer", "trail", "slash", "asked" for a question answered line by line, and "text" for what else was printed.
 pub struct Part {
     pub kind: str
     pub text: str = ""
@@ -14,6 +14,8 @@ pub struct Part {
     pub idea: str = ""
     /// It's a question of the chat, so it can be gone back to.
     pub asks: bool = false
+    /// Its thinking was opened or folded by a click.
+    flipped: bool = false
     /// Its rows at `wide` columns. 0: they have to be made anew.
     rows: Vec<str> = []
     wide: u64 = 0
@@ -38,26 +40,35 @@ pub struct Full {
     name: str = ""
     at: u64 = 0
     high: u64 = 10
+    /// It takes the whole window instead of standing on the box.
+    whole: bool = false
     /// The question picked to go back to, counted from the last one. 0 is none.
     pub marked: u64 = 0
     /// It has just been picked, so it has to come into view.
     pub seek: bool = false
     /// The mode of the keyboard before.
     keys: u32 = 0
-    /// The thinking is shown whole.
+    /// The thinking is shown whole, but not where a click turned it.
     pub open: bool = false
+    /// The first row that shows, how many do, where each part begins, and how far down the end was.
+    top: u64 = 0
+    view: u64 = 0
+    starts: Vec<u64> = []
+    most: u64 = 0
 }
 
 const WHEEL_UP: u32 = 0x1000
 const WHEEL_DOWN: u32 = 0x1001
+const CLICK: u32 = 0x1002
 /// What the file for caught text begins with. By it a prompt knows that nobody sees what is printed.
 const CAUGHT: str = "\u{1}hermes-blood\u{2}"
 /// Stands in the file when the window has to be drawn anew.
 const REDRAW: str = "\u{3}"
-const HOTKEYS: [(str, str); 22] = [
+const HOTKEYS: [(str, str); 36] = [
     ("Ctrl+C", "clear draft / interrupt / exit"), ("Ctrl+D", "exit"), ("Ctrl+G", "open the draft in an editor"), ("Ctrl+L", "redraw / repaint"), ("Alt+V / /paste", "ask about the clipboard image"),
-    ("Esc Esc", "discard draft (recall with ↑)"), ("Esc Esc", "empty composer, idle: Esc then Esc browses earlier prompts to edit (/rewind)"), ("Tab", "apply completion / queue while busy"), ("↑/↓", "completions / history"), ("Ctrl+R", "search what was typed before"), ("Ctrl+Z", "undo typing"), ("Ctrl+T", "fold the plan"), ("↓ while agents run", "look at one: Enter its log, x x stops it"), ("Ctrl+P", "command palette"),
-    ("PgUp/PgDn, wheel", "scroll the chat (Ctrl+Home/End: all the way)"), ("Ctrl+A/E", "home / end of line"), ("Ctrl+W", "delete word"), ("Ctrl+U/K", "kill to line start / end"), ("Ctrl+←/→", "jump word"), ("Home/End", "start / end of line"), ("Shift+Enter / Alt+Enter", "insert newline"), ("!<cmd>", "run a shell command (e.g. !ls, !git status)")
+    ("Esc Esc", "discard draft (recall with ↑)"), ("Esc Esc", "empty composer, idle: Esc then Esc browses earlier prompts to edit (/rewind)"), ("Tab", "apply completion / queue while busy"), ("↑/↓", "completions / history"), ("Ctrl+R", "search what was typed before"), ("Ctrl+Z / Ctrl+Y", "undo typing / redo it"), ("Shift+Tab", "ask before risky commands, or not (/yolo)"), ("Ctrl+O", "switch the model"), ("Alt+T / click", "open the thinking"), ("Esc Esc", "stop a reply"), ("Enter Enter", "send the first queued message now"), ("↑ while busy", "edit a queued message"), ("Ctrl+T", "fold the todos"), ("↓ while agents run", "look at one, or click it: Enter opens it, Esc closes it, x x stops it"), ("Ctrl+P", "command palette"),
+    ("Ctrl+X", "the chats at work, and a new one beside this; cuts when something is marked"), ("Ctrl+B", "talk (/voice)"), ("Ctrl+S", "set the draft aside, or take one back"), ("Alt+P", "unfold a long paste"), ("F7", "fold the running programs"), ("Drag, double click", "mark text; letting go copies it, a right click pastes"),
+    ("PgUp/PgDn, wheel", "scroll the chat (Ctrl+Home/End: all the way)"), ("Ctrl+A/E", "home / end of line"), ("Ctrl+W", "delete word"), ("Ctrl+U/K", "kill to line start / end"), ("Ctrl+←/→, Alt+B/F", "jump word"), ("Alt+D", "delete the next word"), ("Shift+↑/↓", "scroll the chat by a row"), ("Home/End", "start / end of line"), ("Shift+Enter / Alt+Enter", "insert newline"), ("!<cmd>", "run a shell command (e.g. !ls, !git status)")
 ]
 
 // ---- taking the window and giving it back
@@ -79,6 +90,13 @@ fn hear_wheel(on: bool) needs { ConsoleInput } {
     let _ = ConsoleInput.set_mode(keys, if on { (mode | 0x90) & 0xffffffbf } else { (mode | 0xC0) & 0xffffffef })
 }
 
+/// While whole lines are asked for, the console keeps Ctrl+S to itself, and the key after it. A chat takes single keys.
+fn take_lines(on: bool) needs { ConsoleInput } {
+    let keys = ConsoleInput.get_std_handle(-10)
+    let mode: u32 = 0
+    if ConsoleInput.get_mode(keys, mut mode) != 0 { let _ = ConsoleInput.set_mode(keys, if on { mode | 6 } else { mode & 0xfffffff9 }) }
+}
+
 fn utf16_of(s: str) -> Vec<u16> {
     let out: Vec<u16> = []
     for c in s.chars() { if c >= 0x10000 { out.push((0xD800 + (c - 0x10000 >> 10)).to_u16()); out.push((0xDC00 + (c - 0x10000 & 0x3ff)).to_u16()) } else { out.push(c.to_u16()) } }
@@ -86,21 +104,26 @@ fn utf16_of(s: str) -> Vec<u16> {
     out
 }
 
+const NO_FILE: u64 = 0xffffffffffffffff
+
+/// A file for caught text: read and write, shared, always new, and gone once it's closed.
+fn catch_file(home: str) -> u64 needs { std.sys.Clock, ConsoleInput } { ConsoleInput.create_file(utf16_of(path_join(home, "screen-${std.sys.Clock.now()}.tmp")), 0xC0000000, 7, 0, 2, 0x04000100, 0) }
+
 pub fn Live.enter_full(mut l: Live) needs { std.sys.Stdio, std.sys.Clock, ConsoleInput } {
-    // Read and write, shared, always new, and gone once it's closed.
-    let file = ConsoleInput.create_file(utf16_of(path_join(l.home, "screen-${std.sys.Clock.now()}.tmp")), 0xC0000000, 7, 0, 2, 0x04000100, 0)
-    if file == 0xffffffffffffffff { return }
+    let file = catch_file(l.home)
+    if file == NO_FILE { return }
     let _ = ConsoleInput.set_std_handle(-12, ConsoleInput.get_std_handle(-11))
     let _ = ConsoleInput.set_std_handle(-11, file)
     say(CAUGHT)
     let keys: u32 = 0
     let _ = ConsoleInput.get_mode(ConsoleInput.get_std_handle(-10), mut keys)
     l.full = Full { on: true, keys }
-    hear_wheel(true)
+    hear_wheel(l.mouse.mode != "off")
     raw("\u{1b}[?1049h\u{1b}[2J")
 }
 
 pub fn Live.leave_full(mut l: Live) needs { ConsoleInput } {
+    if l.clicks { hear_wheel(false); l.clicks = false }
     if !l.full.on { return }
     l.full.on = false
     let _ = ConsoleInput.set_mode(ConsoleInput.get_std_handle(-10), l.full.keys)
@@ -157,19 +180,6 @@ pub fn ask_hidden(question: str) -> str needs { std.sys.Stdio, std.sys.Tty, Cons
 }
 
 // ---- the chat
-
-/// Only the colors of `s`: what moves the cursor has no place in the chat.
-fn only_colors(s: str) -> str {
-    let out = std.text.Builder.new()
-    let code: str = ""
-    for c in s.chars() {
-        if c == 27 { code = "\u{1b}"; continue }
-        if code.is_empty() { if c >= 32 || c == '\n' { let _ = out.push_scalar(c) } else if c == '\t' { out.push_str("    ") }; continue }
-        let _ = code.push_scalar(c)
-        if c >= '@' && c != '[' { if c == 'm' { out.push_str(code) }; code = "" }
-    }
-    out.finish()
-}
 
 /// Takes what was printed into the chat.
 fn Live.absorb(mut l: Live) needs { ConsoleInput } {
@@ -249,6 +259,8 @@ pub fn Live.full_asked(mut l: Live, text: str) needs { ConsoleInput } {
         if l.full.blocks[b].asks { break }
         if l.full.blocks[b].kind == "user" || l.full.blocks[b].kind == "slash" { l.full.blocks[b].asks = true; return }
     }
+    // A goal and a loop ask by themselves, in words that are for the model only.
+    if l.goal_turn > 0 || l.looped { l.add_block(Part { kind: "slash", text: if l.goal_turn > 0 { "goal, turn ${l.goal_turn}" } else { "loop, ${l.task_note}" }, asks: true }); return }
     l.add_block(Part { kind: "user", text: clean(text).trim(), asks: true })
 }
 
@@ -270,18 +282,12 @@ pub fn Live.full_cut(mut l: Live, n: u64) needs { ConsoleInput } {
 /// Calls that never came back, as after Ctrl+C, stop turning.
 pub fn Live.full_rest(mut l: Live) { for i in 0..l.full.blocks.len() { for k in 0..l.full.blocks[i].steps.len() { if l.full.blocks[i].steps[k].running { l.full.blocks[i].steps[k].running = false; l.full.blocks[i].wide = 0 } } } }
 
-/// What a command said goes over the chat when it's long, as a page to scroll.
+/// What a command said leaves the chat when it's long, for a sheet or a page to scroll.
 pub fn Live.full_page(mut l: Live, title: str) needs { ConsoleInput } {
     l.absorb()
     let n = l.full.blocks.len()
     if n < 2 || l.full.blocks[n - 1].kind != "text" || l.full.blocks[n - 2].kind != "slash" { return }
-    let text = l.full.blocks[n - 1].text.clone()
-    let lines = trim_rows(text.split("\n"))
-    if lines.len() <= 2 && seen_width(text.replace("\n", "")) <= 180 { return }
-    l.full.blocks.truncate(n - 1)
-    l.full.page = lines
-    l.full.name = title.clone()
-    l.full.at = 0
+    if l.open_sheet(title, l.full.blocks[n - 1].text.clone()) { l.full.blocks.truncate(n - 1) }
 }
 
 /// Whether /diff is the page over the chat.
@@ -326,24 +332,73 @@ fn main_word(raw: str) -> str {
 /// `s` in this color, word by word, so it can be broken anywhere.
 fn Ui.words(u: Ui, code: str, s: str) -> str { std.text.join([u.paint(code, w) for w in s.split(" ")], " ") }
 
+/// Where a web address that begins at `i` ends, or 0. What ends a sentence isn't part of it, nor a bracket that was opened before it.
+fn address_end(s: str, i: u64) -> u64 {
+    let start = if s[i..].starts_with("https://") { i + 8 } else if s[i..].starts_with("http://") { i + 7 } else { return 0 }
+    let end = std.text.skip_bytes(s, start) { b => b > 32 && !(b == '<' || b == '>' || b == '"' || b == '`') }
+    while end > start && (".,;:!?'*_".contains(s[before(s, end)..end]) || s[i..end].ends_with(")") && !s[i..end].contains("(") || s[i..end].ends_with("]") && !s[i..end].contains("[")) { end = before(s, end) }
+    if end > start { end } else { 0 }
+}
+
+/// `label` as a link the terminal opens, on every row it's broken into. One that names another address than its own shows that too.
+fn Ui.link(u: Ui, base: str, url: str, label: str) -> str {
+    let look = "$base${color_code(u.hue(BANNER_ACCENT), 38)}\u{1b}[4m"
+    if !u.color || address_end(url, 0) != url.len() && !url.starts_with("mailto:") { return u.words(look, label) }
+    let text = if label.contains("://") && label.trim() != url { "$label ($url)" } else { label.clone() }
+    std.text.join(["\u{1b}]8;;${clean(url)}\u{7}${u.paint(look, w)}$LINK_END" for w in text.split(" ")], " ")
+}
+
+/// Whether the backslash at `i` only says that the sign behind it means nothing. In a path such as `C:\_x` it's a backslash.
+fn is_escaped(s: str, i: u64) -> bool {
+    if i + 1 >= s.len() || !"*_`~[]#|<>$$".contains(s[i + 1..after(s, i + 1)]) { return false }
+    let start = (std.text.rfind(s[0..i], " ") ?? return !s[0..i + 1].contains(":\\")) + 1
+    !s[start..i + 1].contains(":\\") && !s[start..i].starts_with("\\\\")
+}
+
 /// Bold, code, links and the like within a line.
 pub fn Ui.inline(u: Ui, base: str, s: str) -> str {
     let out: str = ""
     let (from, i) = (0u64, 0u64)
     while i < s.len() {
         let mark = ""
-        for m in ["`", "**", "__", "~~", "*", "_", "["] { if s[i..].starts_with(m) { mark = m.clone(); break } }
+        let bound = i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))
+        let to = if bound { address_end(s, i) } else { 0 }
+        if to > 0 {
+            let url = s[i..to].clone()
+            // `<https://...>` loses its signs.
+            let held = i > from && s.byte(i - 1) == '<' && s[to..].starts_with(">")
+            out.push("${u.words(base, s[from..if held { i - 1 } else { i }].clone())}${u.link(base, url, url)}")
+            i = if held { to + 1 } else { to }
+            from = i
+            continue
+        }
+        if s.byte(i) == '$' || s.byte(i) == '\\' {
+            let (end, size) = formula_at(s, i)
+            if end > 0 {
+                out.push("${u.words(base, s[from..i].clone())}${u.words("$base$ITALIC", math_text(s[i + size..end - size].clone()).replace("\n", " "))}")
+                i = end
+                from = i
+                continue
+            }
+            if is_escaped(s, i) { out.push(u.words(base, s[from..i].clone())); from = i + 1; i = after(s, from); continue }
+        }
+        if s[i..].starts_with("<br") {
+            let end = std.text.find_from(s, ">", i) ?? i
+            if end > i && s[i + 3..end].clone().replace("/", "").trim().is_empty() { out.push("${u.words(base, s[from..i].clone())} "); i = end + 1; from = i; continue }
+        }
+        for m in ["`", "***", "**", "__", "~~", "*", "_", "["] { if s[i..].starts_with(m) { mark = m.clone(); break } }
         // A sign inside a word, such as in snake_case, is no sign.
         let inside = i > 0 && std.text.is_ascii_alnum(s.byte(i - 1))
         if mark.is_empty() || mark.starts_with("_") && inside || mark == "*" && inside { i = after(s, i); continue }
         let start = i + mark.len()
         let end = std.text.find_from(s, if mark == "[" { "](" } else { mark }, start) ?? 0
-        if end <= start || mark != "`" && (s[start..].starts_with(" ") || s[end - 1..end] == " ") { i = start; continue }
+        if end <= start || mark != "`" && (s[start..].starts_with(" ") || s.byte(end - 1) == ' ') { i = start; continue }
         let text = s[start..end].clone()
         let next = end + mark.len()
         let told = match mark {
             "`" => u.words("$base${color_code(u.hue(BANNER_ACCENT), 38)}", text)
-            "[" => { next = (std.text.find_from(s, ")", end) ?? { i = start; continue }) + 1; u.words("$base${color_code(u.hue(BANNER_ACCENT), 38)}\u{1b}[4m", text) }
+            "[" => { next = (std.text.find_from(s, ")", end) ?? { i = start; continue }) + 1; u.link(base, std.text.splitn(s[end + 2..next - 1].trim(), " ", 2)[0].clone(), text) }
+            "***" => u.inline("$base$BOLD$ITALIC", text)
             "**" | "__" => u.inline("$base$BOLD", text)
             "~~" => u.inline("$base\u{1b}[9m", text)
             _ => u.inline("$base$ITALIC", text)
@@ -355,80 +410,33 @@ pub fn Ui.inline(u: Ui, base: str, s: str) -> str {
     "$out${u.words(base, s[from..].clone())}"
 }
 
-/// A line of code with its texts, words and remarks in their colors.
-fn Ui.code_line(u: Ui, s: str) -> str {
-    let t = s.trim_start()
-    if t.starts_with("#") || t.starts_with("//") || t.starts_with("--") { return u.ink(BANNER_DIM, s) }
-    let out: str = ""
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        let end = i + 1
-        if c == '"' || c == '\'' || c == '`' {
-            while end < s.len() && s.byte(end) != c { end += if s.byte(end) == '\\' && end + 1 < s.len() { 2 } else { 1 } }
-            end = std.num.min(end + 1, s.len())
-            while !s.is_char_boundary(end) { end += 1 }
-            out.push(u.ink(BANNER_ACCENT, s[i..end].clone()))
-        } else if std.text.is_ascii_alnum(c) || c == '_' {
-            while end < s.len() && (std.text.is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') { end += 1 }
-            let word = s[i..end].clone()
-            out.push(if CODE_WORDS.contains(" $word ") { u.ink(BANNER_BORDER, word) } else { word })
-        } else { end = after(s, i); out.push(s[i..end]) }
-        i = end
-    }
-    out
-}
-
-const CODE_WORDS: str = " as async await break case catch class const continue def default do elif else enum except export extends false False finally fn for from func function if impl import in interface is let match mod mut new nil None not null or pass pub raise return self static struct super switch this throw trait true True try type use var void while with yield then fi done echo local end begin and "
-
-/// Breaks a row that still is too wide, wherever that is. Its color goes on in the next one.
-pub fn fold_row(s: str, width: u64) -> Vec<str> {
-    if seen_width(s) <= width { return [s.clone()] }
-    let out: Vec<str> = []
-    let row = std.text.Builder.new()
-    let (used, code, on) = (0u64, "", "")
-    for c in s.chars() {
-        if c == 27 || !code.is_empty() {
-            let _ = code.push_scalar(c)
-            if c == 'm' { row.push_str(code); on = if code == RESET { "" } else { "$on$code" }; code = "" }
-            continue
-        }
-        let w = std.text.char_width(c)
-        if used + w > width { out.push("${row.finish()}$RESET"); row = std.text.Builder.new(); row.push_str(on); used = 0 }
-        let _ = row.push_scalar(c)
-        used += w
-    }
-    out.push(row.finish())
-    out
-}
-
 /// An answer in rows of at most `w` columns.
 pub fn Ui.markdown(u: Ui, text: str, w: u64) -> Vec<str> {
     let out: Vec<str> = []
     let base = color_code(u.hue(BANNER_TEXT), 38)
-    let (code, table) = (false, Vec<str>.new())
+    let (code, table) = (Code {}, Vec<str>.new())
     let lines = text.split("\n")
     for n in 0..lines.len() + 1 {
         let line = if n < lines.len() { lines[n].replace("\t", "    ").trim_end() } else { "" }
         let t = line.trim_start()
         let lead = line.len() - t.len()
-        if !code && t.starts_with("|") { table.push(line); continue }
-        if !table.is_empty() { for r in u.table(std.mem.replace(mut table, []), base) { out.push(cut_row(r, w)) } }
+        if !code.is_open() && t.starts_with("|") { table.push(line); continue }
+        if !table.is_empty() { for r in u.table(std.mem.replace(mut table, []), base, w) { out.push(cut_row(r, w)) } }
         if n == lines.len() { break }
-        if t.starts_with("```") {
-            code = !code
-            if code { out.push("  ${u.ink(BANNER_DIM, "─ ${t.trim_matches("`").trim()}")}") }
-            continue
+        match code.edge(t) {
+            .Opens => { if code.fence != "$$$$" { out.push("  ${u.ink(BANNER_DIM, "─ ${code.lang}")}") }; continue }
+            .Closes => continue
+            .None => {}
         }
-        if code { for r in fold_row("  ${u.code_line(line)}", w) { out.push(r.clone()) }; continue }
+        if code.is_open() { for part in u.code_line(mut code, line).split("\n") { for r in fold_row("  $part", w) { out.push(r.clone()) } }; continue }
         if t.is_empty() { if !out.is_empty() && !out[out.len() - 1].is_empty() { out.push("") }; continue }
         if t.len() >= 3 && (t.replace("-", "").is_empty() || t.replace("*", "").is_empty() || t.replace("_", "").is_empty()) { out.push(u.ink(BANNER_DIM, "─".repeat(std.num.min(36, w)))); continue }
         let hashes = std.text.skip_bytes(t, 0) { b => b == '#' }
         let digits = std.text.skip_bytes(t, 0) { b => b >= '0' && b <= '9' }
         let (sign, rest, look) = ("", t.clone(), base.clone())
-        if hashes >= 1 && hashes <= 6 && t[hashes..].starts_with(" ") { rest = t[hashes..].trim(); look = "$BOLD${color_code(u.hue(BANNER_TITLE), 38)}" }
+        if hashes >= 1 && hashes <= 6 && t[hashes..].starts_with(" ") { rest = t[hashes..].trim(); if rest.ends_with("#") { let bare = rest.trim_matches("#").trim_end(); if rest[bare.len()..].starts_with(" ") { rest = bare } }; look = "$BOLD${color_code(u.hue(BANNER_TITLE), 38)}" }
         else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") { sign = "• "; rest = t[2..].trim() }
-        else if digits > 0 && digits < 5 && t[digits..].starts_with(". ") { sign = t[0..digits + 2].clone(); rest = t[digits + 2..].trim() }
+        else if digits > 0 && digits < 5 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") ")) { sign = t[0..digits + 2].clone(); rest = t[digits + 2..].trim() }
         else if t.starts_with(">") { sign = "│ "; rest = t[1..].trim() }
         if sign == "• " { for (box, mark) in [("[ ] ", "☐ "), ("[x] ", "☑ "), ("[X] ", "☑ ")] { if rest.starts_with(box) { sign = mark.clone(); rest = rest[4..].clone() } } }
         let indent = std.num.min(lead, w / 2)
@@ -441,28 +449,6 @@ pub fn Ui.markdown(u: Ui, text: str, w: u64) -> Vec<str> {
     trim_rows(out)
 }
 
-/// A table without its lines, only one under the head.
-fn Ui.table(u: Ui, rows: Vec<str>, base: str) -> Vec<str> {
-    let cells = [[u.inline(base, c.trim()) for c in r.trim().trim_matches("|").split("|")] for r in rows if !r.replace("-", "").replace(":", "").replace("|", "").trim().is_empty()]
-    let wide: Vec<u64> = []
-    for r in cells { for k in 0..r.len() { if k == wide.len() { wide.push(3) }; wide[k] = std.num.max(wide[k], seen_width(r[k])) } }
-    let out: Vec<str> = []
-    for i in 0..cells.len() {
-        let row = std.text.join(["${cells[i][k]}${" ".repeat(wide[k] - seen_width(cells[i][k]))}" for k in 0..cells[i].len()], "  ")
-        out.push(if i == 0 { u.strong(BANNER_TITLE, bare(row)) } else { row })
-        if i == 0 { out.push(u.ink(BANNER_DIM, std.text.join(["─".repeat(n) for n in wide], "  "))) }
-    }
-    ["  $r" for r in out]
-}
-
-/// Without its colors.
-fn bare(s: str) -> str {
-    let out = std.text.Builder.new()
-    let code = false
-    for c in s.chars() { if c == 27 { code = true } else if code { if c == 'm' { code = false } } else { let _ = out.push_scalar(c) } }
-    out.finish()
-}
-
 // ---- its rows
 
 fn Ui.quiet(u: Ui, s: str) -> str { u.ink(BANNER_DIM, s) }
@@ -473,14 +459,13 @@ fn Live.block_rows(l: Live, i: u64, w: u64, now: u64) -> Vec<str> {
     let b = l.full.blocks[i]
     match b.kind {
         "front" => front_rows(ui, l.full.front, w)
-        "help" => help_rows(ui, w)
         "user" | "reply" => {
             let out: Vec<str> = []
             let from_end = if b.asks { [1u8 for k in i..l.full.blocks.len() if l.full.blocks[k].asks].len() } else { l.full.blocks.len() + 1 }
             let code = "${color_code(ui.hue(BANNER_TITLE), 38)}${if l.full.marked == from_end { "\u{1b}[7m" } else { "" }}"
             let rows: Vec<str> = []
             for line in b.text.split("\n") { for r in wrap_row(line, w - 2) { for f in fold_row(r, w - 2) { rows.push(f.clone()) } } }
-            for k in 0..rows.len() { out.push("${if k == 0 { ui.strong(ACCENT, "$CARET ") } else { "  " }}${ui.paint(code, rows[k])}") }
+            for k in 0..rows.len() { out.push("${ui.ink(BANNER_DIM, "$SAID ")}${ui.paint(code, rows[k])}") }
             out
         }
         "answer" => {
@@ -489,9 +474,16 @@ fn Live.block_rows(l: Live, i: u64, w: u64, now: u64) -> Vec<str> {
         "slash" => [if k == 0 { "${ui.ink(BANNER_DIM, "· ")}$r" } else { "  $r" } for (k, r) in numbered(fold_row(ui.ink(BANNER_DIM, clean(one_line(b.text, 400))), w - 2))]
         "trail" => {
             let out: Vec<str> = []
-            if !b.idea.is_empty() {
-                out.push("  ${ui.ink(BAR_DIM, "${if l.full.open { "▾" } else { "▸" }} thought, about ${thousands((b.idea.len() + 3) / 4)} tokens")}")
-                if l.full.open { for line in b.idea.trim().split("\n") { for r in wrap_row(line, w - 4) { for f in fold_row(r, w - 4) { out.push("    ${ui.ink(BAR_DIM, f)}") } } } }
+            if !b.idea.is_empty() && l.thoughts != "hide" {
+                // It's open as long as the model thinks.
+                let now_on = l.busy && l.pet.musing && i + 1 == l.full.blocks.len() && b.steps.is_empty()
+                let open = (now_on || l.full.open || l.thoughts == "full") != b.flipped
+                out.push("  ${ui.ink(BAR_DIM, "${if open { "▾" } else { "▸" }} ${if now_on { "thinking" } else { "thought" }}, about ${thousands((b.idea.len() + 3) / 4)} tokens")}")
+                let rows: Vec<str> = []
+                if open { for line in b.idea.trim().split("\n") { for r in wrap_row(line, w - 4) { for f in fold_row(r, w - 4) { rows.push("    ${ui.ink(BAR_DIM, f)}") } } } }
+                // While it goes on, its end is what is new.
+                let from = if now_on && l.thoughts != "full" { rows.len() - std.num.min(rows.len(), THOUGHT_ROWS) } else { 0 }
+                for k in from..rows.len() { out.push(rows[k].clone()) }
             }
             for s in b.steps {
                 let row = done_row(ui, s.name, s.detail, if s.running { (now - std.num.min(s.since, now)) / 1_000_000 } else { s.ms }, !s.why.is_empty(), s.why).trim_matches("\n")
@@ -519,73 +511,7 @@ fn boxed(ui: Ui, code: str, rows: Vec<str>, w: u64) -> Vec<str> {
     out
 }
 
-fn Ui.help_line(u: Ui, name: str, what: str, w: u64) -> str { "  ${u.ink(BANNER_TEXT, fit(name, 28))} ${u.ink(BANNER_DIM, fit(what, std.num.min(std.text.str_width(what), std.num.max(w, 50) - 34)))}" }
-
-/// /help: every command and key.
-fn help_rows(ui: Ui, w: u64) -> Vec<str> {
-    let rows: Vec<str> = [""]
-    let group = ""
-    for c in COMMANDS {
-        if c.0 != group { if !group.is_empty() { rows.push("") }; group = c.0.clone(); rows.push("  ${ui.strong(BANNER_ACCENT, group)}") }
-        rows.push(ui.help_line("/${c.1}${if c.3.is_empty() { "" } else { " ${c.3}" }}", c.2, w))
-    }
-    rows.push("")
-    rows.push("  ${ui.strong(BANNER_ACCENT, "Hotkeys")}")
-    for (key, what) in HOTKEYS { rows.push(ui.help_line(key, what, w)) }
-    rows.push("")
-    boxed(ui, color_code(ui.hue(PANEL_EDGE), 38), rows, w)
-}
-
 // ---- the window
-
-/// Under the chat: what goes on, the model, how full its window is, times, and the title or the folder.
-fn Live.full_status(l: Live, now: u64, w: u64) -> str {
-    let ui = l.ui
-    let f = l.facts
-    let left = " ${if l.busy { "${ui.ink(ACCENT, spinner(now))} ${ui.ink(BAR_TEXT, full_time((now - l.turn) / 1_000_000_000))}" } else { ui.ink(BAR_TEXT, "ready") }}"
-    let title = clean(one_line(f.title, 200))
-    if std.text.str_width(title) > 48 { title = fit(title, 48) }
-    let place = clean(f.place)
-    while std.text.str_width(place) > 28 { place = "…${place[after(place, if place.starts_with("…") { "…".len() } else { 0 })..]}" }
-    let parts = l.state(now, w)
-    left.push("${ui.ink(BAR_DIM, " · ")}${parts[0]}")
-    // The model is never pushed out; the title gives way.
-    let room = if w > seen_width(left) + 3 { w - seen_width(left) - 3 } else { 0 }
-    let right = if title.is_empty() { place } else { title }
-    if std.text.str_width(right) > room { right = if room < 4 { "" } else { fit(right, room) } }
-    let most = w - if right.is_empty() { 0 } else { std.text.str_width(right) + 3 }
-    for i in 1..parts.len() { if seen_width(left) + seen_width(parts[i]) + 3 <= most { left.push("${ui.ink(BAR_DIM, " · ")}${parts[i]}") } }
-    left = cut_row(left, w)
-    if right.is_empty() { return left }
-    "$left${" ".repeat(w - std.text.str_width(right) - 1 - std.num.min(seen_width(left), w - std.text.str_width(right) - 1))}${ui.ink(if title.is_empty() { BAR_DIM } else { BAR_TEXT }, right)}"
-}
-
-/// Above the line: what it completes, `picked` counted from 1.
-fn Live.full_menu(l: Live, w: u64, high: u64) -> Vec<str> {
-    let ui = l.ui
-    let n = std.num.min(l.menu.len(), 16)
-    let mid = if l.pick > 0 { l.pick - 1 } else { 0 }
-    let from = std.num.min(mid - std.num.min(mid, 8), l.menu.len() - n)
-    let names: u64 = 0
-    for i in from..from + n { names = std.num.max(names, std.text.str_width(l.menu[i].1)) }
-    names = std.num.min(names, w / 2)
-    let room = std.num.max(w, names + 18) - names - 8
-    let rows: Vec<str> = []
-    let (first, last) = (0u64, 0u64)
-    for i in from..from + n {
-        let now = i + 1 == l.pick
-        let back = if now { color_code(ui.own_hue(MENU_PICKED_BG), 48) } else { "" }
-        let (name, note) = ("$back$BOLD${color_code(if now { ui.own_hue(BANNER_TEXT) } else { ui.hue(LABEL) }, 38)}", "$back${color_code(if now { ui.own_hue(BANNER_TEXT) } else { ui.hue(BANNER_DIM) }, 38)}")
-        if now { first = rows.len() }
-        let about = card_rows(clean(l.menu[i].2), room, "")
-        for k in 0..about.len() { rows.push("  ${ui.paint(name, fit(if k == 0 { clean(l.menu[i].1) } else { "" }, names))} ${ui.paint(note, about[k])}") }
-        if now { last = rows.len() }
-    }
-    // In a low window the picked one stays in view.
-    let most = if high > 3 { high - 2 } else { 1 }
-    let skip = if last > most { std.num.min(last - most, first) } else { 0 }
-    boxed(ui, color_code(ui.hue(PANEL_EDGE), 38), [rows[i].clone() for i in skip..std.num.min(rows.len(), skip + most)], w)
-}
 
 fn Live.quick_help(l: Live, w: u64) -> Vec<str> {
     let ui = l.ui
@@ -630,8 +556,10 @@ fn Live.full_key(mut l: Live, k: Key) -> bool {
         else if k.vk == 35 || c == 'G' { l.full.at = l.full.page.len() }
         return true
     }
-    let page = std.num.max(l.full.was.len(), 8) - 6
-    if k.vk == WHEEL_UP { l.full.up += 3 } else if k.vk == WHEEL_DOWN { l.full.up -= std.num.min(l.full.up, 3) }
+    let page = std.num.max(l.full.view / 2, 4)
+    if k.vk == WHEEL_UP { l.full.up += l.wheel_rows(k) } else if k.vk == WHEEL_DOWN { let n = l.wheel_rows(k); l.full.up -= std.num.min(l.full.up, n) }
+    else if (k.vk == 38 || k.vk == 40) && k.shift && l.text.contains("\n") { return false }
+    else if k.vk == 38 && k.shift { l.full.up += 1 } else if k.vk == 40 && k.shift { l.full.up -= std.num.min(l.full.up, 1) }
     else if k.vk == 33 { l.full.up += page } else if k.vk == 34 { l.full.up -= std.num.min(l.full.up, page) }
     else if k.vk == 36 && k.ctrl { l.full.up = 1_000_000_000 } else if k.vk == 35 && k.ctrl { l.full.up = 0 }
     else { return false }
@@ -639,46 +567,34 @@ fn Live.full_key(mut l: Live, k: Key) -> bool {
 }
 
 /// Rows under the chat, and the row and column of the cursor among them. No row: it's hidden.
-fn Live.full_foot(l: Live, now: u64, w: u64, h: u64, first: str) -> (Vec<str>, Option<(u64, u64)>, u64) {
+fn Live.full_foot(mut l: Live, now: u64, w: u64, h: u64, first: str) -> (Vec<str>, Option<(u64, u64)>, u64) {
     let ui = l.ui
     let quiet = color_code(ui.hue(BANNER_DIM), 38)
-    let out: Vec<str> = [""]
+    let out: Vec<str> = []
     // A question for a yes takes the place of the line.
     let writes = l.full.marked == 0 && (l.asks.is_empty() || l.asks == "✎" || l.asks == FILTER)
     let high = std.num.max(h, 8) - 6
     let above = if l.full.marked > 0 { [] } else { l.side_rows(w, std.num.min(high - std.num.min(l.above.len(), high), h / 2)) }
     for i in l.above.len() - std.num.min(l.above.len(), high)..l.above.len() { above.push(l.above[i].clone()) }
-    for r in above { if !l.finding { out.push(" ${cut_row(r, w)}") } }
+    if l.busy && l.asks.is_empty() && !l.finding { out.push(""); out.push("   ${l.activity(now)}"); for r in l.hung_rows(w, h / 3) { out.push(" $r") } }
+    l.crew_y = out.len() + 2
     if !above.is_empty() && !l.finding { out.push("") }
-    if !l.later.is_empty() && l.busy {
-        out.push(ui.paint("$DIM$quiet", " queued (${l.later.len()})"))
-        for i in 0..std.num.min(3u64, l.later.len()) { out.push(ui.paint("$DIM$quiet", "   ${i + 1}. ${fit(clean(one_line(l.later[i], 300)), std.num.min(std.text.str_width(one_line(l.later[i], 300)), std.num.max(w, 26) - 10))}")) }
-        if l.later.len() > 3 { out.push(ui.paint("$DIM$quiet", "  …and ${l.later.len() - 3} more")) }
-    }
+    for r in above { if !l.finding { out.push(" ${cut_row(r, w)}") } }
+    let queue = if l.finding { [] } else { l.queue_rows(w) }
+    if !queue.is_empty() && !out.is_empty() { out.push("") }
+    for r in queue { out.push(r.clone()) }
     let pet = if l.finding || !l.asks.is_empty() || !l.menu.is_empty() { [] } else { l.pet_rows(now, w) }
     if out.len() + pet.len() + 12 <= h { for r in pet { out.push(" $r") } }
-    let note = if l.full.marked > 0 { browse_hint(w) } else if !l.asks.is_empty() { "" } else if l.editing > 0 { "↺ Editing prompt ${l.editing} — Enter rewinds here and sends · Esc Esc cancels" } else if l.escaped && l.has_past && !l.busy && l.text.is_empty() { "esc again to edit previous message" } else { first.clone() }
-    if above.is_empty() || !note.is_empty() { out.push(if note.is_empty() { "" } else { " ${ui.paint(quiet, fit(note, std.num.min(std.text.str_width(note), w)))}" }) }
-    if l.facts.shown { out.push(" ${l.full_status(now, w)}") }
-    if !writes { return (out, .None, out.len()) }
-    let sign = if l.asks.is_empty() { CARET } else { l.asks.clone() }
-    let lead = std.text.str_width(sign) + 1
-    let room = std.num.max(w, lead + 8) - lead
-    let (lines, r, c) = lay_out(l.text, l.at, 0, room)
-    let from = if r + 1 > TYPE_ROWS { r + 1 - TYPE_ROWS } else { 0 }
-    let to = std.num.min(lines.len(), from + TYPE_ROWS)
-    let hint = if !l.text.is_empty() || l.asks == FILTER { "" } else if !l.asks.is_empty() { "type your answer here and press Enter" } else if l.busy { "Ctrl+C to interrupt…" } else if !l.guess.is_empty() { "${l.guess}  Tab" } else if l.has_past { "" } else { l.idea.clone() }
-    let row = out.len() + r - from
+    let note = if l.full.marked > 0 { browse_hint(w) } else if !l.asks.is_empty() { "" } else if l.editing > 0 { "↺ Editing prompt ${l.editing} — Enter rewinds here and sends · Esc Esc cancels" } else if l.escaped && l.has_past && !l.busy && l.text.is_empty() { "esc again to edit previous message" } else if now < l.mouse.until { l.mouse.note.clone() } else { first.clone() }
+    // One blank row keeps all this off the box.
+    if note.is_empty() || !out.is_empty() { out.push("") }
+    if !note.is_empty() { out.push(" ${ui.paint(quiet, fit(note, std.num.min(std.text.str_width(note), w)))}") }
+    if !writes { if l.facts.shown { out.push(" ${l.status(w)}") }; return (out, .None, out.len()) }
     let line = out.len()
-    for i in from..to {
-        let rest = if i > 0 || hint.is_empty() { "" } else { ui.paint(quiet, fit(hint, std.num.min(std.text.str_width(hint), room))) }
-        if i + 1 == lines.len() && l.at == l.text.len() && l.asks.is_empty() && l.pick == 0 {
-            let g = ghost_for(l.text, l.past, l.more)
-            rest.push(ui.paint(color_code(ui.hue(BAR_DIM), 38), fit(g, std.num.min(std.text.str_width(g), room - std.num.min(c, room)))))
-        }
-        out.push(" ${if i == 0 { ui.ink(PROMPT_INK, "$sign ") } else { " ".repeat(lead) }}${lines[i]}$rest")
-    }
-    (out, .Some((row, 1 + lead + c)), line)
+    let (typed, r, c) = l.type_box(w)
+    for t in typed { out.push(" $t") }
+    if l.facts.shown { out.push(" ${l.status(w)}") }
+    (out, .Some((line + r, 1 + c)), line)
 }
 
 /// Between two colors, half way.
@@ -692,7 +608,7 @@ fn Live.full_frame(mut l: Live, now: u64, w: u64, h: u64) -> (Vec<str>, Option<(
     let total: u64 = 0
     for i in 0..l.full.blocks.len() {
         // What still goes on changes by itself, and the panel says more once there is a question.
-        let live = l.full.blocks[i].steps.any({ s => s.running }) || l.full.blocks[i].kind == "user" || l.full.blocks[i].kind == "front"
+        let live = l.full.blocks[i].steps.any({ s => s.running }) || !l.full.blocks[i].idea.is_empty() && i + 2 >= l.full.blocks.len() || l.full.blocks[i].kind == "user" || l.full.blocks[i].kind == "front"
         if l.full.blocks[i].wide != inner || live { let rows = l.block_rows(i, inner, now); l.full.blocks[i].rows = rows; l.full.blocks[i].wide = inner }
         total += if i == 0 { 0 } else if l.full.blocks[i - 1].kind == "front" { 2 } else { 1 }
         starts.push(total)
@@ -708,14 +624,23 @@ fn Live.full_frame(mut l: Live, now: u64, w: u64, h: u64) -> (Vec<str>, Option<(
         let asked = [i for i in 0..l.full.blocks.len() if l.full.blocks[i].asks]
         if l.full.marked > 0 && l.full.marked <= asked.len() { let at = starts[asked[asked.len() - l.full.marked]]; l.full.up = most - std.num.min(most, at - std.num.min(at, view / 3)) }
     }
+    // Scrolled up, the same rows stay while the end moves on.
+    else if l.full.up > 0 && l.full.up < 1_000_000_000 && l.full.most > 0 && l.full.wide == w { l.full.up = if most >= l.full.most { l.full.up + most - l.full.most } else { std.num.max(l.full.up - std.num.min(l.full.up, l.full.most - most), 1) } }
+    l.full.most = most
     l.full.up = std.num.min(l.full.up, most)
     let top = most - l.full.up
+    l.full.top = top
+    l.full.view = view
+    l.full.starts = starts.clone()
     if l.full.up > 0 && l.full.marked == 0 {
         // The question whose answer is on screen, when it has scrolled out of it.
         let last = ""
         for i in 0..starts.len() { if starts[i] >= top { break }; if l.full.blocks[i].kind == "user" { last = l.full.blocks[i].text.clone() } }
         if !last.is_empty() { let more = l.full_foot(now, std.num.max(w, 12) - 2, h, "↳ ${clean(one_line(last, 300))}"); foot = more.0 }
     }
+    l.crew_y += view
+    l.mouse.box_y = view + typed + 1
+    l.mouse.box_x = 3 + std.text.str_width(l.sign().0)
     let rows: Vec<str> = []
     let i: u64 = 0
     let thumb = std.num.max(view * view / std.num.max(total, 1), 1)
@@ -724,19 +649,22 @@ fn Live.full_frame(mut l: Live, now: u64, w: u64, h: u64) -> (Vec<str>, Option<(
     for n in top..top + view {
         while i < starts.len() && starts[i] + l.full.blocks[i].rows.len() <= n { i += 1 }
         let text = if i < starts.len() && n >= starts[i] { " ${l.full.blocks[i].rows[n - starts[i]]}" } else { "" }
+        if l.mouse.on { let (a, b) = l.marked_in(n); if b > a { text = lit_row(text, a, b, color_code(ui.own_hue(MENU_PICKED_BG), 48)) } }
         let bar = if most == 0 { "" } else { "$RESET\u{1b}[${w}G${if n - top >= at && n - top < at + thumb { grip.clone() } else { track.clone() }}" }
         rows.push("$text$bar")
     }
     for r in foot { rows.push(r.clone()) }
     rows.truncate(h)
-    // What stands over the chat, down to the line to type in, or to the status line.
+    // What goes on stands right under a chat that doesn't fill the window.
+    let under = if !l.full.blocks.is_empty() && l.full.blocks[l.full.blocks.len() - 1].kind == "user" { total } else { total + 1 }
+    if l.busy && l.asks.is_empty() && !l.finding && under <= view { for i in view + 1..std.num.min(view + 2 + l.hung_rows(std.num.max(w, 12) - 2, h / 3).len(), rows.len()) { let r = rows[i].clone(); rows[i] = ""; rows[under + i - view - 1] = r } }
+    // What stands over the chat, down to the box.
     let line = std.num.min(view + typed, h - 1)
-    let bar: u64 = if l.facts.shown { 1 } else { 0 }
-    let (cover, end) = if !l.full.page.is_empty() { (l.full_pages(std.num.max(w, 12) - 2, h), h) } else if l.finding { (l.palette_rows(std.num.max(w, 12) - 2, std.num.max(line, 5) - 1), line - bar) }
-        else if !l.menu.is_empty() && l.asks.is_empty() { (l.full_menu(std.num.max(w, 24) - 2, line), line) } else if l.text == "?" && l.asks.is_empty() { (l.quick_help(std.num.max(w, 24) - 2), line - bar) } else { (Vec<str>.new(), 0u64) }
+    let (cover, end) = if l.has_sheet() { (l.sheet_box(std.num.max(w, 24) - 2, line), line) } else if !l.full.page.is_empty() { (l.full_pages(std.num.max(w, 12) - 2, h), h) } else if l.finding { (l.palette_rows(std.num.max(w, 12) - 2, std.num.max(line, 5) - 1), line) }
+        else if !l.menu.is_empty() && l.asks.is_empty() { (l.menu_box(std.num.max(w, 24) - 2, line), line) } else if l.text == "?" && l.asks.is_empty() { (l.quick_help(std.num.max(w, 24) - 2), line) } else { (Vec<str>.new(), 0u64) }
     let skip = cover.len() - std.num.min(cover.len(), end)
     for k in skip..cover.len() { rows[end - cover.len() + k] = " ${cover[k]}" }
-    if !l.full.page.is_empty() { return (rows, .None) }
+    if !l.full.page.is_empty() && l.full.whole { return (rows, .None) }
     if cursor is .Some((r, c)) { (rows, .Some((std.num.min(view + r, h - 1), c))) } else { (rows, .None) }
 }
 
@@ -749,13 +677,13 @@ fn Live.draw_full(mut l: Live) needs { std.sys.Clock, ConsoleInput } {
     l.drawn = now
     // What Ctrl+L and a new size ask for.
     if l.full.wide != w || l.full.was.len() != h || l.seen.is_empty() { l.full.was = []; l.full.wide = w }
-    let (rows, cursor) = l.full_frame(now, w, h)
+    let (rows, cursor): (Vec<str>, Option<(u64, u64)>) = if l.looks_in() { (l.agent_rows(w, h), .None) } else { l.full_frame(now, w, h) }
     let out = std.text.Builder.new()
-    if l.full.was.is_empty() { out.push_str("$RESET\u{1b}[2J") }
+    if l.full.was.is_empty() { out.push_str("$RESET\u{1b}[2J"); hear_wheel(l.mouse.mode != "off") }
     for i in 0..rows.len() { if i >= l.full.was.len() || l.full.was[i] != rows[i] { out.push_str("\u{1b}[${i + 1};1H$RESET\u{1b}[2K${rows[i]}$RESET") } }
     let place = if cursor is .Some((r, c)) { "\u{1b}[${r + 1};${c + 1}H\u{1b}[?25h" } else { "\u{1b}[?25l" }
     let parts = [clean(one_line(p, 100)) for p in [l.facts.title.clone(), l.facts.model.clone(), l.facts.place.clone()] if !p.is_empty()]
-    let tab = "${if !l.asks.is_empty() && l.asks != FILTER { "⚠ " } else if l.busy { "… " } else { "" }}${std.text.join(parts, " · ")}"
+    let tab = "${if !l.asks.is_empty() && l.asks != FILTER { "⚠ " } else if l.busy { "… " } else if l.has_past { "✓ " } else { "" }}${std.text.join(parts, " · ")}"
     if tab != l.full.tab { out.push_str("\u{1b}]0;$tab\u{7}"); l.full.tab = tab }
     let text = out.finish()
     if text.is_empty() && place == l.seen { return }
@@ -767,7 +695,7 @@ fn Live.draw_full(mut l: Live) needs { std.sys.Clock, ConsoleInput } {
 /// The box that asks for a yes.
 fn Live.full_ask(l: Live, what: str, about: str, marks: Vec<str>, choices: Vec<str>, picked: u64, w: u64, h: u64) -> (Vec<str>, bool) {
     let ui = l.ui
-    let rows: Vec<str> = [" ${ui.strong(WARN, "Approval needed")}"]
+    let rows: Vec<str> = [" ${ui.strong(WARN, l.ask_title())}"]
     let body = card_rows(what.trim_matches("\n"), w - 6, "")
     let notes = if about.trim().is_empty() { [] } else { card_rows(about, w - 6, "") }
     let signs: Vec<str> = []
@@ -817,7 +745,8 @@ pub fn Live.full_browse(mut l: Live, total: u64, watch: std.sys.SignalWatcher) -
     l.full.seek = true
     // After /clear, only what still shows can be picked.
     let most = std.num.max(std.num.min(total, [1u8 for b in l.full.blocks if b.asks].len()), 1)
-    defer { l.full.marked = 0; l.full.up = 0 }
+    let was = l.full.up
+    defer { l.full.marked = 0; l.full.up = was }
     while true {
         if (std.sys.Signals.try_recv(watch) ?? .None) is .Some(_) { return .None }
         let keys = keys_now()
@@ -830,7 +759,7 @@ pub fn Live.full_browse(mut l: Live, total: u64, watch: std.sys.SignalWatcher) -
             if k.vk == 37 || c == 'h' { l.full.marked = std.num.min(l.full.marked + 1, most); l.full.seek = true }
             else if k.vk == 39 || c == 'l' { l.full.marked = std.num.max(l.full.marked, 2) - 1; l.full.seek = true }
             else if k.vk == 38 || c == 'k' { l.full.up += 1 } else if k.vk == 40 || c == 'j' { l.full.up -= std.num.min(l.full.up, 1) }
-            else if !l.full_key(k) { for j in i..keys.len() { let _ = l.press(keys[j], j + 1 < keys.len()) }; return .None }
+            else if k.vk < CLICK && !l.full_key(k) { for j in i..keys.len() { let _ = l.press(keys[j], j + 1 < keys.len()) }; return .None }
         }
         l.draw()
         std.sys.Clock.sleep(std.time.millis(30))

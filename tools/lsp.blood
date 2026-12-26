@@ -1,0 +1,353 @@
+/// Code intelligence from language servers that are installed on this PC: where a name is defined and used, what
+/// calls it, its type, and what is wrong with a file. Each server is started once and kept for the session.
+namespace hermes
+
+/// (endings, command, how to get it)
+// shortcut: six languages by hand; read more from config.json when someone needs another.
+const LANG_SERVERS: [(str, str, str); 6] = [
+    (".rs", "rust-analyzer", "rustup component add rust-analyzer"),
+    (".ts .tsx .mts .cts .js .jsx .mjs .cjs", "typescript-language-server --stdio", "npm install -g typescript-language-server typescript"),
+    (".py .pyi", "pyright-langserver --stdio", "npm install -g pyright"),
+    (".go", "gopls", "go install golang.org/x/tools/gopls@latest"),
+    (".c .h .cc .cpp .cxx .hpp", "clangd", "it comes with LLVM"),
+    (".blood", "blood lsp", "it comes with Blood")
+]
+/// A project begins at the topmost folder that has one of these.
+const PROJECT_FILES: [str; 8] = ["Cargo.toml", "tsconfig.json", "package.json", "pyproject.toml", "go.mod", "compile_commands.json", "package.blood", ".git"]
+const SYMBOL_KINDS: [str; 26] = ["file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter"]
+const LSP_ASK_NS: u64 = 60_000_000_000
+/// How long a server may take to read a project before it's asked anyway.
+const LSP_READ_NS: u64 = 120_000_000_000
+const LSP_RESULTS: u64 = 200
+
+const LSP_TOOL: str = r#"{"type":"function","function":{"name":"lsp","description":"Ask a language server about code; more exact than searching for a name. definition, implementation and references: where. hover: type and documentation. callers and calls: which functions call this one, and which it calls. symbols: outline of the file. find: symbols of the whole project by name. diagnostics: errors and warnings in the file.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["definition","implementation","references","hover","callers","calls","symbols","find","diagnostics"]},"path":{"type":"string","description":"The file. For find: any file of that language."},"symbol":{"type":"string","description":"The name as it stands in the file. For find: the name or a part of it."},"line":{"type":"integer","description":"The line it's on. Without it, the first place in the file."}},"required":["action","path"]}}}"#
+
+@derive(std.Json)
+struct LspArgs { action: str, path: str, symbol: str = "", line: u64 = 0 }
+
+pub struct LangServer {
+    /// The command, and the folder it was started for.
+    pub name: str
+    pub root: str
+    child: Vec<std.sys.IoChild>
+    buf: std.bytes.Bytes
+    errors: std.bytes.Bytes
+    next_id: u64 = 1
+    /// Files it was given, with their modified time then.
+    open: Vec<(str, i64)>
+    /// Work it has said it's doing.
+    busy: Vec<str>
+    /// The latest errors and warnings of each file.
+    said: Vec<(str, std.json.Value)>
+}
+
+fn server_for(path: str) -> Option<(str, str)> {
+    let name = std.text.ascii_lower_str(path)
+    for s in LANG_SERVERS { if std.text.split_whitespace(s.0).any({ e => name.ends_with(e) }) { return .Some((s.1.clone(), s.2.clone())) } }
+    .None
+}
+
+/// Whether any of them is installed. Without one the tool isn't offered.
+pub fn has_lang_server() -> bool needs { std.sys.Env, std.sys.Fs } {
+    for s in LANG_SERVERS { if std.sys.which_for(std.path.host_flavor(), std.text.split_whitespace(s.1)[0], .AllowScripts) is .Some(_) { return true } }
+    false
+}
+
+fn language_id(path: str) -> str {
+    let end = std.text.ascii_lower_str(path[std.text.rfind(path, ".") ?? 0..].clone())
+    match end { ".rs" => "rust", ".tsx" => "typescriptreact", ".jsx" => "javascriptreact", ".js" | ".mjs" | ".cjs" => "javascript", ".ts" | ".mts" | ".cts" => "typescript", ".py" | ".pyi" => "python", ".go" => "go", ".c" | ".h" => "c", ".blood" => "blood", _ => "cpp" }
+}
+
+/// A path as an address, and back. Only these four mean something else in one.
+pub fn file_url(path: str) -> str { "file:///${path.replace("\\", "/").replace("%", "%25").replace("#", "%23").replace("?", "%3F").replace(" ", "%20")}" }
+
+pub fn url_file(url: str) -> str {
+    let raw = if url.starts_with("file:///") { url[8..].clone() } else { url.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '%' && hex_byte(raw, i + 1) is .Some(b) { out.push_byte(b); i += 3; continue }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    let path = std.text.from_utf8_lossy(out).replace("/", "\\")
+    if path.len() > 1 && path.byte(1) == ':' { "${std.text.ascii_upper_str(path[0..1].clone())}${path[1..]}" } else { path }
+}
+
+fn hex_byte(s: str, at: u64) -> Option<u8> {
+    let n: u64 = 0
+    for k in at..at + 2 {
+        if k >= s.len() { return .None }
+        let c = s.byte(k)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        n = n * 16 + d.to_u64()
+    }
+    .Some(n.to_u8())
+}
+
+/// Takes the first whole message out of `buf`: a Content-Length header, an empty line, and so many bytes.
+pub fn take_framed(mut buf: std.bytes.Bytes) -> Option<str> {
+    let n = buf.len()
+    let i: u64 = 0
+    while i + 3 < n && !(buf.byte(i) == 13 && buf.byte(i + 1) == 10 && buf.byte(i + 2) == 13 && buf.byte(i + 3) == 10) { i += 1 }
+    if i + 3 >= n { return .None }
+    let all: [u8] = buf
+    let size: u64 = 0
+    for l in std.text.from_utf8_lossy(all[0..i]).split("\n") { if std.text.ascii_lower_str(l).starts_with("content-length:") { size = std.text.parse_u64(l[15..].trim()) ?? 0 } }
+    if n < i + 4 + size { return .None }
+    let text = std.text.from_utf8_lossy(all[i + 4..i + 4 + size])
+    buf.consume(i + 4 + size)
+    .Some(text)
+}
+
+fn LangServer.write(mut s: LangServer, text: str) fails { Failed } {
+    if s.child.is_empty() { fail Failed { msg: "${s.name} isn't running" } }
+    // One that has quit shows it on its output.
+    s.child[0].write_all("Content-Length: ${text.len()}\r\n\r\n$text") ?? ()
+}
+
+fn LangServer.tell(mut s: LangServer, method: str, params: str) fails { Failed } { s.write("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}")? }
+
+/// The next message, or None after a moment without one. Fails once the server is gone.
+fn LangServer.hear(mut s: LangServer) -> Option<std.json.Value> fails { Failed } {
+    if take_framed(mut s.buf) is .Some(text) {
+        let v = std.json.Value.parse(text) ?? return .None
+        return if s.takes(v)? { .None } else { .Some(v) }
+    }
+    let quiet = false
+    let n = try { s.child[0].read_stdout_within(mut s.buf, 30_000_000)? } catch { std.sys.IoError { kind: .TimedOut, .. } => { quiet = true; 0 }, _ => 0 }
+    let _ = s.child[0].read_stderr_within(mut s.errors, 0) ?? 0
+    if s.errors.len() > 4000 { s.errors.consume(s.errors.len() - 4000) }
+    if n == 0 && !quiet || s.buf.len() > MAX_MESSAGE { fail Failed { msg: "${s.name} stopped: ${one_line(std.text.from_utf8_lossy(s.errors), 400)}" } }
+    .None
+}
+
+/// Deals with what isn't an answer: news, and questions of the server's.
+fn LangServer.takes(mut s: LangServer, v: std.json.Value) -> bool fails { Failed } {
+    let method = field(v, "method")
+    if method.is_empty() { return false }
+    let p = dig(v, ["params"])
+    if v.get_view("id") is .Some(id) {
+        // It may ask for one setting or many. There are none.
+        let result = if method == "workspace/configuration" { "[${std.text.join(["null" for _ in 0..dig(p, ["items"]).len()], ",")}]" } else { "null" }
+        s.write("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$result}")?
+        return true
+    }
+    if method == "$/progress" {
+        let token = dig(p, ["token"]).encode()
+        let kind = field(dig(p, ["value"]), "kind")
+        if kind == "begin" { s.busy.push(token) } else if kind == "end" { s.busy = [b.clone() for b in s.busy if b != token] }
+    }
+    if method == "textDocument/publishDiagnostics" {
+        let path = url_file(field(p, "uri"))
+        s.said = [x.clone() for x in s.said if !std.text.eq_ignore_ascii_case(x.0, path)]
+        s.said.push((path, dig(p, ["diagnostics"])))
+    }
+    true
+}
+
+/// Asks and waits. A server that is still reading the project may want to be asked again.
+fn Agent.ask_lsp(mut a: Agent, n: u64, method: str, params: str, watch: std.sys.SignalWatcher) -> std.json.Value
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let until = std.sys.Clock.now() + LSP_ASK_NS
+    while true {
+        let id = a.lsp[n].next_id
+        a.lsp[n].next_id += 1
+        a.lsp[n].write("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")?
+        while true {
+            if std.sys.Clock.now() > until { fail Failed { msg: "${a.lsp[n].name} gave no answer in ${LSP_ASK_NS / 1_000_000_000} seconds" } }
+            if a.live.tick(watch) { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+            let .Some(v) = a.lsp[n].hear()? else { continue }
+            if (dig(v, ["id"]).as_u64() ?? 0) != id { continue }
+            let code = dig(v, ["error", "code"]).as_i64() ?? 0
+            if code == -32801 || code == -32802 { a.lsp_wait(n, 500_000_000, watch)?; break }
+            if code != 0 { fail Failed { msg: one_line(field(dig(v, ["error"]), "message"), 400) } }
+            return dig(v, ["result"])
+        }
+    }
+    .Null
+}
+
+/// Listens until it has nothing more to do for `quiet` ns.
+fn Agent.lsp_wait(mut a: Agent, n: u64, quiet: u64, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let start = std.sys.Clock.now()
+    let last = start
+    while std.sys.Clock.now() - last < quiet && std.sys.Clock.now() - start < LSP_READ_NS {
+        let _ = a.lsp[n].hear()?
+        if !a.lsp[n].busy.is_empty() { last = std.sys.Clock.now() }
+        if a.live.tick(watch) { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+    }
+}
+
+fn project_root(path: str, cwd: str) -> str needs { std.sys.Fs } {
+    let (dir, root) = (path_parent(path), "")
+    while is_inside(dir, cwd) || dir == cwd {
+        for f in PROJECT_FILES { if std.sys.Fs.exists(path_join(dir, f)) ?? false { root = dir.clone(); break } }
+        if dir == cwd || path_parent(dir) == dir { break }
+        dir = path_parent(dir)
+    }
+    if root.is_empty() { if is_inside(path, cwd) { cwd.clone() } else { path_parent(path) } } else { root }
+}
+
+/// The place of the server for `path` in the list, started when it isn't running.
+fn Agent.lang_server(mut a: Agent, path: str, watch: std.sys.SignalWatcher) -> u64
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let .Some((command, get)) = server_for(path) else { fail Failed { msg: "no language server is known for this kind of file. Use search_files" } }
+    let root = project_root(path, a.cwd)
+    for i in 0..a.lsp.len_linear() { if a.lsp[i].name == command && a.lsp[i].root == root { if (a.lsp[i].child[0].try_wait() ?? .None) is .None { return i }; a.drop_lsp(i); break } }
+    let words = std.text.split_whitespace(command)
+    if std.sys.which_for(std.path.host_flavor(), words[0], .AllowScripts) is .None { fail Failed { msg: "${words[0]} isn't installed. The user can get it: $get. Until then use search_files" } }
+    let grant = "lsp $command\n$root"
+    // Reading a project can mean running its build scripts and plugins.
+    if !a.grants.commands.contains(grant) { if a.approve_or_always("  start the language server $command in $root\n  (it may run the project's own build scripts)", "this server here", watch)? { a.grants.commands.push(grant) } }
+    let cmd = program_of(words[0], [words[i].clone() for i in 1..words.len()])?
+    cmd.cwd = root.clone()
+    cmd.env = .Some(plain_env(a.cfg.env_passthrough))
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false })? } catch { e => fail Failed { msg: "couldn't start $command: ${io_text(e)}" } }
+    let running = Vec.new_linear<std.sys.IoChild>()
+    running.push_linear(move child)
+    a.lsp.push_linear(LangServer { name: command, root: root.clone(), child: running, buf: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), open: [], busy: [], said: [] })
+    let n = a.lsp.len_linear() - 1
+    let uri = std.json.encode(file_url(root))
+    try {
+        let _ = a.ask_lsp(n, "initialize", "{\"processId\":null,\"clientInfo\":{\"name\":\"hermes-blood\"},\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":\"project\"}],\"capabilities\":{\"window\":{\"workDoneProgress\":true},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true,\"symbol\":{}},\"textDocument\":{\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"publishDiagnostics\":{},\"definition\":{},\"implementation\":{},\"references\":{},\"callHierarchy\":{},\"synchronization\":{}}}}", watch)?
+        a.lsp[n].tell("initialized", "{}")?
+    } catch { Failed { msg } => { a.drop_lsp(n); fail Failed { msg: if a.stop { msg } else { "$msg. If it isn't fully installed, the user can get it: $get" } } } }
+    n
+}
+
+fn Agent.drop_lsp(mut a: Agent, n: u64) needs { std.sys.Process } {
+    let left = Vec.new_linear<LangServer>()
+    let i: u64 = 0
+    Vec.drain_with(std.mem.replace(mut a.lsp, Vec.new_linear<LangServer>())) { move s => if i == n { end_server(move s) } else { left.push_linear(move s) }; i += 1 }
+    let empty = std.mem.replace(mut a.lsp, move left)
+    drop_servers(move empty)
+}
+
+fn end_server(move s: LangServer) needs { std.sys.Process } { let LangServer { child, .. } = move s; Vec.drain_with(move child) { move c => c.abort() } }
+pub fn drop_servers(move list: Vec<LangServer>) needs { std.sys.Process } { Vec.drain_with(move list) { move s => end_server(move s) } }
+
+/// Gives the server the file as it is now. True when it has something new to read.
+fn LangServer.show(mut s: LangServer, path: str, text: str, time: i64) -> bool fails { Failed } {
+    let old = s.open.find({ o => o.0 == path })
+    if old is .Some(o) { if o.1 == time { return false } }
+    let uri = std.json.encode(file_url(path))
+    if old is .Some(_) { s.tell("textDocument/didClose", "{\"textDocument\":{\"uri\":$uri}}")? }
+    s.said = [x.clone() for x in s.said if !std.text.eq_ignore_ascii_case(x.0, path)]
+    s.open = [o.clone() for o in s.open if o.0 != path]
+    s.open.push((path.clone(), time))
+    s.tell("textDocument/didOpen", "{\"textDocument\":{\"uri\":$uri,\"languageId\":\"${language_id(path)}\",\"version\":${s.next_id},\"text\":${std.json.encode(text)}}}")?
+    true
+}
+
+fn is_word_char(c: u32) -> bool { c == '_' || c > 127 || std.text.is_ascii_alnum(c.to_u8()) }
+
+/// Where `symbol` stands as a word of its own: line and UTF-16 column, both from 0. `line` counts from 1, 0 is any.
+pub fn symbol_place(text: str, symbol: str, line: u64) -> Option<(u64, u64)> {
+    let lines = text.lines()
+    // `a.b::c` is about its last name.
+    let from: u64 = 0
+    for i in 0..symbol.len() { if symbol.byte(i) == '.' || symbol.byte(i) == ':' { from = i + 1 } }
+    let name = symbol[from..].trim().trim_matches("()")
+    if name.is_empty() { return .None }
+    for i in 0..lines.len() {
+        if line > 0 && i + 1 != line { continue }
+        let at: u64 = 0
+        while (try std.text.find_from(lines[i], name, at)) is .Ok(p) {
+            let end = p + name.len()
+            let free = (p == 0 || !is_word_char(lines[i].byte(p - 1).to_u32())) && (end >= lines[i].len() || !is_word_char(lines[i].byte(end).to_u32()))
+            if free { let col: u64 = 0; for c in lines[i][0..p].chars() { col += if c >= 0x10000 { 2 } else { 1 } }; return .Some((i, col)) }
+            at = end
+        }
+    }
+    .None
+}
+
+/// One place as `path:line: its text`. Text of files the user would be asked about stays out.
+fn Agent.place_row(a: Agent, uri: str, range: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = url_file(uri)
+    let line = dig(range, ["start", "line"]).as_u64() ?? 0
+    let shown = if is_inside(path, a.cwd) { path_relative(a.cwd, path) } else { path.clone() }
+    let text = if read_needs_ok(path, a.cwd, a.home) { "" } else { let l = (read_text_file(path) ?? "").lines(); if line < l.len() { ": ${clip(l[line].trim(), 200)}" } else { "" } }
+    "$shown:${line + 1}$text"
+}
+
+fn Agent.place_rows(a: Agent, v: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } {
+    // One place, or a list of them.
+    let all: Vec<std.json.Value> = []
+    if v.is_object() { all.push(v.clone()) } else { for i in 0..v.len() { if v.at_view(i) is .Some(x) { all.push(x.to_owned()) } } }
+    let rows: Vec<str> = []
+    for x in all {
+        let far = field(x, "targetUri")
+        let row = if far.is_empty() { a.place_row(field(x, "uri"), dig(x, ["range"])) } else { a.place_row(far, dig(x, ["targetSelectionRange"])) }
+        if !rows.contains(row) { rows.push(row) }
+        if rows.len() == LSP_RESULTS { rows.push("[only the first $LSP_RESULTS are shown]"); break }
+    }
+    if rows.is_empty() { "Nothing found." } else { std.text.join(rows, "\n") }
+}
+
+/// The outline: each symbol with its line, those inside it further in.
+pub fn outline(v: std.json.Value, deep: u64, mut out: Vec<str>) {
+    for i in 0..v.len() {
+        let .Some(s) = v.at_view(i) else { continue }
+        if out.len() >= LSP_RESULTS * 2 { return }
+        let at = if s.get_view("selectionRange") is .Some(r) { r.to_owned() } else { dig(s, ["location", "range"]) }
+        let kind = std.num.clamp(dig(s, ["kind"]).as_u64() ?? 13, 1, 26)
+        out.push("${"  ".repeat(deep)}${(dig(at, ["start", "line"]).as_u64() ?? 0) + 1}: ${SYMBOL_KINDS[kind - 1]} ${one_line(field(s, "name"), 200)}")
+        if s.get_view("children") is .Some(c) { outline(c, deep + 1, mut out) }
+    }
+}
+
+fn hover_text(v: std.json.Value) -> str {
+    let c = dig(v, ["contents"])
+    if c.as_str() is .Some(s) { return s }
+    if c.is_object() { return field(c, "value") }
+    std.text.join([if c.at_view(i) is .Some(x) { x.as_str() ?? field(x, "value") } else { "" } for i in 0..c.len()], "\n")
+}
+
+pub fn Agent.use_lsp(mut a: Agent, x: LspArgs, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.mark("lsp", "${x.action} ${if x.symbol.is_empty() { x.path } else { x.symbol }}")
+    if !["definition", "implementation", "references", "hover", "callers", "calls", "symbols", "find", "diagnostics"].any({ w => w == x.action }) { fail Failed { msg: "there's no action '${x.action}'" } }
+    let path = full_path(x.path, a.cwd)
+    a.check_read(path, watch)?
+    let text = read_text_file(path)?
+    let time = (try { std.sys.Fs.stat(path)? } catch { e => fail Failed { msg: io_text(e) } }).modified.ns
+    let near = !["symbols", "find", "diagnostics"].any({ w => w == x.action })
+    let place = if !near { (0u64, 0u64) } else if symbol_place(text, x.symbol, x.line) is .Some(p) { p } else { fail Failed { msg: "'${x.symbol}' isn't ${if x.line > 0 { "on line ${x.line} of" } else { "in" }} ${x.path}. Give symbol as it stands there" } }
+    let had = a.lsp.len_linear()
+    let n = a.lang_server(path, watch)?
+    if a.lsp[n].show(path, text, time)? { a.lsp_wait(n, if a.lsp.len_linear() > had { 1_500_000_000 } else { 300_000_000 }, watch)? }
+    let file = "\"textDocument\":{\"uri\":${std.json.encode(file_url(path))}}"
+    let at = "$file,\"position\":{\"line\":${place.0},\"character\":${place.1}}"
+    let out = match x.action {
+        "definition" | "implementation" => { let v = a.ask_lsp(n, "textDocument/${x.action}", "{$at}", watch)?; a.place_rows(v) }
+        "references" => { let v = a.ask_lsp(n, "textDocument/references", "{$at,\"context\":{\"includeDeclaration\":true}}", watch)?; a.place_rows(v) }
+        "hover" => hover_text(a.ask_lsp(n, "textDocument/hover", "{$at}", watch)?)
+        "symbols" => { let rows: Vec<str> = []; outline(a.ask_lsp(n, "textDocument/documentSymbol", "{$file}", watch)?, 0, mut rows); std.text.join(rows, "\n") }
+        "find" => {
+            let v = a.ask_lsp(n, "workspace/symbol", "{\"query\":${std.json.encode(x.symbol)}}", watch)?
+            let rows: Vec<str> = []
+            for i in 0..std.num.min(v.len(), LSP_RESULTS) { if v.at_view(i) is .Some(s) { rows.push("${SYMBOL_KINDS[std.num.clamp(dig(s, ["kind"]).as_u64() ?? 13, 1, 26) - 1]} ${field(s, "name")}  ${a.place_row(field(dig(s, ["location"]), "uri"), dig(s, ["location", "range"]))}") } }
+            std.text.join(rows, "\n")
+        }
+        "diagnostics" => {
+            // Some are found only after the file was read.
+            let until = std.sys.Clock.now() + 10_000_000_000
+            while !a.lsp[n].said.any({ d => std.text.eq_ignore_ascii_case(d.0, path) }) && std.sys.Clock.now() < until { a.lsp_wait(n, 300_000_000, watch)? }
+            let rows: Vec<str> = []
+            for d in a.lsp[n].said { if std.text.eq_ignore_ascii_case(d.0, path) { for i in 0..std.num.min(d.1.len(), LSP_RESULTS) { if d.1.at_view(i) is .Some(e) { rows.push("line ${(dig(e, ["range", "start", "line"]).as_u64() ?? 0) + 1}: ${match dig(e, ["severity"]).as_u64() ?? 1 { 1 => "error", 2 => "warning", _ => "note" }}: ${one_line(field(e, "message"), 500)}") } } } }
+            if !a.lsp[n].said.any({ d => std.text.eq_ignore_ascii_case(d.0, path) }) { "The server reported nothing about this file." } else if rows.is_empty() { "No errors or warnings." } else { std.text.join(rows, "\n") }
+        }
+        _ => {
+            let items = a.ask_lsp(n, "textDocument/prepareCallHierarchy", "{$at}", watch)?
+            let .Some(item) = items.at_view(0) else { fail Failed { msg: "'${x.symbol}' isn't a function there" } }
+            let v = a.ask_lsp(n, "callHierarchy/${if x.action == "callers" { "incomingCalls" } else { "outgoingCalls" }}", "{\"item\":${item.encode()}}", watch)?
+            let rows: Vec<str> = []
+            for i in 0..std.num.min(v.len(), LSP_RESULTS) { let c = dig(v.at_view(i) ?? continue, [if x.action == "callers" { "from" } else { "to" }]); rows.push("${field(c, "name")}  ${a.place_row(field(c, "uri"), dig(c, ["selectionRange"]))}") }
+            std.text.join(rows, "\n")
+        }
+    }
+    a.live.wipe()
+    if out.trim().is_empty() { "Nothing found." } else { squeeze(out.trim(), 30000) }
+}

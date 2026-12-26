@@ -1,0 +1,110 @@
+/// Code in an answer: where it begins and ends, and its remarks, texts and words in their colors.
+namespace hermes
+
+const CODE_WORDS: str = " as async await break case catch class const continue def default do elif else enum except export extends false False finally fn for from func function if impl import in interface is let match mod mut new nil None not null or pass pub raise return self static struct super switch this throw trait true True try type use var void while with yield then fi done echo local end begin and "
+
+/// Where a text stands: in a block of code or a formula, or in neither.
+pub struct Code {
+    /// The signs that opened it, or "$$" for a formula. "" outside.
+    fence: str = ""
+    lang: str = ""
+    /// What ends the remark or text that began on an earlier line.
+    ends: str = ""
+}
+
+@derive(Copy)
+pub enum Edge { None, Opens, Closes }
+
+/// The three or more signs a row of code begins or ends with.
+fn fence_of(t: str) -> str {
+    for c in ["`", "~"] {
+        let n = std.text.skip_bytes(t, 0) { b => b == c.byte(0) }
+        // More of them later in the line: it's code within the line.
+        if n >= 3 && !(c == "`" && t[n..].contains("`")) { return t[0..n].clone() }
+    }
+    ""
+}
+
+/// Whether the line `t`, without what stands before it, opens or closes a block.
+pub fn Code.edge(mut c: Code, t: str) -> Edge {
+    let f = fence_of(t)
+    if c.fence.is_empty() {
+        if t == "$$$$" || t == "\\[" { c.fence = "$$$$"; return .Opens }
+        if f.is_empty() { return .None }
+        c.lang = std.text.ascii_lower_str(std.text.splitn(t[f.len()..].trim(), " ", 2)[0])
+        c.fence = f
+        c.ends = ""
+        return .Opens
+    }
+    let over = if c.fence == "$$$$" { t == "$$$$" || t == "\\]" } else { f.len() >= c.fence.len() && f.starts_with(c.fence[0..1]) && t.len() == f.len() }
+    if over { c.fence = "" }
+    if over { .Closes } else { .None }
+}
+
+fn Code.is_open(c: Code) -> bool { !c.fence.is_empty() }
+
+/// The signs of remarks: (to the end of the line, where a longer one begins, where that ends).
+fn remarks_of(lang: str) -> (str, str, str) {
+    if [" python py sh bash zsh shell console yaml yml toml ruby rb perl r make makefile dockerfile docker elixir nix conf env "].any({ l => l.contains(" $lang ") }) { return ("#", "", "") }
+    if lang == "powershell" || lang == "ps1" || lang == "pwsh" { return ("#", "<#", "#>") }
+    if lang == "sql" { return ("--", "/*", "*/") }
+    if lang == "lua" || lang == "haskell" || lang == "hs" || lang == "elm" { return ("--", "", "") }
+    if lang == "ini" || lang == "asm" || lang == "lisp" || lang == "clojure" { return (";", "", "") }
+    if lang == "tex" || lang == "latex" || lang == "matlab" { return ("%", "", "") }
+    if ["html", "xml", "svg", "vue", "markdown", "md"].any({ l => l == lang }) { return ("", "<!--", "-->") }
+    if lang == "css" { return ("", "/*", "*/") }
+    if lang == "json" || lang == "text" || lang == "txt" || lang == "csv" { return ("", "", "") }
+    if lang.is_empty() { return ("", "", "") }
+    ("//", "/*", "*/")
+}
+
+/// The signs of texts that go over several lines.
+fn long_texts(lang: str) -> Vec<str> {
+    if lang == "python" || lang == "py" { return ["\"\"\"", "'''"] }
+    if ["js", "javascript", "ts", "typescript", "jsx", "tsx", "go", "vue"].any({ l => l == lang }) { return ["`"] }
+    []
+}
+
+/// A line of code, without its place in the row.
+pub fn Ui.code_line(u: Ui, mut c: Code, s: str) -> str {
+    let t = s.trim_start()
+    if c.fence == "$$$$" { return u.paint("$ITALIC${color_code(u.hue(BANNER_TEXT), 38)}", math_text(t)) }
+    if c.lang == "diff" || c.lang == "patch" { return if t.starts_with("+") { u.ink(GOOD, s) } else if t.starts_with("-") { u.ink(BAD, s) } else { u.ink(if t.starts_with("@@") { BANNER_BORDER } else { BANNER_DIM }, s) } }
+    if c.lang.is_empty() && (t.starts_with("#") || t.starts_with("//") || t.starts_with("--")) { return u.ink(BANNER_DIM, s) }
+    let (short, open, close) = remarks_of(c.lang)
+    let texts = long_texts(c.lang)
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if !c.ends.is_empty() {
+            let look = if texts.contains(c.ends) { BANNER_ACCENT } else { BANNER_DIM }
+            let end = std.text.find_from(s, c.ends, i) ?? { out.push(u.ink(look, s[i..].clone())); break }
+            let to = end + c.ends.len()
+            out.push(u.ink(look, s[i..to].clone()))
+            c.ends = ""
+            i = to
+            continue
+        }
+        let rest = s[i..].clone()
+        // In `a#b` and `x--` they aren't remarks.
+        if !short.is_empty() && rest.starts_with(short) && (short == "//" || i == 0 || s.byte(i - 1) == ' ') { out.push(u.ink(BANNER_DIM, rest)); break }
+        if !open.is_empty() && rest.starts_with(open) { c.ends = close.clone(); out.push(u.ink(BANNER_DIM, open)); i += open.len(); continue }
+        let long = [x.clone() for x in texts if rest.starts_with(x)]
+        if !long.is_empty() { c.ends = long[0].clone(); out.push(u.ink(BANNER_ACCENT, long[0])); i += long[0].len(); continue }
+        let b = s.byte(i)
+        let end = i + 1
+        if b == '"' || b == '\'' || b == '`' {
+            while end < s.len() && s.byte(end) != b { end += if s.byte(end) == '\\' && end + 1 < s.len() { 2 } else { 1 } }
+            // One that never closes is an apostrophe, or a lifetime in Rust.
+            if end >= s.len() { out.push(s[i..i + 1]); i += 1; continue }
+            end += 1
+            out.push(u.ink(BANNER_ACCENT, s[i..end].clone()))
+        } else if std.text.is_ascii_alnum(b) || b == '_' {
+            while end < s.len() && (std.text.is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') { end += 1 }
+            let word = s[i..end].clone()
+            out.push(if CODE_WORDS.contains(" $word ") { u.ink(BANNER_BORDER, word) } else { word })
+        } else { end = after(s, i); out.push(s[i..end]) }
+        i = end
+    }
+    out
+}

@@ -1,0 +1,94 @@
+namespace hermes
+
+fn dag_step(title: str, after: Vec<u64>, writes: Vec<str>) -> DagStep { DagStep { title: title.clone(), task: "do $title", after: after.clone(), writes: writes.clone() } }
+/// What is wrong with a plan, or "".
+fn dag_fault(steps: Vec<DagStep>, check: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match try dag_cards("/data", "g1", "a goal", DagPlan { steps: steps.clone(), check: check.clone() }, "/proj") { .Ok(_) => "", .Err(e) => e.msg.clone() }
+}
+
+test "a plan is read out of an answer with words around it" {
+    let p = read_dag("Here:\n```json\n{\"steps\":[{\"title\":\"A\",\"task\":\"t\",\"after\":null}],\"check\":\"npm test\",\"why\":1}\n```")?
+    assert p.steps.len() == 1 && p.steps[0].after.is_empty() && p.check == "npm test"
+    assert (try read_dag("no plan")) is .Err(_) && (try read_dag("{\"steps\":3}")) is .Err(_)
+}
+
+test "a plan that can't work is refused, above all when two steps that run together write the same files" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Env.Test } {
+        for d in ["/data", "/proj/src"] { std.sys.Fs.make_dir_all(d)? }
+        assert dag_fault([dag_step("a", [], ["src/a.js"]), dag_step("b", [], ["src/b.js", "docs/"]), dag_step("c", [1, 2], ["src/a.js"])], "x") == ""
+        for (one, two) in [("src/a.js", "src\\A.js"), ("src/a.js", "src/"), ("src/**/*.js", "./src/x/y.js"), ("*.md", "src/a.js"), (".", "b.txt"), ("src/x/../a.js", "src/a.js")] {
+            assert dag_fault([dag_step("a", [], [one.clone()]), dag_step("b", [], [two.clone()])], "x").contains("steps 1 and 2 can run at the same time and both write $two")
+            assert dag_fault([dag_step("a", [], [one.clone()]), dag_step("b", [1], [two.clone()])], "x") == ""
+        }
+        // Names that only begin the same are different files.
+        assert dag_fault([dag_step("a", [], ["src/a"]), dag_step("b", [], ["src/ab"])], "x") == ""
+        // An order through a third step counts too.
+        assert dag_fault([dag_step("a", [], ["f"]), dag_step("b", [1], []), dag_step("c", [2], ["f"])], "x") == ""
+        assert dag_fault([dag_step("a", [2], []), dag_step("b", [1], [])], "x").contains("wait for each other")
+        assert dag_fault([dag_step("a", [1], [])], "x").contains("wait for each other") && dag_fault([dag_step("a", [0], [])], "x").contains("doesn't exist") && dag_fault([dag_step("a", [9], [])], "x").contains("doesn't exist")
+        for w in ["../out.txt", "/etc/x", ".git/config", ""] { assert !dag_fault([dag_step("a", [], [w.clone()])], "x").is_empty() }
+        assert dag_fault([], "x").contains("0 steps") && dag_fault([dag_step("s$i", [], []) for i in 0..13], "x").contains("13 steps") && dag_fault([dag_step("a", [], [])], " ").contains("no check") && dag_fault([dag_step("", [], [])], "x").contains("title")
+    } }
+}
+
+test "the tree puts each step below the deepest one it waits for, and the check last" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Env.Test } {
+        for d in ["/data", "/proj"] { std.sys.Fs.make_dir_all(d)? }
+        let l = dag_cards("/data", "g1", "a goal", DagPlan { steps: [dag_step("last", [2, 3], []), dag_step("one", [], ["a"]), dag_step("two", [2], ["b"]), dag_step("three", [2], ["c"])], check: "npm test" }, "/proj")?
+        assert std.text.join(["$lead${step_mark(l[i])} ${step_name(l[i])}" for (lead, i) in dag_tree(l)], "|") == "○ 2 one|├─ ○ 3 two|│  └─ ○ 1 last (after 2, 3)|└─ ○ 4 three|○ check: npm test"
+        assert l[4].parents == ["g1.1", "g1.4"]
+        let ask = dag_preview(l, 3)
+        assert ask.starts_with("4 steps, up to 3 at once") && ask.contains("├─ 3 two  →  b") && ask.contains("only reads") && ask.ends_with("  npm test")
+    } }
+}
+
+test "a worker never takes the check or another graph's step, and a failed check is repaired twice at most" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Env.Test } {
+        for d in ["/data", "/proj"] { std.sys.Fs.make_dir_all(d)? }
+        let l = dag_cards("/data", "g1", "a goal", DagPlan { steps: [dag_step("one", [], ["a"]), dag_step("two", [], ["b"])], check: "npm test" }, "/proj")?
+        assert claim_card(mut l, "", "x", 5, 1000) is .None
+        assert claim_card(mut l, "g1", "x", 5, 1000) is .Some(c) && c.id == "g1.1"
+        assert claim_card(mut l, "g1", "y", 5, 1000) is .Some(c) && c.id == "g1.2"
+        assert claim_card(mut l, "g1", "z", 5, 1000) is .None && l[2].status == "todo"
+        // Ctrl+C isn't a failure, a stop by the user is final, and a closed window is noticed.
+        end_run(mut l, 0, "x", BY_CTRL_C, 1001)
+        assert l[0].status == "ready" && l[0].lost == 0
+        end_run(mut l, 1, "y", BY_USER, 1001)
+        assert l[1].status == "blocked"
+        let _ = claim_card(mut l, "g1", "x", 5, 1002)
+        promote(mut l, 1100)
+        assert l[0].status == "running"
+        promote(mut l, 1200)
+        assert l[0].status == "ready" && l[0].lost == 1
+        for i in 0..2 { l[i].status = "done" }
+        for n in 1..3 {
+            promote(mut l, 1300)
+            assert l[2].status == "ready" && claim_card(mut l, "g1", "w", 5, 1300) is .None
+            dag_failed(mut l, 2, "boom $n", 1301)
+            promote(mut l, 1302)
+            assert l[2].status == "todo" && l.len() == 3 + n
+            let fix = l[2 + n].clone()
+            assert fix.id == "g1.r$n" && fix.status == "ready" && fix.check.is_empty() && fix.body.contains("boom $n") && fix.body.contains("a goal") && fix.writes == ["."]
+            l[2 + n].status = "done"
+        }
+        promote(mut l, 1400)
+        dag_failed(mut l, 2, "boom", 1401)
+        assert l[2].status == "blocked" && l.len() == 5
+        // After a look by the user there are two more, with names of their own.
+        act_on_card(mut l, 2, "kanban_unblock", BoardArgs {}, "user", 1402)?
+        promote(mut l, 1403)
+        dag_failed(mut l, 2, "boom", 1404)
+        assert l[2].status == "todo" && l[5].id == "g1.r3" && l[5].title == "Repair 1 of 2"
+    } }
+}
+
+test "a tree of steps keeps its columns, and running steps stay in view" {
+    let ui = Ui { color: true }
+    let crew: Vec<Mate> = [Mate { id: "$i", title: "$i step", mark: if i == 14 { "●" } else { "○" }, lead: if i % 2 == 1 { "└─ " } else { "" }, doing: "news$i" } for i in 0..20]
+    let rows = [bare(r) for r in crew_rows(ui, crew, 0, "", 80, 6)]
+    assert rows.len() == 7 && rows.any({ r => r.starts_with("  ● 14 step") }) && rows.any({ r => r.starts_with("  └─ ○ 15 step") })
+    let at = [std.text.str_width(r[0..std.text.find(r, "news") ?? 0]) for r in [rows[i].clone() for i in 1..7]]
+    assert at.all({ x => x == at[0] })
+    let l = Live { on: true, ui, busy: true, crew }
+    assert l.side_rows(80, 5).len() == 5
+}

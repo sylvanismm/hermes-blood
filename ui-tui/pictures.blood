@@ -1,0 +1,34 @@
+/// Pictures in the chat, as half blocks: each character is two pixels.
+namespace hermes
+
+const PICTURE_COLS: u64 = 64
+const PICTURE_ROWS: u64 = 16
+
+/// Makes it small and prints a line with its size, then the pixels as hex, and dots where nothing is.
+const PICTURE_SMALL: str = """
+Add-Type -AssemblyName System.Drawing
+$$p = [Drawing.Image]::FromFile($$env:HERMES_IN)
+$$k = [Math]::Min(1, [Math]::Min([int]$$env:HERMES_COLS / $$p.Width, [int]$$env:HERMES_ROWS * 2 / $$p.Height))
+$$w = [Math]::Max(1, [int]($$p.Width * $$k)); $$h = [Math]::Max(2, [int]($$p.Height * $$k / 2) * 2)
+$$b = New-Object Drawing.Bitmap $$w, $$h; $$g = [Drawing.Graphics]::FromImage($$b); $$g.InterpolationMode = 'HighQualityBicubic'; $$g.PixelOffsetMode = 'HighQuality'
+$$g.DrawImage($$p, 0, 0, $$w, $$h)
+$$o = New-Object Text.StringBuilder; for ($$y = 0; $$y -lt $$h; $$y++) { for ($$x = 0; $$x -lt $$w; $$x++) { $$c = $$b.GetPixel($$x, $$y); if ($$c.A -lt 32) { [void]$$o.Append('......') } else { [void]$$o.Append('{0:x2}{1:x2}{2:x2}' -f $$c.R, $$c.G, $$c.B) } } }
+"$$w $$h"; $$o.ToString()
+"""
+
+/// The rows of a picture, or none when it can't be drawn.
+pub fn picture_rows(said: str) -> Vec<str> {
+    let lines = said.trim().lines()
+    if lines.len() != 2 { return [] }
+    let size = [std.text.parse_u64(n) ?? 0 for n in std.text.split_whitespace(lines[0])]
+    if size.len() != 2 || size[0] == 0 || size[0] > PICTURE_COLS || size[1] > PICTURE_ROWS * 2 || lines[1].len() != size[0] * size[1] * 6 { return [] }
+    PetArt { cols: size[0], rows: size[1] }.lines(lines[1])
+}
+
+/// Shows a picture the user gave or a tool made. Nobody misses it when that fails.
+pub fn Agent.show_picture(mut a: Agent, path: str, watch: std.sys.SignalWatcher) needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, ConsoleInput } {
+    if !a.live.on || !a.cfg.pictures { return }
+    let cols = std.num.min(PICTURE_COLS, std.num.max(a.ui.width, 20) - 6)
+    let said = try { powershell(PICTURE_SMALL, ["HERMES_IN=$path", "HERMES_COLS=$cols", "HERMES_ROWS=$PICTURE_ROWS"], "", 10, watch)? } catch { Failed { msg: _ } => return }
+    for r in picture_rows(said) { a.live.tell("  $r\n") }
+}

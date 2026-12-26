@@ -1,0 +1,46 @@
+namespace hermes
+
+fn sheet_live() -> Live { Live { on: true, ui: Ui { color: true, width: 109 }, facts: Facts { model: "m" } } }
+fn press_key(vk: u32) -> Key { Key { vk, char: 0 } }
+
+test "a long answer stands on the box, scrolls, and goes for what is typed" {
+    let l = sheet_live()
+    assert !l.open_sheet("Status", "\n  one\n  two\n") && !l.has_sheet()
+    assert l.open_sheet("Status", std.text.join(["  line $i" for i in 0..40], "\n"))
+    let rows = [bare(r) for r in l.sheet_box(80, 25)]
+    assert rows.len() == 20 && rows[1] == "┃  Status   Context   Usage   Config " && rows[3] == "┃  line 0" && rows[19] == "┃  ←→ other views · ↑↓ scroll · 1–15 of 40 · Esc closes"
+    for (w, most) in [(24u64, 2u64), (24, 6), (40, 9), (109, 60)] { let out = l.sheet_box(w, most); assert !out.is_empty() && out.len() <= most && out.all({ r => seen_width(r) <= w }) }
+    let _ = l.sheet_box(80, 25)
+    assert l.sheet_key(press_key(35)) is .Some(.None) && bare(l.sheet_box(80, 25)[17]) == "┃  line 39"
+    // It goes round to both sides.
+    assert l.sheet_key(press_key(39)) is .Some(.Send { s }) && s == "/context"
+    assert l.sheet_key(press_key(37)) is .Some(.Send { s: other }) && other == "/config"
+    // A letter closes it and is for the line, Esc only closes it.
+    assert l.sheet_key(Key { vk: 65, char: 'a' }) is .None && !l.has_sheet()
+    assert l.open_sheet("Todos", "a\nb\nc") && l.sheet_key(press_key(27)) is .Some(.None) && !l.has_sheet()
+    // A diff keeps the window.
+    assert l.open_sheet("Diff", "a\nb\nc") && !l.has_sheet() && l.sheet_box(80, 25).is_empty()
+    assert is_view("/status") && is_view("/ctx") && !is_view("/status now") && !is_view("/model") && Ui { color: false }.pairs([("a", "1"), ("long", "2"), ("no", "")]) == "a     1\nlong  2\n"
+}
+
+test "the goal and the loop keep a row, and the todos hang under the work" {
+    let l = sheet_live()
+    assert l.duty_rows(80).is_empty()
+    l.facts.goal = "ship it"
+    assert bare(l.duty_rows(80)[0]) == "  ○ Goal paused  /goal resume goes on  ship it"
+    l.goal_turn = 3
+    assert bare(l.duty_rows(80)[0]) == "  ● Goal  turn 3 of 20  ship it"
+    l.busy = true
+    l.plan = [Todo { id: "1", content: "Build", status: "completed" }, Todo { id: "2", content: "Export", status: "in_progress" }]
+    assert [bare(r) for r in l.hung_rows(80, 9)] == ["  ⎿  Todos  1/2  Ctrl+T folds", "     ✓ Build", "     ● Export"]
+    assert [bare(r) for r in l.hung_rows(80, 2)] == ["  ⎿  Todos  1/2  ● Export"] && [bare(r) for r in l.side_rows(80, 9)] == ["  ● Goal  turn 3 of 20  ship it"]
+}
+
+test "the parts of the window fill what is used, no more" {
+    for all in [1u64, 7, 1000, 128000] {
+        let n = cells([10, 0, 300, 5, 1], all, 60)
+        let sum: u64 = 0
+        for x in n { sum += x }
+        assert n[1] == 0 && sum == std.num.min((316 * 60 + all / 2) / all, 60)
+    }
+}

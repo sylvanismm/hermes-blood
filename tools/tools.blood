@@ -26,8 +26,8 @@ const CORE_TOOLS: str = r#"
 {"type":"function","function":{"name":"read_file","description":"Read a text file with line numbers ('N|text'), or list a folder. Use this instead of cat or type.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"First line, from 1. Negative reads the last N lines."},"limit":{"type":"integer","description":"Lines to read, 2000 by default."}},"required":["path"]}}},
 {"type":"function","function":{"name":"write_file","description":"Create a file or replace all of it. Read an existing file first, or this refuses. Use patch for small edits.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
 {"type":"function","function":{"name":"patch","description":"Replace old_string with new_string in a file. old_string must match exactly and be unique unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
-{"type":"function","function":{"name":"search_files","description":"Search inside files with a regular expression, or find files by name with target 'files' and a glob such as *.py.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"target":{"type":"string","enum":["content","files"]},"path":{"type":"string"},"file_glob":{"type":"string","description":"Content search only: which file names to look in."},"limit":{"type":"integer"}},"required":["pattern"]}}},
-{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. The folder and environment variables carry over to the next call; aliases, functions and other variables don't, and the file tools stay in the working folder. Variables that look like keys or tokens are left out, unless the user names them in env_passthrough in config.json. The user is asked first unless it only looks or they allowed it before. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Return at once and leave it running, for servers and long jobs. Then use process_manage. It ends when hermes-blood does."},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string","description":"A folder for this command only."}},"required":["command"]}}},
+{"type":"function","function":{"name":"search_files","description":"Search inside files with a regular expression, or find files by name with target 'files' and a glob such as *.py.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"target":{"type":"string","enum":["content","files"]},"path":{"type":"string"},"file_glob":{"type":"string","description":"Content search only: which file names to look in."},"output":{"type":"string","enum":["lines","files","count"],"description":"Content search: matching lines (the default), only the names of files that match, or how often each does."},"context":{"type":"integer","description":"Lines to show around each match, 10 at most."},"limit":{"type":"integer"}},"required":["pattern"]}}},
+{"type":"function","function":{"name":"terminal","description":"Run a Windows PowerShell 5.1 command and get its output. The folder and environment variables carry over to the next call; aliases, functions and other variables don't, and the file tools stay in the working folder. Variables that look like keys or tokens are left out, unless the user names them in env_passthrough in config.json. The user is asked first unless it only looks or they allowed it before. Use the file tools to read, search or edit files.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Return at once and leave it running, for servers and long jobs. Then use process_manage. It ends when hermes-blood does."},"notify":{"type":"boolean","description":"With background: get a message when it ends, instead of waiting for it."},"watch":{"type":"string","description":"With background: a regular expression; also get a message for each line of output that matches. Cover failures too, not only success."},"timeout":{"type":"integer","description":"Seconds, 180 by default, 600 at most."},"workdir":{"type":"string","description":"A folder for this command only."}},"required":["command"]}}},
 {"type":"function","function":{"name":"todo_list","description":"Keep a task list for work with 3 or more steps. Call without todos to read it. One item in_progress at a time; mark an item completed only once it's verified.","parameters":{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]}},"required":["id","content","status"]}},"merge":{"type":"boolean","description":"true updates items by id and adds new ones; false replaces the list."}}}}},
 {"type":"function","function":{"name":"clarify","description":"Ask the user questions when a decision is really theirs. Put the recommended choice first. Leave choices out for an open question.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question"]}}},"required":["questions"]}}},
 {"type":"function","function":{"name":"memory","description":"Save facts that matter in every session. target 'user' is who the user is; 'memory' is your notes on the environment and conventions. All operations apply together and the size limit counts only for the result. Don't store secrets, task progress or things that are easy to find again; procedures belong in a skill.","parameters":{"type":"object","properties":{"target":{"type":"string","enum":["memory","user"]},"operations":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string","enum":["add","patch","remove"]},"content":{"type":"string","description":"The new entry, or what replaces old_text."},"old_text":{"type":"string","description":"For patch and remove: text from exactly one entry."}},"required":["action"]}}},"required":["target","operations"]}}},
@@ -52,6 +52,8 @@ pub struct Agent {
     pub rest: Option<(str, i64, u64)> = .None
     /// The model nearby whose window was looked up.
     pub sized: str = ""
+    /// What each saved server lists, once it was asked.
+    listed: Map<str, Vec<(str, u64)>> = Map.new()
     /// How many fallbacks this turn has used up.
     pub fell: u64 = 0
     pub secrets: Vec<str>
@@ -60,9 +62,15 @@ pub struct Agent {
     pub input: Input
     pub id: str
     pub system: str
+    /// Its replies are shown as Markdown.
+    pub rich: bool = false
     pub msgs: Vec<Msg>
     /// How many of `msgs` are in the session file.
     pub saved: u64 = 0
+    /// What was last kept of the folder and the model, with the session's id.
+    pub stood: str = ""
+    /// The model for the next message only.
+    pub once: Option<Provider> = .None
     /// The size the server last reported, and how many messages that covered.
     pub tokens: u64 = 0
     pub tokens_at: u64 = 0
@@ -80,6 +88,8 @@ pub struct Agent {
     pub jobs: view Jobs
     /// A subagent: it can't start others, change memory or skills, or save its chat.
     pub is_child: bool = false
+    /// Its mark, when what needs a yes can be asked through the agent that started it: see delegate.blood.
+    pub above: str = ""
     /// Files changed by tools, for /rollback.
     pub edits: Vec<FileEdit>
     /// The last question, if it failed before anything came back.
@@ -123,6 +133,8 @@ pub struct Agent {
     pub queue: Vec<str> = []
     /// What the next summary must keep, from /compress TEXT.
     pub focus: str = ""
+    /// The last exchanges that /compress here leaves as they are. 0: it picks by size.
+    keep_turns: u64 = 0
     /// Requests beside the chat, and how much of the last one the server had at hand.
     pub asides: Vec<Aside>
     pub cached: u64 = 0
@@ -131,11 +143,30 @@ pub struct Agent {
     /// What the user ran with `!`, for the model to see with the next message.
     pub ran: Vec<str> = []
     pub plugins: Vec<Plugin> = []
-    /// Voice input ends by itself after a silence.
+    /// Voice input ends by itself after a silence. `voice`: Ctrl+B talks, as the status line shows.
     pub hands_free: bool = false
+    pub voice: bool = false
+    /// The chats of /bg, and those left for one of them. `keeps`: this one is such a chat, so it's saved although it's a child.
+    pub chats: Vec<Beside> = []
+    pub keeps: bool = false
     pub desk: Desk = Desk {}
     /// The open browser, if there is one.
     pub browser: Vec<Browser>
+    /// Language servers that run, and whether any is installed.
+    pub lsp: Vec<LangServer>
+    pub has_lsp: bool = false
+    /// Only looking is allowed: see plan_mode.blood.
+    pub planning: bool = false
+    /// Tasks of /bg's kind that the model started and waits for, and the answers it hasn't seen.
+    pub awaited: Vec<str> = []
+    /// Agents of earlier turns, the newest last.
+    pub past: Vec<Past> = []
+    /// What /loop repeats.
+    pub round: Loop = Loop {}
+    pub news: Vec<str> = []
+    /// The prompt ended for news instead of a message, and how often in a row.
+    pub woken: bool = false
+    pub wakes: u64 = 0
 }
 
 /// The tools offered to the model, as a JSON list.
@@ -164,6 +195,11 @@ pub fn Agent.all_tools(a: Agent) -> str {
     if has_toolset(a.cfg, "kanban") || a.on_card { groups.push(with_lanes(a.cfg, BOARD_TOOLS.trim(), "\"required\":[\"title\",\"assignee\"]")) }
     if !a.is_child { groups.push(with_lanes(a.cfg, DELEGATE_TOOLS.trim(), "\"required\":[\"goal\"]")); groups.push(CRON_TOOL.clone()); groups.push(CODE_TOOL.clone()); groups.push(BROWSER_TOOL.clone()) }
     groups.push(SPEECH_TOOL.clone())
+    if a.far is .None { groups.push(NOTEBOOK_TOOL.clone()) }
+    if a.has_lsp && a.far is .None && a.can_ask { groups.push(LSP_TOOL.clone()) }
+    if a.mcp.len_linear() > 0 { groups.push(RESOURCE_TOOL.clone()) }
+    // Both need someone at this PC.
+    if a.can_ask && !a.is_child && a.editor is .None { groups.push(PLAN_TOOL.clone()); if a.phone is .None { groups.push(NOTIFY_TOOL.clone()) } }
     if a.cfg.image_model is .Some(_) { groups.push(IMAGE_TOOL.clone()) }
     if has_toolset(a.cfg, "video") {
         groups.push(VIDEO_TOOLS.trim())
@@ -172,7 +208,7 @@ pub fn Agent.all_tools(a: Agent) -> str {
     if has_toolset(a.cfg, "vault") && !a.is_child { groups.push(VAULT_TOOL.clone()) }
     if has_toolset(a.cfg, "a2a") && !a.is_child { groups.push(A2A_TOOL.trim()) }
     if has_toolset(a.cfg, "discord") { groups.push(discord_tools()) }
-    if has_toolset(a.cfg, "computer_use") && a.can_ask { groups.push(DESK_TOOL.clone()) }
+    if has_toolset(a.cfg, "computer_use") && a.can_ask && !a.is_child { groups.push(DESK_TOOL.clone()) }
     if has_toolset(a.cfg, "x_search") { groups.push(X_TOOL.clone()) }
     for t in a.offered_tools() { groups.push(t.clone()) }
     "[${std.text.join(groups, ",\n")}]"
@@ -226,7 +262,7 @@ pub fn Agent.run_tool(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWa
     for s in a.secrets { out = out.replace(s, "[secret hidden]") }
     a.tool_ends(call, out)
     a.live.wipe()
-    if a.ui.color { a.show_done(name, out, (std.sys.Clock.now() - start) / 1_000_000, a.edits.len() > edits) }
+    if a.ui.color { a.show_done(name, out, (std.sys.Clock.now() - start) / 1_000_000, a.edits.len() > edits) } else if !a.live.feed.is_empty() { a.send_done(name, out, (std.sys.Clock.now() - start) / 1_000_000, a.edits.len() > edits) }
     a.live.rows = outer
     if a.cfg.verbose == "all" { a.ui.tell("${a.ui.dim(clean(squeeze(out, 3000)))}\n") }
     if !a.cfg.hooks.is_empty() && !a.stop { let _ = a.run_hooks("post_tool_call", name, "$input,\"extra\":{\"result\":${std.json.encode(out)}}", watch) }
@@ -238,7 +274,7 @@ fn Agent.mark(mut a: Agent, name: str, detail: str) needs { ConsoleInput, std.sy
 
 /// The same, with `nice` as the words for a color terminal.
 fn Agent.marks(mut a: Agent, name: str, detail: str, nice: str) needs { ConsoleInput, std.sys.Clock, std.sys.Stdio } {
-    if a.cfg.verbose == "off" { a.live.doing = tool_doing(name, nice); return }
+    if a.cfg.verbose == "off" || a.cfg.verbose == "focus" { if a.cfg.verbose == "focus" { a.live.tips.push("focus") }; a.live.doing = tool_doing(name, nice); return }
     if a.ui.color { a.show_doing(name, nice) } else { say(tool_row(name, clean(one_line(detail, 100)))) }
 }
 
@@ -249,12 +285,31 @@ fn Agent.show_doing(mut a: Agent, name: str, detail: str) needs { ConsoleInput, 
     a.live.doing = tool_doing(name, detail)
 }
 
+/// `a.txt L10-59` for a part of a file.
+fn read_detail(path: str, offset: i64, limit: u64) -> str {
+    if offset <= 1 && limit >= 2000 { return path.clone() }
+    let from = std.num.max(offset, 1).to_u64()
+    "$path L$from-${from + std.num.max(limit, 1) - 1}"
+}
+
+/// A command without the `cd` before it, which says little about what it does.
+fn without_cd(s: str) -> str {
+    let low = std.text.ascii_lower_str(s.trim())
+    if !low.starts_with("cd ") && !low.starts_with("set-location ") { return s.clone() }
+    let line = s.trim().split("\n")[0].clone()
+    let at = std.num.min(line.find("&&") ?? u64.MAX, line.find(";") ?? u64.MAX)
+    if at == u64.MAX { return s.clone() }
+    let rest = s.trim()[at..].clone().trim_matches("&; \n")
+    if rest.is_empty() { s.clone() } else { rest }
+}
+
 fn tool_doing(name: str, detail: str) -> str { "${tool_word(name)} ${clean(one_line(detail, 200))}" }
 
 /// A line under a tool's row. The look of a color terminal has none.
 fn Agent.note(a: Agent, s: str) needs { std.sys.Stdio } { if !a.ui.color { say("  $s\n") } }
 
-fn Agent.show_done(mut a: Agent, name: str, out: str, ms: u64, edited: bool) needs { ConsoleInput, std.sys.Stdio } {
+/// Whether a tool failed, and why in a few words.
+fn Agent.how_ended(a: Agent, name: str, out: str) -> (bool, str) {
     // A no of the user's has been told already, and is no failure of the tool.
     let failed = out.starts_with("error: ") && !out.starts_with("error: the user said no")
     // The row names the file already, so its whole path would only push the reason out.
@@ -263,6 +318,11 @@ fn Agent.show_done(mut a: Agent, name: str, out: str, ms: u64, edited: bool) nee
         let last = std.text.rfind(out, "[exit code ") ?? out.len()
         if last < out.len() && !out[last..].starts_with("[exit code 0") { failed = true; why = "exit ${std.text.splitn(out[last + 11..].clone(), "]", 2)[0]}" }
     }
+    (failed, why)
+}
+
+fn Agent.show_done(mut a: Agent, name: str, out: str, ms: u64, edited: bool) needs { ConsoleInput, std.sys.Stdio } {
+    let (failed, why) = a.how_ended(name, out)
     let rows = std.mem.replace(mut a.live.rows, [])
     if a.live.full.on { a.live.full_done(rows.len(), name, ms, why, failed); rows = [] }
     if rows.is_empty() && failed && !a.live.full.on { rows.push((name.clone(), "")) }
@@ -288,6 +348,7 @@ fn Agent.ask_user(mut a: Agent, what: str, always: str, forever: str, marks: Vec
     if !a.can_ask { fail Failed { msg: "this needs the user's approval, and nobody can be asked in this mode. Not done." } }
     // Only what an answer could cover for longer: secrets, .git and hermes-blood's own folder offer none.
     if (a.yolo || a.cfg.approvals == "off") && (!always.is_empty() || !forever.is_empty()) && !is_ruinous(what) && !touches_secret(what) { return .Once }
+    if !a.above.is_empty() { return a.ask_above(Ask { what: what.clone(), always: always.clone(), forever: forever.clone(), marks: marks.clone() })? }
     if a.live.on && a.editor is .None && a.phone is .None { return a.ask_in_box(what, always, forever, marks, watch)? }
     let what = "$what${std.text.join(["\n  $m" for m in marks], "")}"
     if a.editor is .Some(_) { return a.ask_editor(what, always, forever, watch)? }
@@ -324,7 +385,9 @@ fn Agent.ask_in_box(mut a: Agent, what: str, always: str, forever: str, marks: V
     }
     let said = match choices[n].0 { 'y' => "allowed once", 'a' => "allowed for session", 's' => "added to allowlist", _ => "denied" }
     a.live.owed = false
-    a.live.tell("\n${a.ui.ink(BAR_DIM, "  ${one_line(text, 200)} → $said")}\n")
+    // What stands below an empty line is detail. One row: the terminal would break a longer one at its edge.
+    let (about, room) = (one_line(std.text.splitn(text, "\n\n", 2)[0], 200), std.num.max(a.live.ui.width, 40) - 6 - std.text.str_width(said))
+    a.live.tell("\n${a.ui.ink(BAR_DIM, "  ${if std.text.str_width(about) > room { fit(about, room) } else { about }} → $said")}\n")
     a.live.owed = true
     if choices[n].0 == 't' {
         let .Some(said) = a.live.question([Question { question: "What should be done instead?", choices: [] }], watch) else { a.stop = true; fail Failed { msg: "interrupted by the user. Not done." } }
@@ -346,8 +409,9 @@ fn Agent.remember_file(mut a: Agent, path: str) needs { std.sys.Fs } {
 
 fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
-    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob" || name == "cronjob_manage" || name == "execute_code" || name == "browser") { fail Failed { msg: "a subagent can't use $name" } }
+    if a.is_child && (name == "delegate_task" || name == "memory" || name == "skill_manage" || name == "cronjob" || name == "cronjob_manage" || name == "execute_code" || name == "browser" || name == "lsp" || name == "plan_mode" || name == "notify") { fail Failed { msg: "a subagent can't use $name" } }
     if a.cfg.disabled_tools.contains(name) { fail Failed { msg: "the user turned $name off" } }
+    if a.planning { let why = plan_refuses(name, raw); if !why.is_empty() { fail Failed { msg: why } } }
     match name {
         "read_file" if a.far is .Some(_) => a.read_far(decode_args<ReadArgs>(raw)?, watch)?
         "write_file" if a.far is .Some(_) => { let x = decode_args<WriteArgs>(raw)?; a.write_far(x.path, x.content, watch)? }
@@ -355,10 +419,12 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         "search_files" if a.far is .Some(_) => a.search_far(decode_args<SearchArgs>(raw)?, watch)?
         "read_file" => {
             let x = decode_args<ReadArgs>(raw)?
-            a.mark(name, x.path)
+            a.marks(name, x.path, read_detail(x.path, x.offset, x.limit))
             let path = full_path(x.path, a.cwd)
             a.check_read(path, watch)?
-            let text = read_file(path, x.offset, x.limit)?
+            // One that can't be read as a notebook is shown as it is.
+            let cells = if std.text.ascii_lower_str(path).ends_with(".ipynb") { notebook_text(read_text_file(path)?) ?? "" } else { "" }
+            let text = if cells.is_empty() { read_file(path, x.offset, x.limit)? } else { number_lines(cells, x.offset, x.limit)? }
             a.remember_file(path)
             text
         }
@@ -366,6 +432,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             let x = decode_args<WriteArgs>(raw)?
             a.marks(name, "${x.path} (${count_lines(x.content)} lines)", x.path)
             let path = full_path(x.path, a.cwd)
+            a.in_scope(path)?
             a.check_read(path, watch)?
             if (try std.sys.Fs.stat(path)) is .Ok(now) {
                 if (a.seen.get(path) ?? -1) != now.modified.ns {
@@ -382,6 +449,7 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
             let x = decode_args<PatchArgs>(raw)?
             a.mark(name, x.path)
             let path = full_path(x.path, a.cwd)
+            a.in_scope(path)?
             a.check_read(path, watch)?
             let old = read_text_file(path)?
             let text = replace_text(old, x.old_string, x.new_string, x.replace_all)?
@@ -401,6 +469,11 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         "terminal" => a.run_terminal(decode_args<ShellArgs>(raw)?, watch)?
         "process_manage" => a.manage_jobs(decode_args<ProcessArgs>(raw)?, watch)?
         "delegate_task" => a.delegate(decode_args<DelegateArgs>(raw)?, watch)?
+        "notebook_edit" => a.change_notebook(decode_args<NotebookArgs>(raw)?, watch)?
+        "lsp" => a.use_lsp(decode_args<LspArgs>(raw)?, watch)?
+        "plan_mode" => a.use_plan_mode(decode_args<PlanArgs>(raw)?, watch)?
+        "notify" => a.notify(decode_args<NotifyArgs>(raw)?, watch)?
+        "read_resource" => a.read_resource(decode_args<ResourceArgs>(raw)?, watch)?
         "todo_list" => {
             let x = decode_args<TodoArgs>(raw)?
             a.set_todos(x.todos, x.merge)
@@ -467,7 +540,11 @@ fn Agent.dispatch(mut a: Agent, name: str, raw: str, watch: std.sys.SignalWatche
         "vision_analyze" => {
             let x = decode_args<VisionArgs>(raw)?
             a.mark(name, x.image_path)
-            a.look_at(x, watch)?
+            let path = full_path(x.image_path.trim_matches("\""), a.cwd)
+            let said = a.look_at(x, watch)?
+            // One of the user's own stands above already.
+            if !a.given.contains(path) { a.show_picture(path, watch) }
+            said
         }
         _ if name.starts_with("kanban_") => {
             if !a.on_card && !has_toolset(a.cfg, "kanban") { fail Failed { msg: "the board's tools are off. The user can turn them on with /tools on kanban" } }
@@ -509,7 +586,7 @@ pub fn show_todos(list: Vec<Todo>) -> str {
 }
 
 fn Agent.clarify(mut a: Agent, x: ClarifyArgs, watch: std.sys.SignalWatcher) -> str needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
-    if !a.can_ask || a.editor is .Some(_) { fail Failed { msg: "nobody can be asked in this mode. Decide yourself, or say what you'd need to know." } }
+    if !a.can_ask || a.is_child || a.editor is .Some(_) { fail Failed { msg: "nobody can be asked in this mode. Decide yourself, or say what you'd need to know." } }
     let out: str = ""
     if a.live.on && a.phone is .None && !x.questions.is_empty() {
         a.input.forget()

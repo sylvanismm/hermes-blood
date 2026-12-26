@@ -14,7 +14,7 @@ Two backends, chosen automatically:
   when it hits a 429 and retries once.
 
     python3 reddit.py sub LocalLLaMA [--sort hot|new|top] [--limit N]
-    python3 reddit.py search "hermes agent" [--sub LocalLLaMA] [--sort new] [--limit N]
+    python3 reddit.py search "local agents" [--sub LocalLLaMA] [--sort new] [--limit N]
     python3 reddit.py thread https://www.reddit.com/r/x/comments/abc123/... [--limit N]
     python3 reddit.py user spez [--limit N]
     python3 reddit.py doctor            # which backend is active, and why
@@ -42,7 +42,7 @@ try:  # hardened parser wherever defusedxml is installed (every Hermes environme
 except ImportError:  # a bare Python: stdlib, which never fetches external entities
     from xml.etree.ElementTree import fromstring as _xml_fromstring
 
-USER_AGENT = "hermes-agent/1.0 (reddit-reading skill; +https://github.com/NousResearch/hermes-agent)"
+USER_AGENT = "hermes-blood/1.0 (reddit-reading skill)"
 TIMEOUT = 25
 ATOM = {"a": "http://www.w3.org/2005/Atom"}
 WWW = "https://www.reddit.com"

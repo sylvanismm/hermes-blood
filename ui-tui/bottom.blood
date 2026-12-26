@@ -1,0 +1,118 @@
+/// The bottom of the window, the same in both interfaces: the menu, the one box to type in, and the status line under it.
+namespace hermes
+
+/// The bar on the left of the box and of the menu above it.
+const BAR: str = "┃"
+/// Rows of the menu; the arrows go through the rest.
+const MENU_ROWS: u64 = 10
+
+/// How wide the box is with its edges.
+fn Live.box_width(l: Live) -> u64 { if l.full.on { l.ui.width + 2 } else { std.num.max(l.ui.width, 16) - 1 } }
+
+/// The box to type in, and the row and column of the cursor in it.
+fn Live.type_box(l: Live, w: u64) -> (Vec<str>, u64, u64) {
+    let ui = l.ui
+    let quiet = "$ITALIC${color_code(ui.hue(BANNER_DIM), 38)}"
+    let (sign, hint) = l.sign()
+    let lead = std.text.str_width(sign)
+    let room = std.num.max(w, lead + 12) - lead - 4
+    let (lines, r, c) = lay_out(l.text, l.at, 0, room)
+    let shown = l.lit_rows(lines, room)
+    let from = if r + 1 > TYPE_ROWS { r + 1 - TYPE_ROWS } else { 0 }
+    let to = std.num.min(lines.len(), from + TYPE_ROWS)
+    let bar = ui.ink(if l.asks == "⚠" { WARN } else { ACCENT }, BAR)
+    let out: Vec<str> = [cut_row("$bar ${l.top_row(w - 2)}", w)]
+    for i in from..to {
+        let head = if i > 0 { " ".repeat(lead) } else if l.busy || !l.asks.is_empty() { ui.paint(quiet, sign) } else { ui.ink(PROMPT_INK, sign) }
+        let rest = if i > 0 || !l.text.is_empty() { "" } else { ui.paint(quiet, fit(hint, std.num.min(std.text.str_width(hint), room)).trim_end()) }
+        if i + 1 == lines.len() && l.at == l.text.len() && l.asks.is_empty() && l.pick == 0 {
+            let g = ghost_for(l.text, l.past, l.more)
+            rest.push(ui.paint(color_code(ui.hue(BAR_DIM), 38), fit(g, std.num.min(std.text.str_width(g), room - std.num.min(c, room))).trim_end()))
+        }
+        out.push(cut_row("$bar $head${shown[i]}$rest", w))
+    }
+    out.push(bar)
+    (out, 1 + r - from, std.num.min(2 + lead + c, w - 1))
+}
+
+/// Over the typed text: how long the menu is, and at the right end what the chat is called.
+fn Live.top_row(l: Live, w: u64) -> str {
+    let ui = l.ui
+    let left = if l.menu.len() > MENU_ROWS { ui.ink(BANNER_DIM, "${std.num.max(l.pick, 1)} of ${l.menu.len()}") } else { "" }
+    let title = clean(one_line(l.facts.title, 200))
+    if std.text.str_width(title) > 48 { title = fit(title, 48) }
+    let used = seen_width(left) + std.text.str_width(title)
+    if title.is_empty() || used + 2 > w { return left }
+    "$left${" ".repeat(w - used)}${ui.ink(LABEL, title)}"
+}
+
+// ---- the status line
+
+/// How full the model's window is: `━━━─────── 31% of 128K`, or only the number.
+fn Live.gauge(l: Live, wide: bool) -> str {
+    let ui = l.ui
+    let f = l.facts
+    let percent = std.num.min(f.used * 100 / std.num.max(f.most, 1), 100)
+    let color = if percent >= 95 { BAR_CRITICAL } else if percent > 80 { BAR_BAD } else if percent >= 50 { BAR_WARN } else { BAR_GOOD }
+    let label = ui.ink(color, "${if f.rough { "~" } else { "" }}$percent%")
+    if !wide { return label }
+    let full = (percent + 5) / 10
+    "${ui.ink(color, "━".repeat(full))}${ui.ink(RULE, "━".repeat(10 - full))} $label${ui.ink(BAR_DIM, " of ${short_tokens(f.most)}")}"
+}
+
+/// `● hermes  │  model  │  ━━━━━━━━━━ 31% of 128K  │  2 agents`, and the folder at the right end. What doesn't fit
+/// goes, but never the model.
+fn Live.status(l: Live, w: u64) -> str {
+    let ui = l.ui
+    let f = l.facts
+    let model = ui.ink(BAR_STRONG, clean(f.model))
+    let dot = ui.ink(if l.asks == "⚠" { WARN } else if l.busy { ACCENT } else { BAR_DIM }, "●")
+    if !f.effort.is_empty() && bar_shows(f.fields, "effort") && w >= 60 { model.push(ui.ink(BAR_DIM, " ${f.effort}")) }
+    let left = if w < 44 { "  $dot $model" } else { "  $dot ${ui.ink(BAR_TEXT, clean(f.agent))}${ui.ink(RULE, "  │  ")}$model" }
+    let parts: Vec<str> = []
+    if f.yolo { parts.push(ui.strong(BAR_CRITICAL, "YOLO")) }
+    if f.most > 0 { parts.push(l.gauge(w >= 76)) }
+    let agents = std.num.max(f.tasks, [1u8 for m in l.crew if m.mark == "●" && !m.program].len())
+    if agents > 0 { parts.push(ui.ink(BAR_TEXT, "$agents agent${if agents == 1 { "" } else { "s" }}")) }
+    if f.programs > 0 { parts.push(ui.ink(BAR_TEXT, "${f.programs} running")) }
+    if f.planning { parts.push(ui.ink(BAR_TEXT, "planning")) }
+    if f.voice { parts.push(ui.ink(BAR_TEXT, "voice ctrl+b")) }
+    if f.focus { parts.push(ui.ink(BAR_TEXT, "focus")) }
+    if !l.stash.is_empty() { parts.push(ui.ink(BAR_TEXT, "${l.stash.len()} set aside")) }
+    if f.squeezed > 0 { parts.push(ui.ink(BAR_DIM, "summarized ${f.squeezed}×")) }
+    for x in l.figures(l.drawn) { parts.push(x.clone()) }
+    for p in parts { if seen_width(left) + seen_width(p) + 5 < w { left.push("${ui.ink(RULE, "  │  ")}$p") } }
+    let used = seen_width(left)
+    let room = std.num.min(w - std.num.min(w, used + 5), 36)
+    if room < 12 { return cut_row(left, w) }
+    // While it works, how to stop it matters more than where it is.
+    let right = if l.busy { "${ui.ink(BAR_TEXT, "ctrl+c")}${ui.ink(BAR_DIM, " stop")}" } else {
+        let place = clean(f.place)
+        while std.text.str_width(place) > room { place = "…${place[after(place, if place.starts_with("…") { "…".len() } else { 0 })..]}" }
+        ui.ink(BAR_DIM, place)
+    }
+    "$left${" ".repeat(w - used - seen_width(right) - 2)}$right"
+}
+
+// ---- the menu
+
+/// The menu in at most `most` rows, to stand right above the box. The first row is the one Tab takes, so it's lit from the start.
+fn Live.menu_box(l: Live, w: u64, most: u64) -> Vec<str> {
+    if l.menu.is_empty() || !l.asks.is_empty() || most < 2 || w < 24 { return [] }
+    let ui = l.ui
+    let shown = std.num.min(l.menu.len(), std.num.min(MENU_ROWS, most - 1))
+    let at = std.num.max(l.pick, 1) - 1
+    let from = window_from(at, l.menu.len(), shown)
+    // As wide as the longest of all, so the words don't jump while it scrolls.
+    let names: u64 = 1
+    for m in l.menu { names = std.num.max(names, std.text.str_width(clean(m.1))) }
+    names = std.num.min(names, std.num.min(w / 3, 32))
+    let out: Vec<str> = [""]
+    for i in from..from + shown {
+        let now = i == at
+        let back = if now { color_code(ui.own_hue(MENU_PICKED_BG), 48) } else { "" }
+        let (name, note) = if now { (ui.own_hue(BANNER_TEXT), ui.own_hue(BANNER_TEXT)) } else { (ui.hue(BANNER_TEXT), ui.hue(BANNER_DIM)) }
+        out.push("${ui.ink(if now { ACCENT } else { RULE }, BAR)}${ui.paint("$back${color_code(name, 38)}", " ${fit_dots(clean(l.menu[i].1), names)}")}${ui.paint("$back${color_code(note, 38)}", "    ${fit(clean(l.menu[i].2), w - names - 6)}")}")
+    }
+    out
+}

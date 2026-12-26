@@ -150,8 +150,8 @@ fn Agent.phone_command(mut a: Agent, text: str, watch: std.sys.SignalWatcher) ->
         "/start" | "/help" => "Write what hermes-blood should do, or send a file. While it works, /stop ends it.\n/new, /undo, /retry, /compress, /status, /model [NAME], /sessions, /resume ID, /footer, and /SKILL for a skill. The other commands only work on the PC."
         "/stop" => "Nothing is running."
         "/status" => "${a.cfg.model} at ${a.cfg.provider}\n${thousands(a.used_tokens())} of ${thousands(a.cfg.context_tokens)} tokens, ${a.msgs.len()} messages\nin ${a.cwd}\njobs: ${(load_cron(a.home) ?? []).len()}${if paused_why(a.home).is_empty() { "" } else { "\npaused: ${paused_why(a.home)}" }}"
-        "/model" => { if !rest.is_empty() { a.switch_model(rest)? }; "${a.cfg.model} at ${a.cfg.provider}" }
-        "/undo" => { let n = a.msgs.len(); a.undo(rest)?; if a.msgs.len() < n { "Taken back." } else { "There's nothing to take back." } }
+        "/model" => { if !rest.is_empty() { a.switch_model(rest, watch)? }; "${a.cfg.model} at ${a.cfg.provider}" }
+        "/undo" => { let n = a.msgs.len(); a.undo("$rest -y", watch)?; if a.msgs.len() < n { "Taken back." } else { "There's nothing to take back." } }
         "/retry" => { let t = a.retry_text()?; a.phone_turn(t, watch) }
         "/compress" => if a.compress(watch) { "Summarized: about ${thousands(a.used_tokens())} tokens now." } else { "Nothing was summarized." }
         "/sessions" => { let ids = list_sessions(a.home); std.text.join(["${ids[i]}  ${title_of(a.home, ids[i], load_session(a.home, ids[i]) ?? [])}" for i in 0..std.num.min(ids.len(), 10)], "\n") }

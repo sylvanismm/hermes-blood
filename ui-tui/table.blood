@@ -1,0 +1,97 @@
+/// Tables of an answer. One that is too wide for the window wraps in its columns, or becomes cards.
+namespace hermes
+
+/// A column isn't made narrower than its longest word, up to this.
+const WORD_ROOM: u64 = 20
+
+/// The cells of a row. A `|` in code or behind a backslash belongs to its cell.
+fn split_cells(row: str) -> Vec<str> {
+    let t = row.trim()
+    let out: Vec<str> = []
+    let cell: str = ""
+    let code = false
+    let i: u64 = if t.starts_with("|") { 1 } else { 0 }
+    while i < t.len() {
+        let next = after(t, i)
+        let c = t[i..next].clone()
+        if c == "\\" && t[next..].starts_with("|") { cell.push("|"); i = next + 1; continue }
+        if c == "`" && (code || t[next..].contains("`")) { code = !code }
+        if c == "|" && !code { out.push(cell.trim()); cell = "" } else { cell.push(c) }
+        i = next
+    }
+    if !cell.trim().is_empty() || !t.ends_with("|") { out.push(cell.trim()) }
+    out
+}
+
+/// Whether a row only says how the columns line up.
+fn is_ruler(row: str) -> bool { row.contains("-") && row.replace("-", "").replace(":", "").replace("|", "").trim().is_empty() }
+
+fn cell_rows(s: str, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in wrap_row(s, w) { for f in fold_row(r, w) { out.push(f.clone()) } }
+    out
+}
+
+/// How wide the columns get in `room` columns, two between each. None when even their words don't fit.
+fn column_widths(cells: Vec<Vec<str>>, room: u64) -> Option<Vec<u64>> {
+    let (wide, least): (Vec<u64>, Vec<u64>) = ([], [])
+    for r in cells { for k in 0..r.len() {
+        if k == wide.len() { wide.push(3); least.push(3) }
+        wide[k] = std.num.max(wide[k], seen_width(r[k]))
+        for word in r[k].split(" ") { least[k] = std.num.max(least[k], std.num.min(seen_width(word), WORD_ROOM)) }
+    } }
+    let total: u64 = 0
+    for w in wide { total += w + 2 }
+    // The widest gives way first.
+    while total > room + 2 {
+        let at = wide.len()
+        for k in 0..wide.len() { if wide[k] > least[k] && (at == wide.len() || wide[k] > wide[at]) { at = k } }
+        if at == wide.len() { return .None }
+        wide[at] -= 1
+        total -= 1
+    }
+    .Some(wide)
+}
+
+/// The table in rows of at most `w` columns, with only one line, under the head.
+fn Ui.table(u: Ui, rows: Vec<str>, base: str, w: u64) -> Vec<str> {
+    let rulers = [split_cells(r) for r in rows if is_ruler(r)]
+    let cells = [[u.inline(base, c) for c in split_cells(r)] for r in rows if !is_ruler(r)]
+    if cells.is_empty() { return [] }
+    let look = "$BOLD${color_code(u.hue(BANNER_TITLE), 38)}"
+    let room = std.num.max(w, 6) - 2
+    let out: Vec<str> = []
+    if column_widths(cells, room) is .Some(wide) {
+        let tall: u64 = 0
+        let lines: Vec<str> = []
+        for i in 0..cells.len() {
+            let parts = [cell_rows(if i == 0 { u.words(look, bare(cells[i][k])) } else { cells[i][k].clone() }, wide[k]) for k in 0..cells[i].len()]
+            let high: u64 = 1
+            for p in parts { high = std.num.max(high, p.len()) }
+            if i > 0 { tall = std.num.max(tall, high) }
+            for n in 0..high {
+                let row: str = ""
+                for k in 0..parts.len() {
+                    let s = if n < parts[k].len() { parts[k][n].clone() } else { "" }
+                    let gap = wide[k] - std.num.min(seen_width(s), wide[k])
+                    let how = if !rulers.is_empty() && k < rulers[0].len() { rulers[0][k].clone() } else { "" }
+                    let left = if !how.ends_with(":") { 0 } else if how.starts_with(":") { gap / 2 } else { gap }
+                    row.push("${if k == 0 { "" } else { "  " }}${" ".repeat(left)}$s${" ".repeat(gap - left)}")
+                }
+                lines.push(row)
+            }
+            if i == 0 { lines.push(u.ink(BANNER_DIM, std.text.join(["─".repeat(n) for n in wide], "  "))) }
+        }
+        // Taller ones read better as cards.
+        if tall <= (if wide.len() <= 3 { 8 } else if wide.len() <= 6 { 5 } else { 4 }) || cells.len() == 1 { return ["  $r" for r in lines] }
+    }
+    for i in 1..std.num.max(cells.len(), 2) {
+        if i >= cells.len() { return cell_rows(std.text.join(cells[0], "  "), room) }
+        if i > 1 { out.push(u.ink(BANNER_DIM, "─".repeat(std.num.min(room, 40)))) }
+        for k in 0..cells[i].len() {
+            let name = if k < cells[0].len() { bare(cells[0][k]) } else { "" }
+            for r in cell_rows("${if name.is_empty() { "" } else { "${u.words(look, "$name:")} " }}${cells[i][k]}", room) { out.push(r.clone()) }
+        }
+    }
+    ["  $r" for r in out]
+}

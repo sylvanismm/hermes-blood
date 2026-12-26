@@ -1,0 +1,10 @@
+namespace hermes
+
+test "a failed request is told in plain words" {
+    for (msg, what, help) in [
+        ("HTTP 401: bad key", "rejected the API key", "/retry"), ("HTTP 429: slow down", "rate-limiting", "Wait"), ("HTTP 429: insufficient_quota", "no credit", "/model"), ("HTTP 404: nope", "does not know this model", "/model"),
+        ("HTTP 400: The model `x` does not exist", "does not know this model", "/model"), ("HTTP 400: maximum context length is 8192 tokens", "too long", "/compress"), ("HTTP 500: oops", "internal error", "/retry"), ("HTTP 529: overloaded_error", "overloaded", "Wait"),
+        ("couldn't reach http://x: curl: (28) Operation timed out", "in time", "/retry"), ("couldn't reach http://x: curl: (7) Failed to connect", "could not be reached", "/retry"), ("the reply ended early", "dropped", "/retry"), ("HTTP", "returned an error", "/retry"), ("", "returned an error", "/retry")
+    ] { let t = model_trouble(msg, false); assert t.0.contains(what) && t.1.contains(help) }
+    assert model_trouble("couldn't reach http://localhost:1/v1: curl: (7)", true).0 == "The local model server is not running"
+}

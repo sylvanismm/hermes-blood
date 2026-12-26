@@ -1,0 +1,36 @@
+/// What a failed request means, in plain words, and what to do about it.
+namespace hermes
+
+fn says(m: str, words: Vec<str>) -> bool { words.any({ w => m.contains(w) }) }
+
+/// (what went wrong, what helps) for an error of Agent.ask_model. The words are the original's.
+pub fn model_trouble(msg: str, near: bool) -> (str, str) {
+    let m = std.text.ascii_lower_str(msg)
+    let end = std.text.skip_bytes(m, std.num.min(m.len(), 5)) { b => b >= '0' && b <= '9' }
+    let code = if m.starts_with("http ") { std.text.parse_u64(m[5..end].clone()) ?? 0 } else { 0 }
+    if is_no_credit(msg) || code == 402 { return ("The model provider reports no credit left", "Top up the account or switch with /model.") }
+    if is_overflow(msg) { return ("The conversation is too long for this model", "Run /compress, then /retry.") }
+    if says(m, ["content policy", "content_policy", "content filter", "content_filter"]) { return ("The model provider refused this request (content policy)", "Rephrase and send again.") }
+    if code == 401 || code == 403 || says(m, ["invalid api key", "invalid_api_key", "incorrect api key", "authentication"]) { return ("The model provider rejected the API key", "Fix the key with hermes-blood setup, then /retry.") }
+    if says(m, ["model_not_found", "model not found", "no such model", "not a valid model", "unknown model"]) || code == 404 || says(m, ["model"]) && says(m, ["does not exist", "doesn't exist", "not found"]) { return ("The model provider does not know this model", "Pick another model with /model.") }
+    if code == 429 { return ("The model provider is rate-limiting requests", "Wait a moment, then /retry.") }
+    if code == 503 || code == 529 || says(m, ["overloaded"]) { return ("The model provider is overloaded", "Wait a moment, then /retry.") }
+    if code == 408 || code == 504 || says(m, ["timed out", "timeout", "took over an hour", "too slow"]) { return ("The model provider did not answer in time", "Try /retry; if it keeps happening, switch with /model.") }
+    if code >= 500 { return ("The model provider had an internal error", "Wait a moment, then /retry.") }
+    if says(m, ["certificate", "ssl", "schannel"]) { return ("The connection to the model provider could not be verified (TLS)", "Check the server's certificate and this PC's clock, then /retry.") }
+    if m.starts_with("couldn't reach") { return if near { ("The local model server is not running", "Try /retry once it is up, or switch with /model.") } else { ("The model provider could not be reached", "Check the internet connection, then /retry.") } }
+    if says(m, ["ended early"]) { return ("The connection to the model provider dropped mid-reply", "Send /retry.") }
+    if code == 400 || code == 422 { return ("The model provider rejected the request format", "Try /retry; if it persists, switch with /model.") }
+    ("The model provider returned an error", "Send /retry, or switch with /model.")
+}
+
+/// Says why a turn failed. `cut`: some of the answer came.
+fn Agent.tell_trouble(mut a: Agent, msg: str, cut: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
+    log_error(a.home, msg)
+    // A program that reads this wants one line.
+    if !a.ui.color { say_error(a.ui, msg); return }
+    let (what, help) = model_trouble(msg, is_near(a.cfg.base_url))
+    let raw = msg.replace(" (check your key with: hermes-blood setup)", "")
+    a.ui.tell("${a.ui.ink(BAD, "✗")} ${a.ui.white("$what (${clean(a.cfg.provider)}).")} ${a.ui.dim(if cut { "The answer isn't complete." } else { "Your message was not answered." })}\n")
+    a.ui.tell("${a.ui.dim("Details: ${clean(one_line(raw, 300))}")}\n${a.ui.ink(BANNER_TEXT, help)}\n")
+}

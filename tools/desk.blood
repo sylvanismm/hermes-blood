@@ -233,7 +233,7 @@ fn Agent.ask_desk(mut a: Agent, request: str, watch: std.sys.SignalWatcher) -> D
 }
 
 pub fn Agent.use_computer(mut a: Agent, x: DeskArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let detail = "${x.app}${if x.element > 0 { "[${x.element}] " } else { "" }}${x.keys}${x.value}${x.text}"
     a.mark_sent("computer_use", "${x.action} $detail")
     let op = match x.action { "list_apps" => "list_windows", _ => x.action.clone() }

@@ -1,0 +1,81 @@
+/// Jupyter notebooks: read_file shows one as its cells, and notebook_edit changes one cell and leaves the rest as it is.
+namespace hermes
+
+const NOTEBOOK_TOOL: str = r#"{"type":"function","function":{"name":"notebook_edit","description":"Change one cell of a Jupyter notebook (.ipynb). read_file shows the cells with their numbers; read it first. A changed code cell loses its old output.","parameters":{"type":"object","properties":{"path":{"type":"string"},"action":{"type":"string","enum":["replace","insert","delete"]},"cell":{"type":"integer","description":"The cell's number, from 1. insert puts the new one after it; 0 is the beginning."},"source":{"type":"string","description":"The cell's whole new text."},"cell_type":{"type":"string","enum":["code","markdown"],"description":"code by default for insert; replace keeps what it was."}},"required":["path","action","cell"]}}}"#
+
+@derive(std.Json)
+struct NotebookArgs { path: str, action: str, cell: u64, source: str = "", cell_type: str = "" }
+
+/// A text that may be given as a list of lines.
+fn joined(v: std.json.Value) -> str { if v.as_str() is .Some(s) { s } else { std.text.join([if v.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" } for i in 0..v.len()], "") } }
+
+/// The cells and what they printed.
+pub fn notebook_text(text: str) -> str fails { Failed } {
+    let v = std.json.Value.parse(text) ?? fail Failed { msg: "this notebook isn't valid JSON" }
+    let cells = dig(v, ["cells"])
+    if !cells.is_array() { fail Failed { msg: "this notebook has no cells" } }
+    let out: Vec<str> = []
+    for i in 0..cells.len() {
+        let .Some(c) = cells.at_view(i) else { continue }
+        out.push("--- cell ${i + 1}, ${field(c, "cell_type")} ---\n${joined(dig(c, ["source"]))}")
+        let outs = dig(c, ["outputs"])
+        for k in 0..outs.len() {
+            let .Some(o) = outs.at_view(k) else { continue }
+            let said = match field(o, "output_type") {
+                "stream" => joined(dig(o, ["text"]))
+                "error" => "${field(o, "ename")}: ${field(o, "evalue")}"
+                _ => { let t = joined(dig(o, ["data", "text/plain"])); if t.is_empty() { "[output that isn't text]" } else { t } }
+            }
+            out.push("--- output ---\n${squeeze(said.trim_end(), 4000)}")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn cell_json(kind: str, source: str, id: str, metadata: str) -> str {
+    let lines = std.text.split(source.replace("\r\n", "\n"), "\n")
+    let list = [std.json.encode(if i + 1 < lines.len() { "${lines[i]}\n" } else { lines[i].clone() }) for i in 0..lines.len() if i + 1 < lines.len() || !lines[i].is_empty()]
+    "{\"cell_type\":\"$kind\",${if kind == "code" { "\"execution_count\":null," } else { "" }}${if id.is_empty() { "" } else { "\"id\":${std.json.encode(id)}," }}\"metadata\":$metadata,${if kind == "code" { "\"outputs\":[]," } else { "" }}\"source\":[${std.text.join(list, ",")}]}"
+}
+
+/// The notebook with one cell changed. `id` is for a new cell.
+pub fn edit_notebook(text: str, x: NotebookArgs, id: str) -> str fails { Failed } {
+    let v = std.json.Value.parse(text) ?? fail Failed { msg: "this notebook isn't valid JSON" }
+    let .Object { keys, values } = v else { fail Failed { msg: "this notebook isn't valid" } }
+    let old = dig(v, ["cells"])
+    let n = old.len()
+    if x.cell > n || x.cell == 0 && x.action != "insert" { fail Failed { msg: "there's no cell ${x.cell}: it has $n" } }
+    if !x.cell_type.is_empty() && x.cell_type != "code" && x.cell_type != "markdown" { fail Failed { msg: "cell_type must be code or markdown" } }
+    let cells = [if old.at_view(i) is .Some(c) { c.encode() } else { "" } for i in 0..n]
+    // Cells have an id since format 4.5, and mustn't have one before.
+    let newer = (dig(v, ["nbformat"]).as_u64() ?? 4) > 4 || (dig(v, ["nbformat_minor"]).as_u64() ?? 0) >= 5
+    match x.action {
+        "delete" => { let _ = cells.try_remove(x.cell - 1) ?? "" }
+        "insert" => cells.insert(x.cell, cell_json(if x.cell_type.is_empty() { "code" } else { x.cell_type }, x.source, if newer { id } else { "" }, "{}")) ?? ()
+        "replace" => {
+            let c = old.at_view(x.cell - 1) ?? fail Failed { msg: "there's no cell ${x.cell}" }
+            let meta = dig(c, ["metadata"])
+            cells[x.cell - 1] = cell_json(if x.cell_type.is_empty() { field(c, "cell_type") } else { x.cell_type }, x.source, field(c, "id"), if meta.is_object() { meta.encode() } else { "{}" })
+        }
+        _ => fail Failed { msg: "action must be replace, insert or delete" }
+    }
+    let parts = ["${std.json.encode(keys[i])}:${if keys[i] == "cells" { "[${std.text.join(cells, ",")}]" } else { values[i].encode() }}" for i in 0..keys.len()]
+    "${std.json.format_pretty("{${std.text.join(parts, ",")}}") ?? fail Failed { msg: "the change would break the notebook" }}\n"
+}
+
+pub fn Agent.change_notebook(mut a: Agent, x: NotebookArgs, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Random, ConsoleInput, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
+    a.mark("notebook_edit", "${x.path} ${x.action} ${x.cell}")
+    if a.far is .Some(_) { fail Failed { msg: "notebook_edit works only on this PC" } }
+    let path = full_path(x.path, a.cwd)
+    if !std.text.ascii_lower_str(path).ends_with(".ipynb") { fail Failed { msg: "that isn't a notebook. Use patch" } }
+    a.in_scope(path)?
+    a.check_read(path, watch)?
+    let now = try { std.sys.Fs.stat(path)? } catch { e => fail Failed { msg: io_text(e) } }
+    if (a.seen.get(path) ?? -1) != now.modified.ns { fail Failed { msg: "you haven't read the current version of $path. Read it first: cells are found by their number" } }
+    let text = edit_notebook(read_text_file(path)?, x, new_mark()?[1..9].clone())?
+    if write_needs_ok(path, a.cwd, a.home) { a.approve_write(path, "  ${x.action} cell ${x.cell} of $path\n${squeeze(x.source, 20000)}", watch)? }
+    a.save_edit(path, text)?
+    a.remember_file(path)
+    "Changed $path: ${x.action} cell ${x.cell}."
+}

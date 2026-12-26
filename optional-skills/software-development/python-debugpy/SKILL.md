@@ -2,7 +2,6 @@
 name: python-debugpy
 description: "Debug Python: pdb REPL + debugpy remote (DAP)."
 version: 1.0.0
-author: Hermes Agent
 license: MIT
 platforms: [linux, macos]
 metadata:
@@ -143,7 +142,7 @@ For long-lived processes: Hermes gateway, tui_gateway, a daemon, a process that'
 
 For Hermes, use a separate development checkout and data home, not a live
 production generation. Follow the
-[PM developer workflow](https://hermesagent.com/docs/reference/package-management#developer-workflow)
+PM developer workflow
 and activate that checkout — PowerShell: `. .\activate.ps1`. The declared `dev`
 extra includes debugpy, which PM activation does not sync (`all` excludes it).
 Through `terminal`, build a fresh, caller-owned debug/test environment with the
@@ -256,7 +255,7 @@ This is fine for one-off automation but painful as an interactive UX.
   "connect": { "host": "127.0.0.1", "port": 5678 },
   "justMyCode": false,
   "pathMappings": [
-    { "localRoot": "${workspaceFolder}", "remoteRoot": "<hermes-agent-repo>" }
+    { "localRoot": "${workspaceFolder}", "remoteRoot": "<hermes-blood-repo>" }
   ]
 }
 ```

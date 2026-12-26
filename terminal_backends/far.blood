@@ -67,11 +67,11 @@ fn Agent.run_far(mut a: Agent, x: ShellArgs, watch: std.sys.SignalWatcher) -> st
         let stop = false
         f.start(watch, mut stop) { a.live.tick(watch) }?
         a.live.wipe()
-        let job = a.jobs.start(x.command, f.client(FAR_RUN.replace("LIMIT", "0"))?, "${std.enc.base64_str(std.bytes.of_str(script), .Standard)}\n")?
+        let job = a.jobs.start(x.command, f.client(FAR_RUN.replace("LIMIT", "0"))?, "${std.enc.base64_str(std.bytes.of_str(script), .Standard)}\n", x.notify, line_matcher(x.watch)?)?
         f.jobs.push((job.clone(), id))
         a.far = .Some(f)
         a.note("started as $job")
-        return "Started as $job. Use process_manage to read it, wait for it or stop it."
+        return started_text(job, x)
     }
     let limit = if x.timeout == 0 || x.timeout > 600 { 600 } else { x.timeout }
     let end = a.in_far(script, id, limit, watch)?
@@ -213,7 +213,7 @@ pub fn far_search(x: SearchArgs) -> str {
     let start = "[ -e $root ] || { echo \"E there's no such file or folder\"; exit; }\n"
     if x.target == "files" { return "${start}find $root \\( -name .git -o -name node_modules -o -name __pycache__ -o -name .venv -o -name target \\) -prune -o -type f -name ${sh_quote(x.pattern)} -print 2>/dev/null | head -n $max" }
     let only = if x.file_glob.is_empty() { "" } else { " --include=${sh_quote(x.file_glob)}" }
-    "${start}m=-E; echo a | grep -qP a 2>/dev/null && m=-P\ngrep -rnI $$m $FAR_SKIP$only -e ${sh_quote(x.pattern)} -- $root 2>&1 | cut -c 1-400 | head -n $max"
+    "${start}m=-E; echo a | grep -qP a 2>/dev/null && m=-P\ngrep -r${match x.output { "files" => "l", "count" => "c", _ => "n" }}I${if x.context > 0 && x.output == "lines" { " -C ${std.num.min(x.context, 10)}" } else { "" }} $$m $FAR_SKIP$only -e ${sh_quote(x.pattern)} -- $root 2>&1${if x.output == "count" { " | grep -v ':0$$'" } else { "" }} | cut -c 1-400 | head -n $max"
 }
 
 fn Agent.search_far(mut a: Agent, x: SearchArgs, watch: std.sys.SignalWatcher) -> str

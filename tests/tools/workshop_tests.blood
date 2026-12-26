@@ -6,3 +6,5 @@ test "how a project is tested, and what its lock files name" {
     assert locked_packages("package-lock.json", "{\"packages\":{\"\":{\"version\":\"1\"},\"node_modules/a/node_modules/@b/c\":{\"version\":\"2.0\"}}}") == [("@b/c", "2.0", "npm")]
     assert locked_packages("requirements.txt", "a[x]==1.2 ; python_version > '3' # hi\nb>=2") == [("a", "1.2", "PyPI")] && locked_packages("Cargo.lock", "[[package]]\nname = \"s\"\nversion = \"0.1\"\n") == [("s", "0.1", "crates.io")]
 }
+
+test "a worktree is named by its folder" { assert tree_name("C:\\x y\\.worktrees\\side") == "side" && tree_name("C:/x/.worktrees/w1") == "w1" }

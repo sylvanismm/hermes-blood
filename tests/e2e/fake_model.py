@@ -1,7 +1,7 @@
 """Fake OpenAI-compatible streaming server for end-to-end checks. Usage: fake_model.py PORT LOGFILE
 
 Replies are chosen by the last user message:
-  "slow"           ten words, 0.3 s apart
+  "slow"           ten words, 0.3 s apart; "slower" 25 of them
   "tool NAME JSON" one call to that tool, then a closing line once its result comes back
   "fail"           HTTP 500        "cut"  stream ends without a finish
   "bad"            HTTP 400        "later"  HTTP 429 asking to wait an hour
@@ -12,6 +12,8 @@ Every request body is appended to LOGFILE as one JSON line (the key only as "aut
                    unless reasoning comes back), noreason (HTTP 400 if it does), badargs (broken arguments), null ("error": null)
   a subagent's task counts by its first line
   a kanban worker does what the line "DO: ..." of its card says
+  a step of /flow too, and then it completes its card; a repair does what follows "REPAIR: " in the goal; the plan is what
+  follows "PLAN: " there, and "REPLAN: " once a plan was turned down
   a request for a title gets "Named by the model", or "Friendly greeting" for "hi"; one for the next message gets "run the tests"
   "leak FORM NAME JSON" the same call as "tool", but written into the answer. FORM: json, tags, bare, talk (an example in a sentence)
 /ol, /lc and /ls before /v1 are Ollama (4096 tokens, once it loaded the model), llama.cpp (100000) and LM Studio (5000).
@@ -98,10 +100,20 @@ class H(BaseHTTPRequestHandler):
         if host == "api.twilio.com" and self.command == "GET": self.note_web(); return ok({"messages": apps["sms"][::-1]})
         if path.endswith(":pull"): n = apps["google"][:]; return ok({"receivedMessages": [{"ackId": str(i), "message": {"data": base64.b64encode(json.dumps(m).encode()).decode()}} for i, m in enumerate(n)]})
         if path.endswith(":acknowledge"): self.note_web(); del apps["google"][:len(json.loads(raw)["ackIds"])]; return ok({})
+        if m := re.match(r"/discord\.com/api/v10/(users/@me/guilds|guilds/11111|channels/22222)(.*)", path):
+            self.note_web(how=self.command, post=json.loads(raw or b"null"), key=self.headers.get("Authorization")); end = m[2].split("/")[-1]
+            if self.command in ("PUT", "DELETE"): return ok("")
+            return ok({"messages": [{"id": "55555", "timestamp": "2026-01-02T03:04:05", "author": {"username": "kim"}, "content": "hello server"}], "pins": [], "search": [{"user": {"id": "66666", "username": "kim"}, "nick": "K"}],
+                "channels": [{"id": "22222", "type": 0, "name": "general"}], "roles": [{"id": "33333", "name": "mods"}], "threads": {"id": "77777"}}.get(end, [{"id": "11111", "name": "My server"}] if "@me" in path else {"id": "seen"}))
+        if host == "api.osv.dev": self.note_web(post=raw.decode()); return ok({"results": [{"vulns": [{"id": "GHSA-bad"}]} if q["package"]["name"] == "left-pad" else {} for q in json.loads(raw)["queries"]]})
+        if host == "api.x.ai":
+            if self.command == "GET": return ok({"status": "done", "video": {"url": f"http://img.test:{PORT}/film"}})
+            self.note(json.loads(raw)); return ok({"request_id": "x1"} if "/videos/" in path else {"output": [{"content": [{"type": "output_text", "text": "People like it", "annotations": [{"url": "https://x.com/kim/1"}]}]}]})
         if host not in ("api.twilio.com", "ntfy.out", "oauth2.googleapis.com", "login.microsoftonline.com", "smba.trafficmanager.net", "chat.googleapis.com", "graph.facebook.com", "api.line.me"): return False
         self.note_web(post=raw.decode(), key=self.headers.get("Authorization")); return ok({"access_token": "tok-" + host.split(".")[1], "expires_in": 3600})
 
-    def do_DELETE(self): self.cloud(None)
+    def do_DELETE(self): self.cloud(None) or self.app(b"")
+    def do_PUT(self): self.app(b"")
 
     def log_message(self, *a): pass
 
@@ -112,7 +124,7 @@ class H(BaseHTTPRequestHandler):
 
     def models(self):
         self.note({"model": "(list)"})
-        models = [{"id": "sized", "max_input_tokens": 222000, "max_tokens": 64000} if "anthropic" in self.path else {"id": "sized", "context_length": 65536}, {"id": "unsized"}]
+        models = [{"id": "sized", "max_input_tokens": 222000, "max_tokens": 64000} if "anthropic" in self.path else {"id": "sized", "context_length": 65536}, {"id": "unsized"}] + ([{"id": "painter"}, {"id": "Found-One-1214"}] if self.path.startswith("/more/") else [])
         out = json.dumps({"data": models}).encode()
         self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
 
@@ -127,6 +139,7 @@ class H(BaseHTTPRequestHandler):
     def picture(self, png): self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Content-Length", str(len(png))); self.end_headers(); self.wfile.write(png)
 
     def do_GET(self):
+        if self.path == "/catalog.json": self.note_web(); return self.give("application/json", json.dumps({f"maker/{n}": {"limit": {"context": c}, "modalities": {"output": [k]}} for n, c, k in [("found-one", 300000, "text"), ("unsized", 400000, "text"), ("painter", 0, "image")]}))
         if self.path == "/ls/api/v0/models": return self.give("application/json", json.dumps({"data": [{"id": "windowls", "state": "loaded", "max_context_length": 200000, "loaded_context_length": 5000}]}))
         if self.path.endswith("/api/v0/models"): return self.refuse(404)
         if self.path.partition("?")[0].endswith("/models"): return self.models()
@@ -145,6 +158,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.endswith("/getUpdates"): return self.give("application/json", json.dumps({"ok": True, "result": [{"update_id": 1, "message": {"message_id": 1, "text": "hi", "chat": {"id": -1001234567890, "type": "private", "first_name": "Kim", "username": "kim1"}}}, {"update_id": 2, "poll": {}}]}))
         if "/api.search.brave.com/" in self.path: return self.give("application/json", json.dumps({"web": {"results": [HIT]}}))
         if self.path == "/pic": return self.picture(PNG)
+        if self.path == "/film": return self.give("video/mp4", "the film")
         # A gallery of pets: red when idle, green when it waves, blue otherwise.
         if self.path == "/api/manifest": self.send_response(302); self.send_header("Location", "/pets.json"); self.send_header("Content-Length", "0"); return self.end_headers()
         if self.path == "/pets.json": return self.give("application/json", json.dumps({"pets": [{"slug": s, "displayName": n, "kind": "creature", "spritesheetUrl": f"http://{h}.test:{PORT}/sheet.png", "petJsonUrl": f"http://{h}.test:{PORT}/pet.json"} for s, n, h in [("blob", "Blob", "petdex"), ("far", "Far Away", "evil"), ("../up", "Up", "petdex")]]}))
@@ -205,6 +219,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/anthropic/v1/messages": return self.claude(body)
         if self.path == "/v1/responses": return self.openai_responses(body)
         msgs = body["messages"]
+        if '"video_url"' in json.dumps(msgs[-1]): return self.give("application/json", json.dumps({"choices": [{"message": {"content": "I see " + msgs[-1]["content"][1]["video_url"]["url"][:30]}}]}))
         if isinstance(msgs[-1]["content"], list):
             text, image = msgs[-1]["content"]
             kind, data = image["image_url"]["url"].removeprefix("data:").split(";base64,")
@@ -218,7 +233,14 @@ class H(BaseHTTPRequestHandler):
         user = next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
         if "\n\nTask: " in user: user = user.split("\n\nTask: ")[1].split("\n")[0]
         user = user.split("\n\n[added by a hook")[0]
-        if user.startswith("You are a worker on a kanban board"): user = next((l.split("DO: ", 1)[1] for l in user.splitlines() if "DO: " in l), user)
+        if not user.startswith("[note from"): user = user.split("\n\n[note from hermes-blood")[0]
+        if "Agents worked on the goal below" in user: user = user.split("REPAIR: ")[1].split("\n")[0].split(" END: ")[0]
+        if user.startswith(("You are a worker on a kanban board", "You are the planner of a kanban board")): user = next((l.split("DO: ", 1)[1] for l in user.splitlines() if "DO: " in l), user)
+        if re.match(r"The card g\w+\.\w+ is still open", user): user = 'tool kanban_complete {"summary": "did my step"}'
+        if re.match(r"The card t_\w+ is still open", user) and any("You are the planner of a kanban board" in str(m["content"]) for m in msgs) and "Added t_" in str(msgs): user = 'tool kanban_complete {"summary": "split it"}'
+        if msgs[0]["content"].startswith("You plan work for agents"): user = "echo: " + re.search(("REPLAN: " if "Your last plan" in user else " PLAN: ") + r"(\{.*?\})(?= [A-Z]+: |\n)", user)[1]
+        if user.startswith("late "): user = user[5:]; time.sleep(2 if msgs[-1]["role"] == "user" else 0)
+        ponders = user.startswith("ponder "); user = user[7:] if ponders else user
         if user == "fail": return self.refuse(500)
         if user == "bad": return self.refuse(400)
         if user == "later": return self.refuse(429, 3600)
@@ -228,6 +250,7 @@ class H(BaseHTTPRequestHandler):
             n = sum(k == (body["model"], "judge") for k in judged); judged.append((body["model"], "judge"))
             user = "echo: " + json.dumps({"verdict": "blocked" if "ask me" in user else "done" if n else "continue", "reason": "because"})
         if user.startswith("[/loop, run 1] once"): user = "echo: fine\nLOOP_COMPLETE"
+        if re.match(r"\[/loop, run \d+\] slow", user): user = user.split("] ", 1)[1].split("\n")[0]
         if "A side question from the user" in user: user = "echo: aside: " + ("knows" if "secret plan" in user else "blank")
         quirk = user[6:] if user.startswith("quirk ") else ""
         echoed = any(m.get("reasoning_content") or m.get("reasoning_details") for m in msgs)
@@ -243,6 +266,8 @@ class H(BaseHTTPRequestHandler):
         if flaky == "drop": return self.connection.shutdown(2)
         self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
         if flaky == "empty": return
+        if ponders and last["role"] == "user":
+            for s in ["first I look at it\n", "then I ", "decide"]: self.ev({"reasoning_content": s}); time.sleep(.6)
         if flaky == "stream":
             self.wfile.write(b'data: {"error":{"code":502,"message":"upstream is down"}}\n\n')
             return
@@ -270,8 +295,8 @@ class H(BaseHTTPRequestHandler):
                 "tags": f"<think>let me see</think><tool_call>\n<function={name}>\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in json.loads(args).items()) + "</function>\n</tool_call>"}[form]
             self.text([whole[i:i + 5] for i in range(0, len(whole), 5)])
         elif user.startswith("echo: "): self.text([user[6:]])
-        elif user == "slow":
-            self.text([f"word{i} " for i in range(10)], 0.3)
+        elif user in ("slow", "slower"):
+            self.text([f"word{i} " for i in range(10 if user == "slow" else 25)], 0.3)
         elif user == "cut":
             self.ev({"content": "partial"})
             return

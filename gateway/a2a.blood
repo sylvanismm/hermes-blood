@@ -123,7 +123,7 @@ fn ask_peer(home: str, p: Peer, message: str, context: str, pinned: str, watch: 
 
 /// Asks several at once, each in a hermes-blood of its own: (name, whether it worked, answer).
 fn Agent.ask_peers(mut a: Agent, list: Vec<Peer>, message: str, first: bool, watch: std.sys.SignalWatcher) -> Vec<(str, bool, str)>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, ConsoleInput, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let exe = own_exe()?
     let jobs = Vec.new_linear<Job>()
     for p in list {
@@ -147,7 +147,7 @@ fn Agent.ask_peers(mut a: Agent, list: Vec<Peer>, message: str, first: bool, wat
 }
 
 pub fn Agent.use_a2a(mut a: Agent, x: A2aArgs, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     a.mark_sent("a2a", "${x.action} ${x.agent}${x.capability} ${x.message}${x.context_id}")
     let peers = load_peers(a.home)?
     if x.action == "list" {

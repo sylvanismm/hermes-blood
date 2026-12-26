@@ -1,0 +1,59 @@
+namespace hermes
+
+fn bottom() -> Live { Live { on: true, ui: Ui { color: true, width: 109 }, facts: Facts { model: "m", used: 60000, most: 100000, place: "C:\\some\\very\\long\\folder\\that\\is\\cut", title: "Named" } } }
+
+test "the status line leaves out what doesn't fit, but never the model" {
+    let l = bottom()
+    let wide = bare(l.status(108))
+    assert wide.starts_with("  ● hermes  │  m  │  ━━━━━━━━━━ 60% of 100K  ") && wide.ends_with("  C:\\some\\very\\long\\folder\\that\\is\\cut") && bare(l.status(80)).contains("  …")
+    assert seen_width(l.status(108)) == 106
+    assert bare(l.status(60)).starts_with("  ● hermes  │  m  │  60%") && bare(l.status(24)).starts_with("  ● m  │  60%")
+    l.facts.yolo = true
+    l.facts.tasks = 2
+    l.busy = true
+    assert bare(l.status(108)).contains("m  │  YOLO  │  ━") && bare(l.status(108)).contains("│  2 agents") && bare(l.status(108)).ends_with("ctrl+c stop")
+    for w in 1..120 { let s = l.status(w); assert seen_width(s) <= std.num.max(w, 1) }
+}
+
+test "the box closes around what is typed, and the cursor stands in it" {
+    let l = bottom()
+    let (rows, r, c) = l.type_box(60)
+    assert rows.len() == 3 && r == 1 && c == 2 && rows.all({ x => bare(x).starts_with("┃") }) && seen_width(rows[0]) == 60 && bare(rows[0]).ends_with("  Named")
+    l.text = "a".repeat(60)
+    l.at = 60
+    let (more, r2, c2) = l.type_box(60)
+    assert more.len() == 4 && r2 == 2 && c2 == 6 && more.all({ x => seen_width(x) <= 60 })
+    for w in 12..40 { assert l.type_box(w).0.all({ x => seen_width(x) <= w }) }
+}
+
+test "/ lists every command by name, and the lit one stays in view" {
+    let all = menu_for("/", [("a-skill-with-a-long-name", "x")])
+    assert all.len() == COMMANDS.len + 1 && all[0].0 == "/a-skill-with-a-long-name" && !all.any({ m => m.0 == "/reset" }) && menu_for("/res", []).any({ m => m.0 == "/reset" })
+    for i in 1..all.len() { assert all[i - 1].0 < all[i].0 }
+    let l = bottom()
+    l.menu = all.clone()
+    for (w, most) in [(24u64, 3u64), (80, 20), (109, 99)] {
+        for pick in 0..all.len() + 1 {
+            l.pick = pick
+            let rows = l.menu_box(w, most)
+            assert rows.len() == std.num.min(most - 1, MENU_ROWS) + 1 && rows.all({ x => seen_width(x) <= w })
+            assert rows.any({ x => x.contains(l.ui.ink(ACCENT, BAR)) && bare(x).contains(fit_dots(all[std.num.max(pick, 1) - 1].1, std.num.min(w / 3, 25)).trim_end()) })
+        }
+    }
+    assert bare(l.top_row(60)).starts_with("${all.len()} of ${all.len()}  ")
+}
+
+test "what goes on stands under the chat, the blank rows between it and the box" {
+    let l = bottom()
+    l.busy = true
+    l.doing = "Thinking"
+    l.crew = [Mate { id: "1", title: "Docs", doing: "Read a.txt" }]
+    let (rows, row, _, head) = l.frame(0, 30)
+    assert head == 2 && bare(rows[1]).contains("Thinking") && rows[2].is_empty() && bare(rows[l.crew_y]).contains("● Docs") && bare(rows[row]).starts_with("┃")
+    let more = with_gap(rows, head, 5)
+    assert more.len() == rows.len() + 5 && more[1] == rows[1] && more[2..7].to_vec().all({ r => r.is_empty() }) && more[row + 5] == rows[row]
+    // In a low window it is the last to go.
+    for h in 1..12 { let (r, _, _, _) = l.frame(0, h); assert r.len() <= std.num.max(h, 5) && (h < 6 || r.any({ x => bare(x).contains("Thinking") })) }
+    l.asks = "⚠"
+    assert l.frame(0, 30).3 == 0
+}

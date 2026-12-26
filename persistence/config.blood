@@ -8,6 +8,8 @@ pub struct Config {
     pub model: str = ""
     /// The model's context window in tokens. Long chats are summarized at half of it.
     pub context_tokens: u64 = 128000
+    /// The server and model that number was looked up for, as a hash.
+    @std.Json(omit_empty: true) pub sized: str = ""
     /// Commands that run without asking, such as `npm test` or `cargo build *`. Only the user adds to it: by hand, or with a yes.
     @std.Json(omit_empty: true) pub allow_commands: Vec<str> = []
     /// Environment variables that look like keys but that commands and scripts may have, such as "GH_TOKEN".
@@ -55,15 +57,28 @@ pub struct Config {
     @std.Json(omit_empty: true) pub skin: str = ""
     /// "tui" is the interface that takes the whole window.
     @std.Json(omit_empty: true) pub interface: str = ""
-    /// How much of the tools' work is shown: "off", "" or "all".
+    /// "off" leaves the mouse to the terminal, also where the chat takes the whole window.
+    @std.Json(omit_empty: true) pub mouse: str = ""
+    /// How the model's thinking shows: "hide", "full" or "", which is the start of it.
+    @std.Json(omit_empty: true) pub thoughts: str = ""
+    /// How much of the tools' work is shown: "off", "focus", "" or "all".
     @std.Json(omit_empty: true) pub verbose: str = ""
     /// Answers in a chat app end with the model and how full the chat is.
     pub footer: bool = false
     /// The line under the prompt's box, and the time of each message.
     pub statusbar: bool = true
+    /// Pictures are drawn in the chat.
+    pub pictures: bool = true
+    /// Figures turned on there, and with a minus those turned off.
+    @std.Json(omit_empty: true) pub status_fields: Vec<str> = []
+    @std.Json(omit_empty: true) pub tips_seen: Vec<str> = []
     /// The bell when a turn of more than 10 seconds ends or a yes is needed, and progress in the taskbar.
     pub alerts: bool = true
+    /// Also as a note on the desktop, where the terminal can do that.
+    pub alert_text: bool = false
     pub timestamps: bool = false
+    /// Asks before /new, /clear and /undo.
+    pub confirm_chat: bool = true
     /// Notes to the model when it repeats itself, says "done" after a failed test or breaks a file's syntax.
     pub guards: bool = true
     /// The model gives a new chat its title, with one small request.

@@ -2,7 +2,6 @@
 name: llm-wiki
 description: "Karpathy's LLM Wiki: build/query interlinked markdown KB."
 version: 2.2.0
-author: Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
 metadata:

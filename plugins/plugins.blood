@@ -22,7 +22,7 @@ fn plugin_dir(home: str, name: str) -> str { path_join(plugins_dir(home), name) 
 
 fn read_plugin(dir: str, name: str) -> Plugin needs { std.sys.Fs } fails { Failed } {
     let text = read_if_exists(path_join(dir, "plugin.json"))?
-    if text.is_empty() { fail Failed { msg: "there's no plugin.json in $dir. The original's plugins are Python and don't run here; an MCP server does" } }
+    if text.is_empty() { fail Failed { msg: "there's no plugin.json in $dir. Python plugins don't run here; an MCP server does" } }
     let p = try { std.json.decode<Plugin>(text)? } catch { b => fail Failed { msg: "$dir\\plugin.json: $b" } }
     for t in p.tools { if !valid_skill_name(t.name) || t.command.is_empty() { fail Failed { msg: "$dir\\plugin.json: a tool needs a name of lowercase letters, digits, - and _, and a command" } } }
     p.name = name.clone()

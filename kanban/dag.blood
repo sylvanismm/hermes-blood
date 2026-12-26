@@ -1,0 +1,357 @@
+/// /flow: a goal as a graph of steps. The model plans them once, the user says yes once, and from there hermes-blood itself
+/// keeps the order, runs what is free side by side, and decides with a command of its own whether the goal is reached.
+/// The steps are cards of the board, so they outlive this window.
+namespace hermes
+
+@derive(std.Json)
+pub struct DagStep { pub title: str, pub task: str, pub after: Vec<u64> = [], pub writes: Vec<str> = [], pub lane: str = "" }
+@derive(std.Json)
+pub struct DagPlan { pub steps: Vec<DagStep>, pub check: str = "" }
+
+const DAG_STEPS: u64 = 12
+/// How often a failed check is followed by a repair.
+const DAG_REPAIRS: u64 = 2
+/// How often the model may send a plan before none came that works.
+const DAG_TRIES: u64 = 3
+/// Names of files that the planner is shown.
+const DAG_FILES: u64 = 400
+const SAID_INSTEAD: str = "what to do instead: "
+
+const DAG_PROMPT: str = r#"You plan work for agents that run side by side. You don't do the work, and you have no tools. Answer with JSON only:
+{"steps":[{"title":"Write the parser","task":"...","after":[],"writes":["src/parser.js"]},{"title":"Describe it","task":"...","after":[1],"writes":["docs/"]}],"check":"npm test"}
+
+- 1 to 12 steps, as few as the goal needs. They are numbered from 1 in the order of the list.
+- "after" names the numbers of the steps whose result a step needs. Steps with no order between them run at the same time, so only order what has to wait.
+- An agent sees its task and the results of the steps it waits for, and nothing else: not the goal, not this chat, not the other steps. Say in "task" everything it needs: what to make, the exact paths, names and formats that other steps rely on, what to leave alone, and how to tell that it's done.
+- "writes" names every file or folder a step creates or changes, relative to the working folder. It can't write anything else. Two steps that can run at the same time must not write the same files: put one after the other, or make them one step. A step that only reads has [].
+- Agents work with file tools. Nobody can answer their questions, and the user has to allow each command that changes something, so don't build a step on running one.
+- "check" is one Windows PowerShell command that ends with exit code 0 only when the goal is reached, such as the project's tests. It runs when all steps are done and must change nothing. A command that only prints True or False always ends with 0: write if (!(Test-Path a.txt)) { exit 1 }."#
+
+/// The plan in the model's answer, also with words or a code fence around it.
+pub fn read_dag(answer: str) -> DagPlan fails { Failed } {
+    let (from, to) = (std.text.find(answer, "{") ?? answer.len(), std.text.rfind(answer, "}") ?? 0)
+    if from >= to { fail Failed { msg: "there's no JSON in it" } }
+    decode_args<DagPlan>(answer[from..to + 1])?
+}
+
+/// Where a step may write, for comparing: the full path in small letters. What follows a `*` is any file of the folder before it.
+// shortcut: small letters are ASCII only, so É.txt and é.txt count as two files; needs Windows' own rules if that ever matters.
+fn place_of(w: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let parts: Vec<str> = []
+    for p in w.trim().replace("\\", "/").split("/") { if p.contains("*") || p.contains("?") { break }; parts.push(p.clone()) }
+    let path = full_path(std.text.join(parts, "/"), cwd)
+    std.text.ascii_lower_str(real_path(path)).trim_matches("/\\")
+}
+
+/// Turns a plan into cards, or says all that is wrong with it. The last card is the check.
+pub fn dag_cards(home: str, graph: str, goal: str, plan: DagPlan, cwd: str) -> Vec<Card> needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Failed } {
+    let n = plan.steps.len()
+    if n == 0 || n > DAG_STEPS { fail Failed { msg: "it has $n steps, and 1 to $DAG_STEPS are possible" } }
+    let bad: Vec<str> = []
+    let out: Vec<Card> = []
+    let whole = place_of(".", cwd)
+    let make = BoardArgs { assignee: profile_name(home), workspace_kind: "dir", workspace_path: cwd.clone() }
+    for i in 0..n {
+        let s = plan.steps[i]
+        if s.task.trim().is_empty() { bad.push("step ${i + 1} has no task") }
+        for w in s.writes {
+            if w.trim().is_empty() { bad.push("step ${i + 1} has an empty name in writes") } else if place_of(w, cwd) != whole && write_needs_ok(full_path(w, cwd), cwd, home) { bad.push("step ${i + 1} would write $w, which is outside the working folder or protected") }
+        }
+        make.title = s.title.clone()
+        make.body = s.task.clone()
+        make.lane = s.lane.clone()
+        match try new_card(home, out, make, cwd, unix_now()) {
+            .Ok(c) => { c.id = "$graph.${i + 1}"; c.graph = graph.clone(); c.writes = [w.trim() for w in s.writes]; out.push(c) }
+            .Err(e) => bad.push("step ${i + 1}: ${e.msg}")
+        }
+    }
+    if plan.check.trim().is_empty() { bad.push("there's no check") }
+    if !bad.is_empty() { fail Failed { msg: std.text.join(bad, "; ") } }
+    for i in 0..n { for p in plan.steps[i].after {
+        if p == 0 || p > n { bad.push("step ${i + 1} waits for step $p, which doesn't exist") } else if (try link_cards(mut out, "$graph.$p", "$graph.${i + 1}")) is .Err(e) { bad.push(e.msg.replace("$graph.", "step ")) }
+    } }
+    let places = [[place_of(w, cwd) for w in c.writes] for c in out]
+    for i in 0..n { for j in 0..i {
+        if waits_for(out, out[i].id, out[j].id) || waits_for(out, out[j].id, out[i].id) { continue }
+        for k in 0..places[i].len() { if covers(places[j], places[i][k]) || places[j].any({ p => covers([places[i][k].clone()], p) }) { bad.push("steps ${j + 1} and ${i + 1} can run at the same time and both write ${out[i].writes[k]}"); break } }
+    } }
+    if !bad.is_empty() { fail Failed { msg: std.text.join(bad, "; ") } }
+    make.title = "Check"
+    make.body = goal.clone()
+    make.lane = ""
+    make.parents = []
+    let last = new_card(home, out, make, cwd, unix_now())?
+    last.id = "$graph.check"
+    last.graph = graph.clone()
+    last.check = plan.check.trim()
+    last.parents = [c.id.clone() for c in out if !out.any({ x => x.parents.contains(c.id) })]
+    out.push(last)
+    out
+}
+
+/// What the check's `n`th failure does: another repair, which the check then waits for, or the end of it.
+pub fn dag_failed(mut cards: Vec<Card>, i: u64, out: str, now: i64) {
+    cards[i].rounds += 1
+    let n = cards[i].rounds
+    cards[i].comments.push(Note { at: now, who: "hermes-blood", text: "The check failed:\n${squeeze(out, 3000)}" })
+    cards[i].note(now, "hermes-blood", "the check failed${if n > DAG_REPAIRS { " after $DAG_REPAIRS repairs" } else { "" }}")
+    if n > DAG_REPAIRS { cards[i].status = "blocked"; cards[i].kind = "needs_input"; return }
+    let fix = cards[i].clone()
+    fix.id = "${fix.graph}.r${[1u8 for c in cards if c.graph == fix.graph && is_repair(c)].len() + 1}"
+    fix.title = "Repair $n of $DAG_REPAIRS"
+    fix.body = "Agents worked on the goal below, each on one step. ${gate_failed(fix.check, out, n)} You may not be allowed to run it yourself; then read the code and reason, and say so. It is run again after you.\n\nThe goal:\n${fix.body}"
+    fix.check = ""
+    fix.writes = ["."]
+    fix.status = "todo"
+    fix.rounds = 0
+    fix.comments = []
+    fix.events = []
+    cards[i].status = "todo"
+    cards[i].parents.push(fix.id.clone())
+    cards.push(fix)
+}
+
+fn step_no(c: Card) -> str { let p = c.id.split("."); p[p.len() - 1].clone() }
+fn is_repair(c: Card) -> bool { step_no(c).starts_with("r") }
+
+/// The cards of a graph, with its check at the end.
+fn graph_cards(all: Vec<Card>, graph: str) -> Vec<Card> {
+    let out = [c.clone() for c in all if c.graph == graph && c.check.is_empty()]
+    for c in all { if c.graph == graph && !c.check.is_empty() { out.push(c.clone()) } }
+    out
+}
+
+/// The cards in the order they show in: each below the deepest one it waits for, with the lines that lead to it.
+/// Repairs and the check wait for everything, so they stand at the edge.
+pub fn dag_tree(cards: Vec<Card>) -> Vec<(str, u64)> {
+    let n = cards.len()
+    let depth: Vec<u64> = [0u64 for _ in 0..n]
+    let above: Vec<u64> = [n for _ in 0..n]
+    // One pass per possible level: a card may stand before the one it waits for.
+    for _ in 0..n { for i in 0..n { for j in 0..n {
+        if !cards[i].check.is_empty() || is_repair(cards[i]) || !cards[i].parents.contains(cards[j].id) { continue }
+        if depth[j] + 1 > depth[i] || depth[j] + 1 == depth[i] && j > above[i] { depth[i] = depth[j] + 1; above[i] = j }
+    } } }
+    let out: Vec<(str, u64)> = []
+    dag_branch(above, n, "", mut out)
+    out
+}
+
+fn dag_branch(above: Vec<u64>, at: u64, indent: str, mut out: Vec<(str, u64)>) {
+    let kids = [i for i in 0..above.len() if above[i] == at]
+    for k in 0..kids.len() {
+        let (lead, next) = if at == above.len() { ("", "") } else if k + 1 == kids.len() { ("└─ ", "   ") } else { ("├─ ", "│  ") }
+        out.push(("$indent$lead", kids[k]))
+        dag_branch(above, kids[k], "$indent$next", mut out)
+    }
+}
+
+/// How a step is called in the tree. The tree shows one card it waits for; the words name them all.
+fn step_name(c: Card) -> str {
+    if !c.check.is_empty() { return "check: ${c.check}" }
+    if is_repair(c) { return c.title.clone() }
+    let after = [{ let p = id.split("."); p[p.len() - 1].clone() } for id in c.parents]
+    "${step_no(c)} ${if c.lane.is_empty() { "" } else { "${c.lane}: " }}${c.title}${if after.len() < 2 { "" } else { " (after ${std.text.join(after, ", ")})" }}"
+}
+
+fn step_mark(c: Card) -> str { match c.status { "done" => "✓", "running" => "●", "blocked" => "✗", _ => "○" } }
+
+/// What became of a step, in a few words.
+fn step_news(c: Card) -> str {
+    match c.status {
+        "done" => one_line(c.summary, 200)
+        "review" => "waits for your look: /board approve ${c.id}"
+        "blocked" => if c.events.is_empty() { "" } else { one_line(c.events[c.events.len() - 1].text, 300) }
+        "scheduled" => "waits for its time"
+        _ => ""
+    }
+}
+
+/// The plan as the user is asked about it.
+pub fn dag_preview(cards: Vec<Card>, most: u64) -> str {
+    let n = cards.len() - 1
+    let out: str = "$n step${if n == 1 { "" } else { "s, up to $most at once" }}, then a check. Agents do them by themselves, in this folder.\n\n"
+    for (lead, i) in dag_tree(cards) {
+        let c = cards[i]
+        out.push(if c.check.is_empty() { "  $lead${one_line(step_name(c), 100)}  →  ${if c.writes.is_empty() { "only reads" } else { std.text.join(c.writes, ", ") }}\n" } else { "\nThis command then decides, and runs without another question:\n  ${c.check.replace("\n", "\n  ")}" })
+    }
+    out
+}
+
+/// A step of a graph keeps to the files it was given, since others work beside it.
+pub fn Agent.in_scope(a: Agent, path: str) needs { std.sys.Fs, std.sys.Env } fails { Failed } {
+    if !a.on_card { return }
+    let id = std.sys.Env.var_non_empty("HERMES_KANBAN_TASK") ?? ""
+    for c in load_board(a.home, board_name(a.home))? {
+        if c.id != id || c.graph.is_empty() || covers([place_of(w, a.cwd) for w in c.writes], place_of(path, a.cwd)) { continue }
+        fail Failed { msg: "this step may only write ${if c.writes.is_empty() { "nothing" } else { std.text.join(c.writes, ", ") }}: others work on the rest. Don't try another way. If it can't be done like this, end with kanban_block and say which file is missing and why" }
+    }
+}
+
+/// /flow GOAL plans and starts, /flow shows the newest one of this folder, /flow resume goes on with it, /flow clear drops it.
+pub fn Agent.dag(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let board = board_name(a.home)
+    let graph = ""
+    for c in load_board(a.home, board)? { if !c.check.is_empty() && c.status != "archived" && c.folder == a.cwd { graph = c.graph.clone() } }
+    let cards = graph_cards(load_board(a.home, board)?, graph)
+    let open = !graph.is_empty() && cards[cards.len() - 1].status != "done"
+    a.stop = false
+    if rest.is_empty() || rest == "show" || rest == "status" {
+        if graph.is_empty() { a.ui.tell("${a.ui.dim("no flow in this folder. Start one with /flow WHAT YOU WANT")}\n"); return }
+        a.show_dag(cards)
+        a.ui.tell("${a.ui.dim(if open { "/flow resume goes on, /flow clear drops it, /board show $graph.1 has the details of a step" } else { "finished" })}\n")
+        return
+    }
+    if rest == "clear" || rest == "resume" {
+        if !open { fail Failed { msg: "there's no unfinished flow in this folder" } }
+        let now = unix_now()
+        if rest == "clear" {
+            if cards.any({ c => c.status == "running" }) { fail Failed { msg: "a step is still at work, maybe in another window. Stop it there first" } }
+            change_board(a.home, board) { mut all => for i in 0..all.len() { if all[i].graph == graph { all[i].status = "archived"; all[i].note(now, "user", "dropped") } } }?
+            a.ui.tell("${a.ui.dim("dropped. The files stay as they are")}\n")
+            return
+        }
+        change_board(a.home, board) { mut all => for i in 0..all.len() { if all[i].graph == graph && all[i].status == "blocked" { act_on_card(mut all, i, "kanban_unblock", BoardArgs {}, "user", now)? } } }?
+        a.work_dag(board, graph, watch)?
+        return
+    }
+    if open { fail Failed { msg: "the last flow in this folder isn't finished. /flow resume goes on with it, /flow clear drops it" } }
+    if a.far is .Some(_) { fail Failed { msg: "/flow works in a folder of this PC only. /sandbox off turns the sandbox off" } }
+    if is_broad(a.cwd) { fail Failed { msg: "start hermes-blood in the folder of a project: from here, the agents would reach everything you have, so they may write nothing" } }
+    graph = "g${new_mark()?[1..6]}"
+    let made = a.plan_dag(graph, rest, watch)?
+    change_board(a.home, board) { mut all =>
+        if [1u8 for c in all if !is_over(c.status)].len() + made.len() > MAX_CARDS { fail Failed { msg: "the board has no room for it: $MAX_CARDS open cards is the limit" } }
+        for c in made { all.push(c.clone()) }
+    }?
+    a.work_dag(board, graph, watch)?
+}
+
+/// Asks the model for a plan until one can work and the user says yes to it.
+fn Agent.plan_dag(mut a: Agent, graph: str, goal: str, watch: std.sys.SignalWatcher) -> Vec<Card>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let files = search_files(a.cwd, SearchArgs { pattern: "*", target: "files", limit: DAG_FILES }, watch, mut a.stop)?
+    let own = recipe([e.name.clone() for e in std.sys.Fs.list(a.cwd) ?? []], read_if_exists(path_join(a.cwd, "package.json")) ?? "")
+    let about: str = "The goal:\n$goal\n\nThe working folder is ${a.cwd}. Its files:\n$files\n"
+    if !own.is_empty() { about.push("\nThe project's own commands: ${std.text.join(["${c.0}: ${c.1}" for c in own], ", ")}\n") }
+    if !a.cfg.lanes.is_empty() { about.push("\nA step can name a kind of model in \"lane\", which is one of: ${std.text.join([k.clone() for k in a.cfg.lanes.keys()], ", ")}\n") }
+    if !a.gate.is_empty() { about.push("\nThe user has set the check already: ${a.gate}\n") }
+    if !a.msgs.is_empty() { about.push("\nThe chat before this, for what the goal means:\n${squeeze(transcript(a.msgs), 60000)}\n") }
+    let more = ""
+    let tries: u64 = 0
+    while true {
+        tries += 1
+        let answer = a.ask_once(DAG_PROMPT, "$about$more", watch)?
+        let got = try {
+            let plan = read_dag(answer)?
+            if !a.gate.is_empty() { plan.check = a.gate.clone() }
+            dag_cards(a.home, graph, goal, plan, a.cwd)?
+        }
+        match got {
+            .Err(e) => {
+                a.ui.tell("${a.ui.dim(clean("the plan was refused: ${e.msg}"))}\n")
+                if tries == DAG_TRIES { fail Failed { msg: "no plan came back that can work. Say more about the goal, or how to split it" } }
+                more = "\nYour last plan:\n${clip(answer, 30000)}\nIt was refused: ${e.msg}\nSend a whole new plan."
+            }
+            .Ok(cards) => {
+                for c in cards { if c.check.is_empty() { a.ui.tell("${a.ui.white(clean(step_name(c)))}\n${a.ui.dim(clean("  ${squeeze(c.body.trim(), 4000).replace("\n", "\n  ")}"))}\n") } }
+                match try a.ask_user(dag_preview(cards, std.num.max(a.cfg.subagents, 1)), "", "", risk_rows(cards[cards.len() - 1].check), watch) {
+                    .Ok(_) => return cards
+                    .Err(e) => {
+                        let at = std.text.find(e.msg, SAID_INSTEAD) ?? fail Failed { msg: "${if a.stop { "interrupted. " } else { "" }}Nothing was started" }
+                        more = "\nYour last plan:\n${clip(answer, 30000)}\nThe user wants it differently: ${e.msg[at + SAID_INSTEAD.len()..]}\nSend a whole new plan."
+                        tries = 0
+                    }
+                }
+            }
+        }
+    }
+    []
+}
+
+/// Runs the steps that are free until none is left, showing the tree meanwhile.
+fn Agent.run_steps(mut a: Agent, board: str, graph: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let told = [c.id.clone() for c in load_board(a.home, board)? if c.status == "done"]
+    let crew = new_crew(a.home, board, graph)?
+    crew.asks = a.can_ask
+    defer close_crew(move crew)
+    a.live.ends = []
+    a.live.holds = false
+    defer { a.keep_crew("a flow of ${a.live.crew.len()} steps"); a.live.holds = false; a.live.leave_crew(); a.live.crew = [] }
+    while true {
+        let ends = ["$graph.$e" for e in std.mem.replace(mut a.live.ends, [])]
+        let running = crew.step(if a.live.holds { 0 } else { std.num.max(a.cfg.subagents, 1) }, ends, watch)?
+        let rows: Vec<Mate> = []
+        let cards = graph_cards(crew.seen, graph)
+        for (lead, i) in dag_tree(cards) {
+            let c = cards[i]
+            let m = Mate { id: step_no(c), title: step_name(c), mark: step_mark(c), doing: step_news(c), lead: lead.clone() }
+            let over = c.status == "done" || c.status == "blocked"
+            for n in 0..crew.cards.len() {
+                if crew.cards[n].id != c.id { continue }
+                let w = crew.workers[n].row("")
+                m.took = w.took
+                m.spent = w.spent.clone()
+                m.log = w.log.clone()
+                if crew.workers[n].job.is_running() { m.mark = "●"; m.doing = w.doing.clone(); over = false }
+            }
+            if over && !told.contains(c.id) {
+                told.push(c.id.clone())
+                a.live.tell("  ${a.ui.ink(if c.status == "done" { ACCENT } else { BAD }, m.mark)} ${clean(one_line(m.title, 60))}  ${a.ui.dim(clean("(${std.text.join(m.spent.words("${m.took}s"), " · ")}) ${m.doing}"))}\n")
+            }
+            rows.push(m)
+        }
+        a.live.crew = rows
+        if running == 0 && !a.live.looks_in() && !(a.live.holds && a.live.crew.any({ m => m.mark == "○" })) { break }
+        a.answer_workers(mut crew.workers, watch)
+        if !a.pause(watch) { a.live.wipe(); crew.stop(watch)?; return }
+    }
+    a.live.wipe()
+    a.reload_allowed() ?? ()
+}
+
+/// Works on a graph until its check has passed or nothing is left to do, and says which of the two it was.
+fn Agent.work_dag(mut a: Agent, board: str, graph: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if !paused_why(a.home).is_empty() { fail Failed { msg: "everything is paused: ${paused_why(a.home)}. Go on with: hermes-blood pause off, then /flow resume" } }
+    a.stop = false
+    // Only this decides about success. The card could be changed by hand.
+    let passed = false
+    while !passed {
+        a.run_steps(board, graph, watch)?
+        let cards = graph_cards(load_board(a.home, board)?, graph)
+        let check = cards[cards.len() - 1].clone()
+        if a.stop || check.status != "ready" { break }
+        let out = a.run_check(check.check, watch)
+        if a.stop { break }
+        passed = ended_well(out) is .Some(true)
+        let now = unix_now()
+        change_board(a.home, board) { mut all =>
+            let i = card_at(all, check.id)?
+            if passed { all[i].status = "done"; all[i].summary = "passed"; all[i].note(now, "hermes-blood", "the check passed") } else { dag_failed(mut all, i, out, now) }
+        }?
+        if !passed { a.ui.tell("${a.ui.dim("the check failed (${check.rounds + 1} of ${DAG_REPAIRS + 1})")}\n") }
+    }
+    let cards = graph_cards(load_board(a.home, board)?, graph)
+    a.show_dag(cards)
+    let last = cards[cards.len() - 1]
+    let end = if passed { "The goal is reached: its check passed." }
+        else if a.stop { "Stopped. /flow resume goes on." }
+        else if cards.any({ c => c.status == "running" }) { "Not finished: a step still runs in another window, or its window was closed. /flow resume goes on, in the second case after two minutes." }
+        else if last.status == "blocked" { "Not reached: the check still fails after $DAG_REPAIRS repairs. Look at it, then /flow resume allows $DAG_REPAIRS more." }
+        else { "Not finished: a step needs you. /board show $graph.N says more, /board comment $graph.N TEXT answers it, /flow resume tries again." }
+    a.ui.tell("${if passed { a.ui.white(end) } else { a.ui.red(end) }}\n")
+    // So "now change this about it" works.
+    a.msgs.push(Msg.text("user", "[/flow] ${last.body}\n\nAgents worked on this goal. What became of each step. The summaries are what the agents say and may be wrong; hermes-blood ran the check itself.\n${std.text.join(["${step_mark(c)} ${step_name(c)}: ${if step_news(c).is_empty() { c.status } else { step_news(c) }}" for c in cards], "\n")}\n\n$end"))
+    a.msgs.push(Msg.text("assistant", "I have the result."))
+    a.save()
+}
+
+fn Agent.show_dag(a: Agent, cards: Vec<Card>) needs { std.sys.Stdio } {
+    for (lead, i) in dag_tree(cards) {
+        let c = cards[i]
+        a.ui.tell("${a.ui.dim(lead)}${a.ui.ink(if c.status == "blocked" { BAD } else if c.status == "done" { ACCENT } else { BAR_DIM }, step_mark(c))} ${clean(one_line(step_name(c), 100))}  ${a.ui.dim(clean(step_news(c)))}\n")
+    }
+}

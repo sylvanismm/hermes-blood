@@ -86,7 +86,7 @@ test "broken and hostile HTML ends quickly and loses little" {
     assert read_html("<p>a<script>b</SCRIPT >c", base).text == "ac"
     assert read_html("a<nav>b</nav>c", base).text == "a\nc"
     assert read_html("<svg><title>no</title></svg>x", base).title == ""
-    assert read_html("a\u{202e}b&#x202e;c&#27;[2J", base).text == "abc[2J"
+    assert read_html("a\u{202e}b&#x202e;c&#27;[2J", base).text == "abc"
     assert read_html(std.text.repeat("<a href=x>word</a> ", 200000), base).text.len() > 1_000_000
     let start = "<nav><svg><template><ul><li><a href=x>"
     assert read_html(std.text.repeat(start, 20000), base).title == ""

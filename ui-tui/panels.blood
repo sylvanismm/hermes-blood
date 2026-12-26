@@ -4,8 +4,9 @@ namespace hermes
 
 /// Rows of the plan, and of agents, that show at once.
 const PLAN_ROWS: u64 = 7
-const CREW_ROWS: u64 = 6
-const LOG_ROWS: u64 = 8
+const CREW_ROWS: u64 = 12
+/// Lines of an agent's log that are kept for its window.
+const LOG_ROWS: u64 = 1000
 /// A turn this long, in seconds, rings at its end.
 const RING_AFTER: u64 = 10
 
@@ -19,109 +20,294 @@ pub struct Mate {
     pub took: u64 = 0
     /// How it ended, or what it does.
     pub doing: str = ""
-    /// Its last lines.
-    pub log: Vec<str> = []
+    /// A command, not an agent, and the seconds since it ended.
+    pub program: bool = false
+    pub over: u64 = 0
+    pub spent: Spent = Spent {}
+    pub log: Vec<Said> = []
+    /// The mark it was started with, by which a word reaches it while it works. Empty when none can.
+    pub ear: str = ""
+    /// The lines of a tree that lead to it.
+    pub lead: str = ""
 }
 
 /// Where a list of `total` rows starts so that `at` shows, with a few before it.
 fn window_from(at: u64, total: u64, rows: u64) -> u64 { std.num.min(at - std.num.min(at, rows / 2), total - std.num.min(total, rows)) }
 
-/// The plan: done, current and open steps. It goes once all is done and nothing runs.
+/// The todos: done, current and open steps. It goes once all is done and nothing runs.
 pub fn plan_rows(ui: Ui, plan: Vec<Todo>, busy: bool, folded: bool, w: u64) -> Vec<str> {
     let open = plan.any({ t => t.status != "completed" && t.status != "cancelled" })
     if plan.is_empty() || !open && !busy { return [] }
     let done = [1u8 for t in plan if t.status == "completed"].len()
     let now = plan.find_index({ t => t.status == "in_progress" }) ?? plan.find_index({ t => t.status != "completed" && t.status != "cancelled" }) ?? plan.len() - 1
-    let head = "  ${ui.strong(BAR_STRONG, "Plan")}  ${ui.ink(BAR_TEXT, "$done/${plan.len()}")}"
+    let head = "  ${ui.strong(BAR_STRONG, "Todos")}  ${ui.ink(BAR_TEXT, "$done/${plan.len()}")}"
     if folded { return [cut_row("$head  ${ui.ink(ACCENT, "●")} ${ui.ink(BANNER_TEXT, clean(one_line(plan[now].content, 200)))}", w)] }
     let from = window_from(now, plan.len(), PLAN_ROWS)
     let to = std.num.min(plan.len(), from + PLAN_ROWS)
     let hidden = plan.len() - (to - from)
     let out: Vec<str> = ["$head  ${ui.ink(BAR_DIM, "${if hidden > 0 { "$hidden more · " } else { "" }}Ctrl+T folds")}"]
-    for i in from..to {
-        let text = clean(one_line(plan[i].content, 200))
-        out.push("  ${match plan[i].status {
-            "completed" => ui.ink(BAR_DIM, "✓ $text")
-            "cancelled" => ui.ink(BAR_DIM, "– $text")
-            "in_progress" => ui.strong(ACCENT, "● $text")
-            _ => ui.ink(BANNER_TEXT, "○ $text")
-        }}")
-    }
+    for i in from..to { out.push(plan_row(ui, plan[i])) }
     [cut_row(r, w) for r in out]
 }
 
-/// The agents, `at` counted from 1 for the chosen one, whose last lines show when `open`. `doomed` was asked to stop once.
-pub fn crew_rows(ui: Ui, crew: Vec<Mate>, at: u64, open: bool, doomed: str, w: u64) -> Vec<str> {
+fn plan_row(ui: Ui, t: Todo) -> str {
+    let text = clean(one_line(t.content, 200))
+    "  ${match t.status {
+        "completed" => "${ui.ink(BAR_DIM, "✓ ")}${ui.paint("$STRIKE${color_code(ui.hue(BAR_DIM), 38)}", text)}"
+        "cancelled" => ui.ink(BAR_DIM, "– $text")
+        "in_progress" => ui.strong(ACCENT, "● $text")
+        _ => ui.ink(BANNER_TEXT, "○ $text")
+    }}"
+}
+
+/// /todos: every row, also those the plan above the line has no room for, and when all is done.
+pub fn plan_text(ui: Ui, plan: Vec<Todo>) -> str {
+    if plan.is_empty() { return "${ui.dim("no task list now. The model makes one for work with several steps")}\n" }
+    let done = [1u8 for t in plan if t.status == "completed"].len()
+    "  $done of ${plan.len()} done\n${std.text.join([plan_row(ui, t) for t in plan], "\n")}\n"
+}
+
+/// The agents, `most` at once, `at` counted from 1 for the chosen one, `doomed` was asked to stop once.
+pub fn crew_rows(ui: Ui, crew: Vec<Mate>, at: u64, doomed: str, w: u64, most: u64) -> Vec<str> {
     if crew.is_empty() { return [] }
     let told: Vec<str> = []
     for (mark, word) in [("●", "running"), ("○", "waiting"), ("✓", "done"), ("✗", "failed")] { let n = [1u8 for m in crew if m.mark == mark].len(); if n > 0 { told.push("$n $word") } }
-    let out: Vec<str> = ["  ${ui.strong(BAR_STRONG, "Agents")}  ${ui.ink(BAR_TEXT, std.text.join(told, " · "))}${if at == 0 { "  ${ui.ink(BAR_DIM, "↓ to look at one")}" } else { "" }}"]
+    let out: Vec<str> = ["  ${ui.strong(BAR_STRONG, if crew.all({ m => m.program }) { "Running" } else { "Agents" })}  ${ui.ink(BAR_TEXT, std.text.join(told, " · "))}${if at == 0 { "  ${ui.ink(BAR_DIM, "click one to open it, or press ↓")}" } else { "  ${ui.ink(BAR_DIM, "p holds new ones")}" }}"]
     let names: u64 = 12
-    for m in crew { names = std.num.max(names, std.num.min(std.text.str_width(clean(one_line(m.title, 200))), std.num.max(w, 40) * 2 / 5)) }
-    let from = window_from(std.num.max(at, 1) - 1, crew.len(), CREW_ROWS)
-    for i in from..std.num.min(crew.len(), from + CREW_ROWS) {
+    for m in crew { names = std.num.max(names, std.num.min(std.text.str_width(clean(one_line("${m.lead}${m.title}", 200))), std.num.max(w, 40) * 2 / 5)) }
+    let counts = crew.any({ m => m.spent.used > 0 })
+    let from = crew_from(crew, at, most)
+    for i in from..std.num.min(crew.len(), from + most) {
         let m = crew[i]
-        let title = fit(clean(one_line(m.title, 200)), names)
+        let title = fit(clean(one_line(m.title, 200)), std.num.max(names, std.text.str_width(m.lead) + 1) - std.text.str_width(m.lead))
         let mark = ui.ink(if m.mark == "✗" { BAD } else if m.mark == "●" { ACCENT } else { BAR_DIM }, m.mark)
-        out.push("  $mark ${if i + 1 == at { ui.strong(ACCENT, title) } else { ui.ink(BANNER_TEXT, title) }}  ${ui.ink(BAR_DIM, "${fit(if m.took > 0 || m.mark == "●" { short_time(m.took) } else { "" }, 6)} ${clean(one_line(m.doing, 200))}")}")
-        if i + 1 == at && open {
-            if m.log.is_empty() { out.push("    ${ui.ink(BAR_DIM, "│ nothing said yet")}") }
-            for k in m.log.len() - std.num.min(m.log.len(), LOG_ROWS)..m.log.len() { out.push("    ${ui.ink(BAR_DIM, "│ ${clean(one_line(m.log[k], 300))}")}") }
-        }
+        out.push("  ${ui.ink(BAR_DIM, m.lead)}$mark ${if i + 1 == at { ui.strong(ACCENT, title) } else { ui.ink(BANNER_TEXT, title) }}  ${ui.ink(BAR_DIM, "${fit(if m.took > 0 || m.mark == "●" { short_time(m.took) } else { "" }, 6)} ${if counts { "${fit(if m.spent.used > 0 { "${short_tokens(m.spent.used)} tokens" } else { "" }, 12)}  " } else { "" }}${if m.spent.edits() { "+${m.spent.came} -${m.spent.gone}  " } else { "" }}${clean(one_line(m.doing, 200))}")}")
     }
-    if at > 0 { out.push("  ${ui.ink(BAR_DIM, if doomed.is_empty() { "↑↓ choose · Enter its last lines · x x stops it · Esc back" } else { "x again stops ${clean(doomed)}" })}") }
+    if at > 0 { out.push("  ${ui.ink(BAR_DIM, if doomed.is_empty() { "↑↓ choose · Enter opens it · x x stops it · Esc back" } else { "x again stops ${clean(doomed)}" })}") }
     [cut_row(r, w) for r in out]
 }
 
-/// Plan and agents in at most `room` rows; the plan folds, and then goes, when they don't fit.
-fn Live.side_rows(l: Live, w: u64, room: u64) -> Vec<str> {
-    if !l.asks.is_empty() || l.finding { return [] }
+/// The first agent in view. Until one is chosen, those that run stay in it.
+fn crew_from(crew: Vec<Mate>, at: u64, most: u64) -> u64 { window_from(if at > 0 { at - 1 } else { crew.find_index({ m => m.mark == "●" }) ?? 0 }, crew.len(), most) }
+
+/// While a reply runs, the todos hang under the row that says what goes on, in at most `room` rows.
+fn Live.hung_rows(l: Live, w: u64, room: u64) -> Vec<str> {
+    let rows = plan_rows(l.ui, l.plan, true, l.folded, w - 3)
+    if rows.len() > room { rows = plan_rows(l.ui, l.plan, true, true, w - 3) }
+    if rows.is_empty() || room == 0 || l.has_sheet() { return [] }
+    ["${if i == 0 { "  ${l.ui.ink(BAR_DIM, "⎿")}" } else { "   " }}${rows[i]}" for i in 0..rows.len()]
+}
+
+/// The goal or loop the chat works on. It stays in sight, also while the goal is paused.
+fn Live.duty_rows(l: Live, w: u64) -> Vec<str> {
+    let ui = l.ui
+    let row = if !l.task.is_empty() && l.goal_turn == 0 { (if l.task_waits { "○" } else { "↻" }, "Loop", l.task_note.clone(), l.task.clone()) } else if l.facts.goal.is_empty() { return [] }
+        else if l.goal_turn > 0 { ("●", "Goal", "turn ${l.goal_turn} of $GOAL_TURNS", l.facts.goal.clone()) } else { ("○", "Goal paused", "/goal resume goes on", l.facts.goal.clone()) }
+    [cut_row("  ${ui.ink(if row.0 == "○" { BAR_DIM } else { ACCENT }, row.0)} ${ui.strong(BAR_STRONG, row.1)}  ${ui.ink(BAR_TEXT, row.2)}  ${ui.ink(BAR_DIM, clean(row.3))}", w)]
+}
+
+/// Agents, todos and the goal, in at most `room` rows.
+fn Live.side_rows(mut l: Live, w: u64, room: u64) -> Vec<str> {
+    l.crew_seen = 0
+    if !l.asks.is_empty() || l.finding || l.has_sheet() { return [] }
+    let duty = l.duty_rows(w)
+    if duty.is_empty() || room == 0 { return l.work_rows(w, room) }
+    let out = l.work_rows(w, std.num.max(room, 2) - 2)
+    if !out.is_empty() { out.push("") }
+    out.push(duty[0].clone())
+    out
+}
+
+/// Todos and agents in at most `room` rows; the todos fold, and then go, when they don't fit.
+fn Live.work_rows(mut l: Live, w: u64, room: u64) -> Vec<str> {
+    if l.crew_folded && l.crew_at == 0 && !l.crew.is_empty() {
+        let one: Vec<str> = [cut_row("${crew_rows(l.ui, l.crew, 1, "", w, 1)[0]}  ${l.ui.ink(BAR_DIM, "F7 opens")}", w)]
+        for r in if l.busy { [] } else { plan_rows(l.ui, l.plan, false, true, w) } { one.push(r.clone()) }
+        return if one.len() <= room { one } else { [] }
+    }
+    // Beside a chat that waits, the mouse belongs to the terminal.
+    let keys_only = !l.busy && !l.full.on && l.crew_at == 0
     for folded in [l.folded, true] {
-        let out = crew_rows(l.ui, l.crew, l.crew_at, l.crew_open, l.doomed, w)
-        let plan = plan_rows(l.ui, l.plan, l.busy, folded, w)
+        let out = crew_rows(l.ui, l.crew, l.crew_at, l.doomed, w, CREW_ROWS)
+        if !out.is_empty() && (!l.busy || !l.crew.any({ m => m.mark == "○" })) { out[0] = out[0].replace("p holds new ones", "") }
+        if l.holds && !out.is_empty() { out[0] = "${out[0].replace("p holds new ones", "").trim_end()}  ${l.ui.ink(WARN, "⏸ new ones wait")} ${l.ui.ink(BAR_DIM, "↓ p goes on")}" }
+        if keys_only && !out.is_empty() { out[0] = out[0].replace("click one to open it, or press ↓", "↓ looks into one") }
+        let plan = if l.busy { [] } else { plan_rows(l.ui, l.plan, false, folded, w) }
         if !out.is_empty() && !plan.is_empty() { out.push("") }
         for r in plan { out.push(r.clone()) }
-        if out.len() <= room { return out }
+        if out.len() <= room { l.see_crew(CREW_ROWS); return out }
     }
-    let crew = crew_rows(l.ui, l.crew, l.crew_at, false, l.doomed, w)
-    if crew.len() <= room { crew } else { [] }
+    let most = CREW_ROWS
+    while most > 0 {
+        let crew = crew_rows(l.ui, l.crew, l.crew_at, l.doomed, w, most)
+        if crew.len() <= room { l.see_crew(most); return crew }
+        most -= 1
+    }
+    []
+}
+
+/// Remembers which agents have a row, for a click on one.
+fn Live.see_crew(mut l: Live, most: u64) { l.crew_first = crew_from(l.crew, l.crew_at, most); l.crew_seen = std.num.min(l.crew.len() - l.crew_first, most) }
+
+/// Opens the agent whose row is at `y` in the window.
+fn Live.crew_click(mut l: Live, y: u64) {
+    if y < l.crew_y || y >= l.crew_y + l.crew_seen || !l.asks.is_empty() || l.finding || !l.menu.is_empty() || !l.full.page.is_empty() { return }
+    l.crew_at = l.crew_first + (y - l.crew_y) + 1
+    l.open_agent()
+}
+
+fn Live.open_agent(mut l: Live) { l.crew_open = true; l.crew_up = 0; l.doomed = "" }
+
+/// Whether an agent has the whole window now.
+fn Live.looks_in(l: Live) -> bool { l.crew_open && !l.crew.is_empty() && l.asks.is_empty() }
+
+/// A key while an agent has the window.
+fn Live.agent_key(mut l: Live, k: Key) needs { std.sys.Fs } {
+    if l.steers { l.steer_key(k); return }
+    l.steered = false
+    let id = l.crew[std.num.min(std.num.max(l.crew_at, 1), l.crew.len()) - 1].id.clone()
+    let doomed = std.mem.replace(mut l.doomed, "")
+    match k.vk {
+        13 | 27 => l.close_agent()
+        37 => if l.crew_at > 1 { l.crew_at -= 1; l.crew_up = 0 }
+        39 => if l.crew_at < l.crew.len() { l.crew_at += 1; l.crew_up = 0 }
+        38 => l.crew_up += 1
+        40 => l.crew_up -= std.num.min(l.crew_up, 1)
+        WHEEL_UP => l.crew_up += l.wheel_rows(k)
+        WHEEL_DOWN => l.crew_up -= std.num.min(l.crew_up, l.wheel_rows(k))
+        33 => l.crew_up += 10
+        34 => l.crew_up -= std.num.min(l.crew_up, 10)
+        36 => l.crew_up = 1_000_000
+        35 => l.crew_up = 0
+        _ => if k.char == 'q' { l.close_agent() } else if k.char == 's' && !l.replay && l.crew.any({ m => m.id == id && m.mark == "●" && !m.ear.is_empty() }) { l.steers = true; l.steer = "" } else if k.char == 'x' && !l.replay { if doomed == id { l.ends.push(id) } else { l.doomed = id } }
+    }
+}
+
+/// Typing a word for the agent in the window. It reads it before its next step, and what it does now goes on.
+fn Live.steer_key(mut l: Live, k: Key) needs { std.sys.Fs } {
+    if k.vk == 27 { l.steers = false; return }
+    if k.vk == 8 {
+        let n = l.steer.len()
+        while n > 0 { n -= 1; if l.steer.byte(n) & 0xC0 != 0x80 { break } }
+        l.steer = l.steer[0..n].clone()
+        return
+    }
+    if k.vk == 13 {
+        l.steers = false
+        let at = std.num.min(std.num.max(l.crew_at, 1), l.crew.len()) - 1
+        let path = steer_path(l.home, l.crew[at].ear)
+        if l.steer.trim().is_empty() || l.crew[at].ear.is_empty() || l.crew[at].mark != "●" { return }
+        l.steered = try { save(path, "${read_if_exists(path)?}${one_line(l.steer, 4000)}\n")?; true } catch { Failed { msg: _ } => false }
+        return
+    }
+    if k.char >= 32 && k.char != 127 && l.steer.len() < 4000 { l.steer.push_scalar(k.char) }
+}
+
+/// The end of `s` that fits `room` columns.
+pub fn end_of(s: str, room: u64) -> str {
+    let over = std.text.str_width(s) - std.num.min(std.text.str_width(s), room)
+    let out = std.text.Builder.new()
+    for c in s.chars() { if over > 0 { over -= std.num.min(over, std.text.char_width(c)) } else { let _ = out.push_scalar(c) } }
+    out.finish()
+}
+
+/// Where a word for the agent with this mark waits. Nobody else knows the mark.
+pub fn steer_path(home: str, ear: str) -> str { path_join(path_join(home, "steer"), "${ear.trim_matches(":")}.txt") }
+
+/// Back to where it was opened from: the line, or the list of a chat that waits.
+fn Live.close_agent(mut l: Live) { l.crew_open = false; l.doomed = ""; if l.busy { l.crew_at = 0 } }
+
+/// An agent's own window: its task, what it did and said, and the keys.
+fn Live.agent_rows(mut l: Live, w: u64, h: u64) -> Vec<str> {
+    let ui = l.ui
+    let wide = std.num.max(w, 24) - 6
+    l.crew_at = std.num.min(std.num.max(l.crew_at, 1), l.crew.len())
+    let m = l.crew[l.crew_at - 1]
+    let title = folded_lines([clean(one_line(m.title, 2000))], wide)
+    title.truncate(4)
+    let out: Vec<str> = [""]
+    for i in 0..title.len() { out.push("  ${if i == 0 { ui.ink(if m.mark == "✗" { BAD } else if m.mark == "●" { ACCENT } else { BAR_DIM }, m.mark) } else { " " }} ${ui.strong(BAR_STRONG, title[i])}") }
+    let state = match m.mark { "●" => "running", "○" => "waiting", "✓" => "done", _ => "failed" }
+    out.push("    ${ui.ink(BAR_DIM, "Agent ${l.crew_at} of ${l.crew.len()} · $state${if m.took > 0 { " · ${short_time(m.took)}" } else { "" }}${if m.spent.used > 0 { " · ${short_tokens(m.spent.used)} tokens, ${short_tokens(m.spent.wrote)} written${if m.spent.room > 0 { ", ${m.spent.used * 100 / m.spent.room}% of its context" } else { "" }}" } else { "" }}${if m.spent.edits() { " · +${m.spent.came} -${m.spent.gone}" } else { "" }}${if m.mark == "✗" && !m.doing.is_empty() { " · ${clean(one_line(m.doing, 200))}" } else { "" }}")}")
+    out.push("")
+    let body = story_rows(ui, m.log, wide)
+    if body.is_empty() { body.push("    ${ui.ink(BANNER_DIM, if m.mark == "○" { "not started yet" } else { "nothing to show yet" })}") }
+    // It follows the end until it's scrolled up. Then it stays where it is.
+    if l.crew_up > 0 && body.len() > l.crew_long { l.crew_up += body.len() - l.crew_long }
+    l.crew_long = body.len()
+    let high = std.num.max(h, out.len() + 3) - out.len() - 2
+    l.crew_up = std.num.min(l.crew_up, body.len() - std.num.min(body.len(), high))
+    let to = body.len() - l.crew_up
+    for i in to - std.num.min(to, high)..to { out.push(body[i].clone()) }
+    while out.len() + 2 < h { out.push("") }
+    out.push("")
+    let going = l.crew.any({ x => x.mark == "●" || x.mark == "○" })
+    let keys = if l.doomed.is_empty() { "Esc closes${if l.busy && !going { ", and the reply goes on" } else { "" }} · ↑↓ scrolls${if l.crew.len() > 1 { " · ←→ the other agents" } else { "" }}${if m.mark == "●" && !l.replay { "${if m.ear.is_empty() { "" } else { " · s tells it something" }} · x x stops it" } else { "" }}${if body.len() > high { " · $to of ${body.len()}" } else { "" }}" } else { "x again stops ${clean(l.doomed)}" }
+    if l.steers {
+        let shown = end_of(l.steer, std.num.max(w, 48) - 38)
+        out.push("    ${ui.strong(ACCENT, "Tell it:")} ${ui.ink(BANNER_TEXT, "${clean(shown)}▏")}  ${ui.ink(BAR_DIM, "Enter sends · Esc drops")}")
+    } else { out.push("    ${if l.steered { "${ui.ink(ACCENT, "sent; it reads it before its next step")}  " } else { "" }}${ui.ink(BAR_DIM, keys)}") }
+    out.truncate(h)
+    [cut_row(r, std.num.max(w, 12) - 1) for r in out]
+}
+
+fn folded_lines(lines: Vec<str>, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in lines { for r in wrap_row(s, w) { for f in fold_row(r, w) { out.push(f.clone()) } } }
+    out
 }
 
 /// A key while agents are shown. True when it was for them: any other key goes to the line.
 fn Live.crew_key(mut l: Live, k: Key) -> bool {
     if l.crew.is_empty() || !l.asks.is_empty() { return false }
-    if l.crew_at == 0 { if k.vk == 40 && l.busy && l.text.is_empty() { l.crew_at = 1; return true }; return false }
+    if l.crew_at == 0 { if k.vk == 40 && l.text.is_empty() { l.crew_at = 1; return true }; return false }
     l.crew_at = std.num.min(l.crew_at, l.crew.len())
     let id = l.crew[l.crew_at - 1].id.clone()
     let doomed = std.mem.replace(mut l.doomed, "")
     match k.vk {
         38 => l.crew_at = std.num.max(l.crew_at, 2) - 1
         40 => l.crew_at = std.num.min(l.crew_at + 1, l.crew.len())
-        13 => l.crew_open = !l.crew_open
+        13 => l.open_agent()
         27 => l.leave_crew()
-        _ => if k.char == 'x' && l.text.is_empty() { if doomed == id { l.ends.push(id) } else { l.doomed = id } } else { l.leave_crew(); return false }
+        _ => if k.char == 'p' && l.text.is_empty() && l.busy { l.holds = !l.holds } else if k.char == 'x' && l.text.is_empty() && !l.replay { if doomed == id { l.ends.push(id) } else { l.doomed = id } } else { l.leave_crew(); return false }
     }
     true
 }
 
 /// Back to the line. Beside a chat that waits, the list only shows while it's looked at.
-fn Live.leave_crew(mut l: Live) { l.crew_at = 0; l.crew_open = false; l.doomed = ""; if !l.busy { l.crew = [] } }
-
-/// The last lines of what a program printed, without the marks around an answer.
-pub fn log_lines(text: str, mark: str) -> Vec<str> { [clean(l).trim_end() for l in text.split("\n") if !l.trim().is_empty() && (mark.is_empty() || !l.starts_with(mark))] }
+fn Live.leave_crew(mut l: Live) { l.crew_at = 0; l.crew_open = false; l.doomed = ""; l.steers = false; l.replay = false; if !l.busy { l.crew = [] } }
 
 /// The jobs beside this chat, for the list.
 pub fn Agent.crew_now(a: Agent) -> Vec<Mate> needs { std.sys.Clock } {
     let out: Vec<Mate> = []
-    for (m, tail) in a.jobs.crew(std.sys.Clock.now()) {
-        let task = a.tasks.find({ t => t.0 == m.id }) ?? ("", "")
-        let log = log_lines(tail, task.1)
+    for (m, tail, mark) in a.jobs.crew(std.sys.Clock.now()) {
+        let s = Story {}
+        // The answer behind the mark has come in before it already.
+        for l in tail.split("\n") { if !mark.is_empty() && l == mark { break }; s.hear(l, mark) }
         let mate = m.clone()
-        if mate.doing.is_empty() && !log.is_empty() { mate.doing = log[log.len() - 1].replace("• ", "") }
-        mate.log = log
+        if mate.doing.is_empty() { mate.doing = if s.doing.is_empty() { clean(s.last) } else { s.doing.clone() } }
+        mate.spent = s.spent.clone()
+        mate.ear = mark.clone()
+        mate.log = s.log.clone()
         out.push(mate)
     }
     out
+}
+
+/// Beside a chat that waits: what runs, and for a minute what has ended. Once one is looked at, the list keeps its rows.
+fn Agent.watch_crew(mut a: Agent) needs { std.sys.Clock } {
+    if a.live.replay { return }
+    if a.live.crew.is_empty() && a.jobs.running().is_empty() { return }
+    let had = [m.id.clone() for m in a.live.crew]
+    let looks = a.live.crew_at > 0
+    a.live.crew = [m.clone() for m in a.crew_now() if if looks { had.contains(m.id) } else { m.mark == "●" || m.over < 60 }]
+    if looks && a.live.crew.is_empty() { a.live.leave_crew() }
+}
+
+/// Whether what follows /agents is work for them. A mistyped stop or tail isn't.
+pub fn is_agents_task(rest: str) -> bool {
+    let w = std.text.split_whitespace(rest)
+    !w.is_empty() && rest != "list" && w[0] != "stop" && w[0] != "tail"
 }
 
 /// /agents: the list to look at, `/agents tail ID` and `/agents stop ID`.
@@ -130,13 +316,45 @@ pub fn Agent.agents_command(mut a: Agent, rest: str, watch: std.sys.SignalWatche
     if w.len() == 2 && (w[0] == "stop" || w[0] == "tail") {
         let .Some(m) = a.crew_now().find({ m => m.id == w[1] }) else { fail Failed { msg: "there's no job '${w[1]}'. /agents lists them" } }
         if w[0] == "stop" { a.stop_job(w[1], watch); a.ui.tell("${a.ui.dim("${w[1]} is stopped")}\n"); return }
-        a.ui.tell("${if m.log.is_empty() { a.ui.dim("it said nothing yet") } else { std.text.join(m.log, "\n") }}\n")
+        a.ui.tell("${if m.log.is_empty() { a.ui.dim("it said nothing yet") } else { std.text.join(story_rows(a.ui, m.log, std.num.max(a.ui.width, 24) - 6), "\n") }}\n")
         return
     }
-    if !w.is_empty() { fail Failed { msg: "use /agents, /agents tail ID or /agents stop ID" } }
+    if !w.is_empty() && rest != "list" { fail Failed { msg: "use /agents, /agents TASK, /agents tail ID or /agents stop ID" } }
     a.live.crew = if a.live.on { a.crew_now() } else { [] }
-    if a.live.crew.is_empty() { a.ui.tell("${clean(a.jobs.list().trim())}\n"); return }
+    if a.live.crew.is_empty() { a.ui.tell("${clean(a.jobs.list().trim())}${if a.past.is_empty() { "" } else { "\n/replay shows the agents of before" }}\n"); return }
     a.live.crew_at = 1
+}
+
+/// Agents that are done, to look at again.
+pub struct Past { pub what: str, pub at: i64, pub crew: Vec<Mate> }
+
+/// Runs of agents that can be opened again.
+// shortcut: they go with this window; keep them beside the session if older ones are missed.
+const PAST_KEPT: u64 = 20
+
+pub fn Agent.keep_crew(mut a: Agent, what: str) needs { std.sys.Clock } {
+    if a.live.crew.is_empty() || !a.live.on { return }
+    a.past.push(Past { what: one_line(what, 200), at: unix_now(), crew: a.live.crew.clone() })
+    if a.past.len() > PAST_KEPT { let _ = a.past.try_remove(0) }
+}
+
+/// `/replay [N | list]`: the newest run of agents, or another.
+pub fn Agent.replay(mut a: Agent, rest: str) needs { std.sys.Stdio, std.sys.Clock } fails { Failed } {
+    if a.past.is_empty() { a.ui.tell("${a.ui.dim("no agents have worked in this window yet")}\n"); return }
+    if rest == "list" || !a.live.on {
+        for i in 0..a.past.len() {
+            let p = a.past[a.past.len() - 1 - i]
+            let bad = [1u8 for m in p.crew if m.mark != "✓"].len()
+            a.ui.tell("${i + 1}. ${clean(p.what)}  ${a.ui.dim("${day_clock(show_time(p.at))} · ${p.crew.len()} agent${if p.crew.len() == 1 { "" } else { "s" }}${if bad > 0 { " · $bad not done" } else { "" }}")}\n")
+        }
+        a.ui.tell("${a.ui.dim("/replay N opens one")}\n")
+        return
+    }
+    let n = if rest.is_empty() || rest == "last" { 1 } else { std.text.parse_u64(rest) ?? 0 }
+    if n == 0 || n > a.past.len() { fail Failed { msg: "use /replay, /replay N or /replay list. There ${if a.past.len() == 1 { "is 1 run" } else { "are ${a.past.len()} runs" }}" } }
+    a.live.crew = a.past[a.past.len() - n].crew.clone()
+    a.live.crew_at = 1
+    a.live.replay = true
 }
 
 pub fn Agent.stop_job(mut a: Agent, id: str, watch: std.sys.SignalWatcher) needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } {
@@ -152,6 +370,7 @@ fn Live.send_code(l: Live, s: str) needs { std.sys.Stdio, ConsoleInput } { if !s
 /// Rings once when the user is asked something, and has the taskbar show whether work goes on or waits.
 fn Live.signal(mut l: Live) needs { std.sys.Stdio, ConsoleInput } {
     let asks = !l.asks.is_empty() && l.asks != FILTER
+    if asks && l.alerts && l.alert_text && l.told != "4;100" { l.send_code("\u{1b}]9;hermes-blood waits for your answer\u{7}") }
     let state = if !l.alerts { "0;0" } else if asks { "4;100" } else if l.busy { "3;0" } else { "0;0" }
     if !l.on || state == l.told { return }
     l.told = state.clone()

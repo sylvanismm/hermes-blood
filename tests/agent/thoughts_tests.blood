@@ -1,0 +1,25 @@
+namespace hermes
+
+/// (answer, thinking) of an answer that comes in these pieces.
+fn sifted(parts: Vec<str>) -> (str, str) {
+    let r = Reply.new()
+    let out: str = ""
+    for p in parts { out.push(r.sift(p)) }
+    out.push(r.rest())
+    (out, r.reasoning.clone())
+}
+
+test "thinking written into the answer is kept apart from it" {
+    assert sifted(["<think>so", " it is</think>\n\nHello"]) == ("Hello", "so it is")
+    // Cut anywhere, also inside of a tag.
+    let text = "<Thinking>a < b</Thinking>\nYes, a < b.\n<思考>é</思考>End <"
+    for size in 1..12 {
+        let parts: Vec<str> = []
+        let at: u64 = 0
+        while at < text.len() { let to = std.num.max(text.floor_char_boundary(std.num.min(at + size, text.len())), after(text, at)); parts.push(text[at..to].clone()); at = to }
+        assert sifted(parts) == ("Yes, a < b.\nEnd <", "a < bé")
+    }
+    // A sentence may name one, and thinking may never end.
+    assert sifted(["The <think> tag."]) == ("The <think> tag.", "")
+    assert sifted(["<think>on and on </thi"]) == ("", "on and on </thi")
+}

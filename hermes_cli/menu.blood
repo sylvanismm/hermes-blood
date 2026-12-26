@@ -2,52 +2,56 @@
 namespace hermes
 
 /// (group, name, what it does, how it's used). The words are the original's where the command does the same.
-const COMMANDS: [(str, str, str, str); 89] = [
-    ("Session", "new", "Start a new session (fresh session ID + history)", ""),
-    ("Session", "clear", "Clear screen", ""),
+const COMMANDS: [(str, str, str, str); 94] = [
+    ("Session", "new", "Start a new session (fresh session ID + history)", "[title] [now]"),
+    ("Session", "clear", "Clear screen and start a new session", "[now]"),
     ("Session", "redraw", "Force a full UI repaint (recovers from terminal drift)", ""),
     ("Session", "history", "Show conversation history", ""),
     ("Session", "save", "Export the current conversation (.md, .txt, .html, .json)", "[filename]"),
     ("Session", "retry", "Retry the last message (resend to agent)", ""),
     ("Session", "prompt", "Compose your next prompt in an editor, then send it", "[initial text]"),
-    ("Session", "undo", "Take back N user turns (default 1)", "[N]"),
+    ("Session", "undo", "Take back N user turns (default 1) and put the last one back in the box", "[N] [now]"),
     ("Session", "rewind", "Rewind to an earlier prompt to edit & resend it, or fork from there", "[N | fork N]"),
     ("Session", "title", "Set a title for the current session", "[name]"),
     ("Session", "handoff", "Go on with this session in your chat app", ""),
     ("Session", "branch", "Branch the current session", "[name]"),
-    ("Session", "worktree", "List, create, or prune isolated git worktrees", "[new [name]|list|prune]"),
-    ("Session", "rollback", "Undo hermes-blood's newest N file edits, or list them", "[N]"),
+    ("Session", "worktree", "List, create, or prune isolated git worktrees", "[new [name]|restore name|list|prune]"),
+    ("Session", "rollback", "Undo hermes-blood's newest N file edits, or list them", "[diff] [N] [file | --all]"),
     ("Session", "backup", "Save all of hermes-blood's data in one file", ""),
-    ("Session", "sessions", "List, rename, export, delete or prune sessions", "[subcommand]"),
+    ("Session", "sessions", "Browse, open or delete chats; also rename, export, prune", "[subcommand]"),
     ("Session", "stop", "Stop this session's background tasks and processes", ""),
     ("Session", "pause", "Pause scheduled work; '/pause off' resumes", "[reason | off]"),
     ("Session", "review", "Spawn an independent subagent to review the work just discussed", "[review instructions]"),
     ("Session", "plan", "Write a markdown implementation plan without executing anything", "[task]"),
     ("Session", "resume", "Browse previous sessions or resume one", "[id|words]"),
-    ("Context", "compress", "Compress conversation context", "[focus topic]"),
+    ("Context", "compress", "Compress conversation context", "[focus topic | here [N] | --preview]"),
     ("Context", "status", "Show session, model, token, and context info", ""),
-    ("Context", "context", "Show what fills the context window", ""),
+    ("Context", "context", "Show what fills the context window", "[all]"),
     ("Background & Automation", "bg", "Run a prompt in a separate background session", "<prompt>"),
+    ("Background & Automation", "chats", "The chats at work beside this one (Ctrl+X)", ""),
     ("Background & Automation", "btw", "Ask a side question about the current conversation without adding to it", "<question>"),
-    ("Background & Automation", "agents", "Show active agents and running tasks, look into one or stop it", "[tail <id> | stop <id>]"),
+    ("Background & Automation", "agents", "Split a task among agents, or show the running ones, look into one or stop it", "[<task> | tail <id> | stop <id>]"),
     ("Background & Automation", "journey", "Open the learning journey timeline", "[delete <id>|edit <id>]"),
-    ("Background & Automation", "queue", "Queue a prompt for the next turn, or list/rm/clear queued prompts", "[<prompt>|list|rm N|clear]"),
+    ("Background & Automation", "queue", "Queue a prompt for the next turn, or change the queued ones", "[<prompt> | list | edit N | rm N | move N M | clear]"),
     ("Background & Automation", "steer", "Inject a message after the next tool call without interrupting", "<prompt>"),
-    ("Background & Automation", "goal", "Set a standing goal to work on across turns until achieved", "[text | gate <command> | show | resume | clear]"),
+    ("Background & Automation", "goal", "Set a standing goal to work on across turns until achieved", "[text | draft <text> | add <text> | remove <n> | gate <command> | show | resume | clear]"),
+    ("Background & Automation", "flow", "Split a goal into linked steps that agents do side by side, then check it", "[goal | show | resume | clear]"),
+    ("Background & Automation", "replay", "Open the agents of an earlier turn again", "[N | list]"),
+    ("Background & Automation", "todos", "Show the whole task list of this chat", ""),
     ("Background & Automation", "refine", "Review this conversation now and save lessons to memory/skills", "[focus instructions]"),
-    ("Background & Automation", "loop", "Re-run a prompt on a recurring interval in this session", "[interval] <prompt>"),
+    ("Background & Automation", "loop", "Re-run a prompt on a recurring interval in this session", "[interval] <prompt> [--times N] [--until what] | status | pause | resume | stop"),
     ("Background & Automation", "moa", "Ask your other models first, then answer", "<prompt> | list | add <provider> <model> | clear"),
     ("Info", "whoami", "Show who you are to hermes-blood", ""),
     ("Info", "profile", "Show active profile name and home directory", ""),
-    ("Info", "diff", "Show git changes in the working directory", "[staged]"),
+    ("Info", "diff", "Show git changes in the working directory", "[staged | working | session] [--stat] [path]"),
     ("Info", "help", "Show available commands (/help <text> filters)", "[<filter>]"),
     ("Info", "palette", "Open the fuzzy command palette (also Ctrl+P)", ""),
     ("Info", "usage", "Show token usage", ""),
     ("Info", "insights", "Show usage insights and analytics", "[days]"),
     ("Info", "platforms", "Show which chat app is connected", ""),
     ("Info", "copy", "Copy the last assistant response to clipboard", "[number]"),
-    ("Info", "paste", "Ask about the image in your clipboard", "[question]"),
-    ("Info", "image", "Ask about a local image file", "<path> [question]"),
+    ("Info", "paste", "Add the image in your clipboard to the message, or ask about it", "[question]"),
+    ("Info", "image", "Add a local image file to the message, or ask about it", "<path> [question]"),
     ("Info", "update", "Update hermes-blood to the latest version", ""),
     ("Info", "version", "Show the version", ""),
     ("Info", "debug", "Debug report (versions, settings; no log text)", ""),
@@ -55,25 +59,25 @@ const COMMANDS: [(str, str, str, str); 89] = [
     ("Info", "security", "Check installed packages for known holes", ""),
     ("Info", "verify", "Run the project's own checks", ""),
     ("Configuration", "config", "Show current configuration", ""),
-    ("Configuration", "model", "Switch model", "[provider] [model]"),
+    ("Configuration", "model", "Switch model", "[provider] [model] [--session | --once]"),
     ("Configuration", "models", "List the server's models", ""),
     ("Configuration", "fallback", "Models to try when the current one fails", "[list | add <provider> <model> | clear]"),
     ("Configuration", "lanes", "Models for subagents and cards, by the kind of work", "[list | add <name> <provider> <model> [effort] | remove <name> [n] | check]"),
     ("Configuration", "personality", "Set a predefined personality", "[name]"),
-    ("Configuration", "statusbar", "Toggle the context/model status bar", "[on|off]"),
-    ("Configuration", "alerts", "Ring when a long turn ends or a yes is needed, and show progress in the taskbar", "[on|off]"),
+    ("Configuration", "statusbar", "Toggle the status line, or one of its figures", "[on|off|fields|effort|cache|since|speed|wait|tokens|time]"),
+    ("Configuration", "mouse", "Whether the full window takes the mouse, or leaves it to the terminal", "[on|off]"),
+    ("Configuration", "alerts", "Ring when a long turn ends or a yes is needed, and show progress in the taskbar", "[on|off|text]"),
     ("Configuration", "timestamps", "Toggle timestamps on messages", "[on|off]"),
-    ("Configuration", "verbose", "Cycle tool progress display", "[off|new|all]"),
+    ("Configuration", "verbose", "Cycle tool progress display", "[off|focus|normal|all]"),
     ("Configuration", "yolo", "Toggle YOLO mode (skip dangerous command approvals)", ""),
     ("Configuration", "approvals", "Show or set the persistent dangerous-command approval mode", "[manual|smart|off]"),
     ("Configuration", "sandbox", "Where commands run: here, in a container, over SSH or in the cloud", "[docker | ssh <user@host> | modal | daytona | vercel | off | check]"),
     ("Configuration", "gateway", "Show or set up your chat apps", "[set <app> | home <app> | off]"),
     ("Configuration", "a2a", "Other agents to work with", "[list | add <name> <address> | ask <name> <message> | remove <name>]"),
-    ("Configuration", "reasoning", "Manage reasoning effort", "[default|none|minimal|low|medium|high|xhigh|max]"),
+    ("Configuration", "reasoning", "Manage reasoning effort, and how much thinking is shown", "[default|none|minimal|low|medium|high|xhigh|max|show|hide|full|clamp]"),
     ("Configuration", "fast", "Ask the provider for its faster service", "[on|off]"),
-    ("Configuration", "skin", "Show or change the display skin/theme", "[name]"),
-    ("Tools & Skills", "pet", "Toggle or adopt a petdex mascot (/pet, /pet list, /pet <slug>)", "[toggle|list|scale <n>|hatch <description>|<slug>]"),
-    ("Configuration", "voice", "Speak instead of typing; /speak reads replies aloud", "[file]"),
+    ("Configuration", "skin", "Show or change the display skin/theme", "[name | new <name>]"),
+    ("Configuration", "voice", "Speak instead of typing; on: Ctrl+B talks and goes on listening", "[on|off|tts|status|file]"),
     ("Configuration", "wake", "Wait for 'Hey Hermes'", ""),
     ("Configuration", "busy", "Control how messages behave during a reply", "[queue|steer|interrupt|status]"),
     ("Configuration", "autoprune", "Delete chats nobody wrote in for this many days", "[days | off]"),
@@ -89,8 +93,9 @@ const COMMANDS: [(str, str, str, str); 89] = [
     ("Tools & Skills", "suggestions", "Review suggested automations", "[subcommand]"),
     ("Tools & Skills", "blueprint", "Set up an automation from a blueprint template", "[name] [slot=value ...]"),
     ("Tools & Skills", "curator", "Background skill maintenance", "[subcommand]"),
-    ("Tools & Skills", "kanban", "Collaboration board (tasks, links, comments)", "[subcommand]"),
+    ("Tools & Skills", "board", "Collaboration board (tasks, links, comments)", "[subcommand]"),
     ("Tools & Skills", "browser", "Connect browser tools to your live Chromium-family browser", "[connect|disconnect]"),
+    ("Tools & Skills", "pet", "Toggle or adopt a petdex mascot (/pet, /pet list, /pet <slug>)", "[toggle|list|scale <n>|hatch <description>|<slug>]"),
     ("Exit", "quit", "Exit the CLI (use --delete to also remove session history)", "[--delete]")
 ]
 
@@ -109,9 +114,11 @@ pub fn menu_for(text: str, more: Vec<(str, str)>) -> Vec<(str, str, str)> {
     if text.starts_with("/") && !text.contains(" ") {
         for c in COMMANDS {
             if "/${c.1}".starts_with(text) { out.push(("/${c.1}", "/${c.1}", about(c))) }
-            for x in aliases_of(c.1) { if "/$x".starts_with(text) { out.push(("/$x", "/$x", "${c.2} (alias for /${c.1})")) } }
+            // All of them at once are the commands alone.
+            if text != "/" { for x in aliases_of(c.1) { if "/$x".starts_with(text) { out.push(("/$x", "/$x", "${c.2} (alias for /${c.1})")) } } }
         }
         for m in more { if "/${m.0}".starts_with(text) { out.push(("/${m.0}", "/${m.0}", one_line(m.1, 200))) } }
+        out.sort_by({ x, y => x.0.cmp(y.0) })
         return out
     }
     if text.starts_with("/") {
@@ -119,7 +126,7 @@ pub fn menu_for(text: str, more: Vec<(str, str)>) -> Vec<(str, str, str)> {
         let parts = std.text.splitn(text, " ", 2)
         for c in COMMANDS {
             if "/${c.1}" != plain_name(parts[0]) || parts[1].contains(" ") { continue }
-            let words = if c.1 == "skin" { [s.0.clone() for s in SKIN_NAMES] } else if c.3.starts_with("[") && c.3.contains("|") && !c.3.contains(" ") { c.3.trim_matches("[]").split("|") } else { [] }
+            let words = if c.1 == "skin" { [s.0.clone() for s in SKIN_NAMES] } else { command_words(c.3) }
             for w in words { if w.starts_with(parts[1]) && w != parts[1] { out.push(("${parts[0]} $w", w.clone(), "")) } }
         }
         return out
@@ -162,11 +169,11 @@ fn entries_for(before: str, kind: str, dir: str, start: str, cwd: str) -> Vec<(s
 
 /// The rest of what is probably meant, shown faintly behind the cursor: a command, or something typed before.
 pub fn ghost_for(text: str, past: Vec<str>, more: Vec<(str, str)>) -> str {
-    if text.is_empty() || text.contains("\n") { return "" }
+    if text.is_empty() || text == "/" || text.contains("\n") { return "" }
     if text.starts_with("/") && !text.contains(" ") {
-        let best = ""
-        for m in menu_for(text, more) { if m.0.len() > text.len() && (best.is_empty() || m.0.len() < best.len()) { best = m.0.clone() } }
-        return if best.is_empty() { "" } else { best[text.len()..].clone() }
+        // What the menu has lit.
+        let menu = menu_for(text, more)
+        return if menu.is_empty() { "" } else { menu[0].0[text.len()..].clone() }
     }
     for i in 0..past.len() {
         let p = past[past.len() - 1 - i]
@@ -174,33 +181,6 @@ pub fn ghost_for(text: str, past: Vec<str>, more: Vec<(str, str)>) -> str {
     }
     ""
 }
-
-/// The menu as rows of at most `width` columns, `picked` counted from 1.
-pub fn menu_rows(ui: Ui, list: Vec<(str, str, str)>, picked: u64, width: u64) -> Vec<str> {
-    let shown = std.num.min(list.len(), MENU_ROWS)
-    if shown == 0 || width < 20 { return [] }
-    let from = if picked > shown { picked - shown } else { 0 }
-    let (names, notes) = (1u64, 0u64)
-    for i in from..from + shown { names = std.num.max(names, std.text.str_width(list[i].1)); notes = std.num.max(notes, std.text.str_width(list[i].2)) }
-    names = std.num.min(names, width / 2)
-    notes = std.num.min(notes, width - names - 5)
-    // Where the bar at the side stands, as in the original.
-    let thumb = std.num.max(shown * shown / list.len(), 1)
-    let top = from * shown / list.len()
-    let out: Vec<str> = []
-    for i in 0..shown {
-        let now = from + i + 1 == picked
-        let m = list[from + i]
-        let back = color_code(ui.own_hue(if now { MENU_PICKED_BG } else { MENU_BG }), 48)
-        let name = "$back${color_code(ui.own_hue(if now { BAR_STRONG } else { BANNER_TEXT }), 38)} ${fit_dots(clean(m.1), names)} "
-        let note = if notes == 0 { "" } else { "${color_code(ui.own_hue(if now { LABEL } else { BANNER_DIM }), 38)} ${fit_dots(clean(m.2), notes)} " }
-        let bar = color_code(if i >= top && i < top + thumb { 0x444444 } else { 0xaaaaaa }, 48)
-        out.push("$name$note$bar $RESET")
-    }
-    out
-}
-
-const MENU_ROWS: u64 = 12
 
 /// Cuts with three dots or fills up to exactly `width` columns.
 pub fn fit_dots(s: str, width: u64) -> str {

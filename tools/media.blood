@@ -43,7 +43,8 @@ fn Agent.ask_media(mut a: Agent, f: Fallback, path: str, more: str, watch: std.s
     needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
     let .Some(p) = find_provider(a.providers, f.provider) else { fail Failed { msg: "'${f.provider}' isn't a saved provider any more" } }
     let key = p.active_key()
-    let lines = curl_lines("${p.base_url.trim_matches("/")}$path", p.base_url, key)
+    let root = if test_port() > 0 && host_of(p.base_url) == "api.x.ai" { "http://127.0.0.1:${test_port()}/api.x.ai/v1" } else { p.base_url.trim_matches("/") }
+    let lines = curl_lines("$root$path", p.base_url, key)
     // curl writes a form's own type, with its boundary.
     if more.starts_with("form") { lines = lines.replace("header = \"Content-Type: application/json\"\n", "") }
     let body = try call_server(p.base_url, key, "$lines$more", 300, watch) { a.live.tick(watch) }
@@ -55,6 +56,7 @@ fn Agent.ask_media(mut a: Agent, f: Fallback, path: str, more: str, watch: std.s
 fn Agent.new_file(mut a: Agent, path: str, what: str, watch: std.sys.SignalWatcher) -> str
     needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process } fails { Failed } {
     let full = full_path(path, a.cwd)
+    a.in_scope(full)?
     a.check_read(full, watch)?
     if std.sys.Fs.exists(full) ?? true { fail Failed { msg: "$full exists already. Take another name" } }
     if write_needs_ok(full, a.cwd, a.home) { a.approve_write(full, "  save $what as $full", watch)? }
@@ -76,6 +78,7 @@ pub fn Agent.make_image(mut a: Agent, x: ImageArgs, watch: std.sys.SignalWatcher
     let bytes = a.draw_picture(x.prompt, x.aspect_ratio, images, watch)?
     save_bytes(path, bytes)?
     a.note("saved ${clean(path)}")
+    a.show_picture(path, watch)
     "Saved $path (${bytes.len()} bytes)."
 }
 
@@ -194,6 +197,58 @@ pub fn Agent.read_aloud(mut a: Agent, watch: std.sys.SignalWatcher) needs { Cons
     try { a.say_text(text, "", 0, watch)? } catch { Failed { msg } => if msg != "interrupted" { say_error(a.ui, "couldn't speak: $msg") } }
 }
 
+/// What ends voice mode when it's all that was said.
+pub fn ends_voice(text: str) -> bool {
+    let s = std.text.ascii_lower_str(text).trim_matches(" .!,\n")
+    ["stop", "stop listening", "stop voice", "voice off", "goodbye", "good bye", "bye", "exit", "quit", "that's all", "never mind"].any({ x => x == s })
+}
+
+/// Silences in a row that end voice mode.
+const MAX_SILENCES: u64 = 3
+
+/// Ctrl+B: listens, sends what was said, and listens again after the reply.
+fn Agent.talk(mut a: Agent, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    a.voice = true
+    a.hands_free = true
+    defer a.hands_free = false
+    let silent: u64 = 0
+    while silent < MAX_SILENCES {
+        a.ui.tell("${a.ui.dim("speak now; it's sent when you pause. \"stop\" or Ctrl+C ends it")}\n")
+        let text = try { a.listen("", watch)? } catch { Failed { msg } => {
+            if msg == "dropped" { return }
+            if msg != NOTHING_SAID && msg != NOTHING_HEARD { fail Failed { msg } }
+            silent += 1
+            continue
+        } }
+        if ends_voice(text) { return }
+        silent = 0
+        let _ = a.turn(text, watch)
+        if a.stop { return }
+        a.read_aloud(watch)
+    }
+    a.ui.tell("${a.ui.dim("nothing was said, so it stopped listening. Ctrl+B starts again")}\n")
+}
+
+const NOTHING_SAID: str = "nothing was said"
+const NOTHING_HEARD: str = "nothing was understood"
+
+/// /voice and /speak.
+pub fn Agent.voice_command(mut a: Agent, rest: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    match rest {
+        "tts" => { a.speaks = !a.speaks; a.ui.tell("${a.ui.dim(if a.speaks { "replies are read aloud now. Ctrl+C stops one" } else { "replies are silent again" })}\n") }
+        "off" => { a.voice = false; a.ui.tell("${a.ui.dim("voice: off")}\n") }
+        "status" => a.ui.tell("${a.ui.dim("voice: ${if a.voice { "on, Ctrl+B talks" } else { "off" }}; replies are ${if a.speaks { "read aloud" } else { "silent" }}; speech is written down by ${if a.cfg.voice_model.clone() is .Some(f) { clean(f.model) } else { "nothing yet: /voice-model whisper-1 openai" }}")}\n")
+        "on" | "talk" => {
+            if a.cfg.voice_model is .None { fail Failed { msg: "this needs a model that writes down speech: /voice-model whisper-1 openai" } }
+            a.voice = true
+            if rest == "talk" { a.talk(watch)? } else { a.ui.tell("${a.ui.dim("voice: on. Ctrl+B talks, /voice tts reads replies aloud, /voice off ends it")}\n") }
+        }
+        _ => { let _ = a.turn(a.listen(rest.trim_matches("\""), watch)?, watch); a.read_aloud(watch) }
+    }
+}
+
 /// `/voice`: what the user says, or what a sound file says, as text.
 pub fn Agent.listen(mut a: Agent, file: str, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
@@ -213,7 +268,7 @@ pub fn Agent.listen(mut a: Agent, file: str, watch: std.sys.SignalWatcher) -> st
     // A recording is only kept as long as it's needed.
     if !given { std.sys.Fs.remove(path) ?? () }
     let text = field(v, "text").trim()
-    if text.is_empty() { fail Failed { msg: "nothing was understood" } }
+    if text.is_empty() { fail Failed { msg: NOTHING_HEARD.clone() } }
     a.ui.tell("${a.ui.red("❯")} ${clean(text)}\n")
     text
 }
@@ -248,7 +303,7 @@ fn Agent.record(mut a: Agent, path: str, watch: std.sys.SignalWatcher)
         a.ui.tell("${a.ui.red("listening")}\n")
         while (c.wait_within(50_000_000) ?? .None) is .None { if !wait_tick(watch) { c.abort(); fail Failed { msg: "dropped" } } }
         c.abort()
-        if !(std.sys.Fs.exists(path) ?? false) { fail Failed { msg: "nothing was said" } }
+        if !(std.sys.Fs.exists(path) ?? false) { fail Failed { msg: NOTHING_SAID.clone() } }
         return
     }
     let answer = try { read_answer(a.ui, mut a.input, a.ui.margin("${a.ui.red("recording")} ${a.ui.dim("Enter ends it, Ctrl+C drops it")} "), watch)? } catch { Failed { msg } => { c.abort(); fail Failed { msg } } }

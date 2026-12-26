@@ -1,0 +1,16 @@
+namespace hermes
+
+test "a command is found by its beginning, or by what it looks like" {
+    let known: Vec<str> = ["/model", "/models", "/moa", "/memory", "/retry", "/reset", "/reasoning", "/quit"]
+    assert begins("/mod", known) == ["/model"] && begins("/q", known) == ["/quit"] && begins("/x", known).is_empty()
+    assert begins("/re", known) == ["/reset", "/retry", "/reasoning"]
+    assert nearest("/modle", known) == "/model" && nearest("/reasonning", known) == "/reasoning" && nearest("/zzz", known).is_empty()
+}
+
+test "a message may begin with a path" {
+    for s in ["/help", "/", "/plan the move/now", "/bg\nmany lines"] { assert is_command(s) }
+    for s in ["/etc/hosts is odd", "/mnt/c/x", "/readme.md", "help", ""] { assert !is_command(s) }
+    assert without_yes("now") == ("", true) && without_yes("My title -y") == ("My title", true) && without_yes(" My  title ") == ("My  title", false)
+    assert runs_beside("/status") && runs_beside("/q list") && runs_beside("/agents tail 1") && !runs_beside("/agents do it") && !runs_beside("/plan x")
+    assert ends_chat("/reset") && ends_chat("/undo 2") && !ends_chat("/status")
+}

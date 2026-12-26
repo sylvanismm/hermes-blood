@@ -1,0 +1,56 @@
+namespace hermes
+
+fn at_spot(vk: u32, x: u32, y: u32) -> Key { Key { vk, char: 0, x, y } }
+
+test "text is marked and copied without its signs, broken rows in one" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true, width: 36 }, on: true, home: "E:\\no\\such", full: Full { on: true, wide: 40, view: 10 } }
+        l.full.blocks = [Part { kind: "user", text: "hello there" }, Part { kind: "answer", text: "One two three four five six seven eight nine ten.\n\n- a\n- see https://a.test/x." }]
+        let total: u64 = 0
+        for i in 0..2 { l.full.starts.push(total); let rows = l.block_rows(i, 36, 0); total += rows.len() + 1; l.full.blocks[i].rows = rows }
+        l.now = 1_000_000_000
+        for k in [at_spot(CLICK, 0, 0), at_spot(DRAG, 39, 3), at_spot(RELEASE, 39, 3)] { let _ = l.press(k, false) }
+        assert l.marked_text() == "hello there\n\nOne two three four five six seven eight nine ten."
+        assert !l.take_back() && l.mouse.copies == [l.mouse.copies[0].clone()] && !l.mouse.on
+        // A word at once, then the row.
+        l.now = 5_000_000_000
+        for _ in 0..2 { let _ = l.press(at_spot(CLICK, 10, 0), false); let _ = l.press(at_spot(RELEASE, 10, 0), false) }
+        assert l.marked_text() == "there"
+        let _ = l.press(at_spot(CLICK, 10, 0), false)
+        assert l.marked_text() == "hello there"
+        // One click on a link opens it.
+        l.now = 9_000_000_000
+        let row = (l.full.starts[1] + l.full.blocks[1].rows.len() - 1).to_u32()
+        let _ = l.press(at_spot(CLICK, 14, row), false)
+        let _ = l.press(at_spot(RELEASE, 14, row), false)
+        assert l.mouse.opens == ["https://a.test/x"] && !l.mouse.on
+        // The bar.
+        l.full.most = 90
+        let _ = l.press(at_spot(CLICK, 39, 0), false)
+        assert l.full.up == 90
+        let _ = l.press(at_spot(DRAG, 39, 9), false)
+        assert l.full.up == 0
+    }
+}
+
+test "a part of the typed text is marked, and goes with the next key" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let l = Live { ui: Ui { color: true, width: 60 }, on: true, home: "E:\\no\\such" }
+        l.set("one two")
+        for _ in 0..3 { let _ = l.press(Key { vk: 37, char: 0, shift: true }, false) }
+        assert l.picked() == .Some((4, 7)) && l.type_box(40).0[1].contains("\u{1b}[48")
+        let _ = l.press(Key { vk: 88, char: 24, ctrl: true }, false)
+        assert l.text == "one " && l.mouse.copies == ["two"]
+        let _ = l.press(Key { vk: 36, char: 0, shift: true }, false)
+        let _ = l.press(Key { vk: 0, char: 'x' }, false)
+        assert l.text == "x" && l.picked() is .None
+    }
+}
+
+test "places in rows and columns" {
+    assert columns_of("a日b", 1, 3) == "日" && word_at("see C:\\a_b.txt, ok", 6) == (4, 14)
+    assert bare(lit_row("\u{1b}[1mab\u{1b}[0mcd", 1, 3, "\u{1b}[7m")) == "abcd" && lit_row("abc", 1, 2, "<") == "a<b\u{1b}[0mc"
+    let text = "one two\nthree 日本 x"
+    for i in 0..text.len() { if text.is_char_boundary(i) { let (_, r, c) = lay_out(text, i, 0, 9); assert byte_at(text, 9, r, c) == i } }
+    assert goes_on("aaaa bbbb", "ccc d", 11) && !goes_on("aaaa", "ccc d", 11) && !goes_on("aaaa bbbb", "• ccc", 11)
+}

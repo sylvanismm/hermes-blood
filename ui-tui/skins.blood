@@ -1,4 +1,4 @@
-/// The color sets `/skin` offers. "default" is hermes-blood's own; the others are the original's (MIT, Nous Research).
+/// The color sets `/skin` offers. "default" is hermes-blood's own; the others are the original's (MIT, see skills/LICENSE).
 namespace hermes
 
 const BANNER_BORDER: u64 = 0
@@ -41,7 +41,7 @@ const SKIN_COLORS: [u64; 230] = [
 
 const SKIN_NAMES: [(str, str); 10] = [
     ("default", "Blood: white and grey with one red"),
-    ("gold", "The original Hermes gold"),
+    ("gold", "The original gold"),
     ("ares", "Crimson and bronze"),
     ("mono", "Greys only"),
     ("slate", "Cool blue"),

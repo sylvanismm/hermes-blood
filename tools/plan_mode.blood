@@ -1,0 +1,73 @@
+/// Planning before work: while it's on, tools that change anything are refused, and it ends when the user agrees to a plan.
+/// Also notify, which calls the user back to the window.
+namespace hermes
+
+const PLAN_TOOL: str = r#"{"type":"function","function":{"name":"plan_mode","description":"Agree on the way before a large or unclear change. start: from then on you can only read, search and ask. present: shows your plan to the user, who agrees, wants changes or says no; once they agree you can change things again. Not for small or clear tasks.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","present"]},"plan":{"type":"string","description":"For present: the whole plan in Markdown, with the files it touches and how it will be checked."}},"required":["action"]}}}"#
+const NOTIFY_TOOL: str = r#"{"type":"function","function":{"name":"notify","description":"Show a Windows notification, for a user who has likely walked away: long work is done, or a decision is needed. Not for progress, and not when they have just written.","parameters":{"type":"object","properties":{"message":{"type":"string","description":"One line, under 200 characters, the important part first."}},"required":["message"]}}}"#
+
+@derive(std.Json)
+struct PlanArgs { action: str, plan: str = "" }
+@derive(std.Json)
+struct NotifyArgs { message: str }
+
+/// What only looks, or only touches notes of its own.
+const PLAN_ALLOWS: str = " read_file search_files web_search web_extract vision_analyze todo_list clarify session_search skills_list skill_view tool_search tool_describe plan_mode lsp read_resource x_search notify memory "
+
+/// Why a call is refused while planning. "" lets it go on.
+pub fn plan_refuses(name: str, raw: str) -> str {
+    if PLAN_ALLOWS.contains(" $name ") { return "" }
+    if name == "terminal" {
+        let v = std.json.Value.parse(raw) ?? return ""
+        if is_read_only(field(v, "command")) && !(dig(v, ["background"]).as_bool() ?? false) { return "" }
+        return "you are planning, so only commands that look are allowed. Present the plan with plan_mode first"
+    }
+    if name == "process_manage" { let v = std.json.Value.parse(raw) ?? return ""; if ["list", "read", "wait"].any({ w => w == field(v, "action") }) { return "" } }
+    "you are planning, so nothing may be changed yet. Present the plan with plan_mode first"
+}
+
+pub fn Agent.use_plan_mode(mut a: Agent, x: PlanArgs, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env, std.sys.Process } fails { Failed } {
+    a.mark("plan_mode", x.action)
+    if x.action == "start" { a.planning = true; return "You are planning now. Look around, ask what is unclear, then call plan_mode with present." }
+    if x.action != "present" { fail Failed { msg: "action must be start or present" } }
+    if x.plan.trim().is_empty() { fail Failed { msg: "the plan is empty" } }
+    let choices: Vec<str> = ["Agree, and carry it out", "Keep planning"]
+    let said = if a.live.on && a.phone is .None && a.editor is .None {
+        a.input.forget()
+        a.live.show_answer("## The plan\n\n${x.plan.trim()}")
+        let .Some(answers) = a.live.question([Question { question: "Carry out this plan?", choices: choices.clone() }], watch) else { a.stop = true; fail Failed { msg: "interrupted by the user" } }
+        answers[0].clone()
+    } else {
+        let all = a.clarify(ClarifyArgs { questions: [Question { question: "${x.plan.trim()}\n\nCarry out this plan?", choices: choices.clone() }] }, watch)?
+        all[(std.text.rfind(all, "\nA: ") ?? 0) + 4..].trim()
+    }
+    if said == choices[0] { a.planning = false; return "The user agreed. Carry out the plan now." }
+    a.planning = true
+    if said.is_empty() || said == "(skipped)" || said == choices[1] { return "The user wants you to go on planning. Ask what is missing." }
+    "The user didn't agree yet, but said: $said\nChange the plan and present it again."
+}
+
+/// The message comes in a variable: as part of the script it could be one itself.
+const TOAST: str = r#"$ErrorActionPreference = 'Stop'
+$m = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$x = $m::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType, Windows.UI.Notifications, ContentType = WindowsRuntime]::ToastText02)
+$t = $x.GetElementsByTagName('text'); [void]$t.Item(0).AppendChild($x.CreateTextNode('Hermes Blood')); [void]$t.Item(1).AppendChild($x.CreateTextNode($env:HERMES_NOTE))
+$m::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show([Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]::new($x))"#
+
+pub fn Agent.notify(mut a: Agent, x: NotifyArgs, watch: std.sys.SignalWatcher) -> str
+    needs { ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let text = clean(one_line(x.message, 200))
+    a.mark("notify", text)
+    if text.trim().is_empty() { fail Failed { msg: "the message is empty" } }
+    // Tests mustn't bother whoever sits at the PC.
+    if test_port() > 0 { return "Shown (in a test)." }
+    let cmd = std.sys.command(system32("WindowsPowerShell\\v1.0\\powershell.exe"))
+    let env = plain_env([])
+    env.push("HERMES_NOTE=$text")
+    cmd.env = .Some(env)
+    cmd.args = ["-NoProfile", "-NonInteractive", "-Command", TOAST.clone()]
+    let said = std.bytes.Bytes.new()
+    let end = try { run_watched(cmd, "", 20, watch) { bytes => said.push_bytes(bytes); a.live.tick(watch) }? } catch { e => fail Failed { msg: "couldn't show it: ${io_text(e)}" } }
+    if !(end is .Exited { code: 0, .. }) { fail Failed { msg: "Windows didn't show it: ${one_line(std.text.from_utf8_lossy(said), 200)}" } }
+    "Shown."
+}

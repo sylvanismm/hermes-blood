@@ -2,14 +2,13 @@
 name: fastmcp
 description: Build, test, and deploy Python MCP servers.
 version: 1.0.0
-author: Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
     tags: [MCP, FastMCP, Python, Tools, Resources, Prompts, Deployment]
     homepage: https://gofastmcp.com
-    related_skills: [hermes-agent, mcporter]
+    related_skills: [hermes-blood, mcporter]
 prerequisites:
   commands: [python]
 ---

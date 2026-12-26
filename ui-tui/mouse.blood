@@ -1,0 +1,349 @@
+/// The mouse in the interface that takes the whole window: marking and copying text, links, the scroll bar, the box.
+/// Also what is marked in the box with Shift and the arrows, in both.
+namespace hermes
+
+const DRAG: u32 = 0x1003
+const RELEASE: u32 = 0x1004
+const RIGHT: u32 = 0x1005
+/// Clicks this close together, in ns, count as one of two or three.
+const AGAIN_NS: u64 = 500_000_000
+/// Columns before the text of a message.
+const MARGIN: u64 = 3
+/// How long a short note under the chat stays, in ns.
+const NOTE_NS: u64 = 3_000_000_000
+
+/// A place in the chat: its row, counted from the first, and a column.
+@derive(Copy)
+pub struct Cell { pub row: u64 = 0, pub col: u64 = 0 }
+
+pub enum Hold { None, Text, Bar, Box }
+
+pub struct Mouse {
+    /// "off" leaves it to the terminal.
+    pub mode: str = ""
+    /// Where marking began and where it is. Nothing is marked while `on` is false.
+    on: bool = false
+    from: Cell = Cell {}
+    to: Cell = Cell {}
+    /// What the button holds, how much one step marks (1 a letter, 2 a word, 3 a row), and the last click.
+    hold: Hold = .None
+    unit: u64 = 1
+    clicked: u64 = 0
+    spot: Cell = Cell {}
+    /// The row of the window where the typed text begins, and its first column.
+    box_y: u64 = 0
+    box_x: u64 = 0
+    /// Where marking in the box began.
+    pin: Option<u64> = .None
+    /// For the agent to do: text to copy, addresses to open, and to paste what is on the clipboard.
+    pub copies: Vec<str> = []
+    pub opens: Vec<str> = []
+    pub paste: bool = false
+    /// A few words under the chat, and until when.
+    note: str = ""
+    until: u64 = 0
+}
+
+pub fn Live.note(mut l: Live, s: str) { l.mouse.note = s.clone(); l.mouse.until = l.now + NOTE_NS }
+
+// ---- rows of the chat
+
+/// Row `n` of the chat as it's drawn, and the kind of its part.
+fn Live.chat_row(l: Live, n: u64) -> (str, str) {
+    for i in 0..std.num.min(l.full.starts.len(), l.full.blocks.len()) {
+        let from = l.full.starts[l.full.starts.len() - 1 - i]
+        let b = l.full.blocks[l.full.starts.len() - 1 - i]
+        if n >= from { return if n - from < b.rows.len() { (" ${b.rows[n - from]}", b.kind.clone()) } else { ("", "") } }
+    }
+    ("", "")
+}
+
+/// The bytes of `s` that stand in the columns from `a` to before `b`.
+pub fn columns_of(s: str, a: u64, b: u64) -> str {
+    let out = ""
+    let used: u64 = 0
+    for c in s.chars() { if used >= b { break }; if used >= a { let _ = out.push_scalar(c) }; used += std.text.char_width(c) }
+    out
+}
+
+/// `s` with the columns from `a` to before `b` on another background.
+pub fn lit_row(s: str, a: u64, b: u64, back: str) -> str {
+    let out = std.text.Builder.new()
+    let (used, code, on, at, lit) = (0u64, "", "", 0u32, false)
+    for c in s.chars() {
+        let now = code_step(at, c)
+        if at != 0 || now != 0 {
+            let _ = code.push_scalar(c)
+            at = now
+            if now != 0 { continue }
+            out.push_str(code)
+            if !code.starts_with("\u{1b}]") { on = if code == RESET { "" } else { "$on$code" }; if lit { out.push_str(back) } }
+            code = ""
+            continue
+        }
+        let inside = used >= a && used < b
+        if inside != lit { lit = inside; out.push_str(if lit { back } else { "$RESET$on" }) }
+        let _ = out.push_scalar(c)
+        used += std.text.char_width(c)
+    }
+    if lit { out.push_str("$RESET$on") }
+    out.finish()
+}
+
+/// The address of the link at column `x` of a row, or "".
+pub fn link_at(s: str, x: u64) -> str {
+    let (used, code, link, at) = (0u64, "", "", 0u32)
+    for c in s.chars() {
+        let now = code_step(at, c)
+        if at != 0 || now != 0 {
+            let _ = code.push_scalar(c)
+            at = now
+            if now != 0 { continue }
+            if code.starts_with("\u{1b}]8;;") { link = code[5..code.len() - 1].clone() }
+            code = ""
+            continue
+        }
+        let w = std.text.char_width(c)
+        if x >= used && x < used + std.num.max(w, 1) {
+            if !link.is_empty() { return link }
+            // An address that is only text.
+            let plain = bare(s)
+            for i in 0..plain.len() {
+                if !plain.is_char_boundary(i) { continue }
+                let to = address_end(plain, i)
+                if to > 0 && x >= std.text.str_width(plain[0..i]) && x < std.text.str_width(plain[0..to]) { return plain[i..to].clone() }
+            }
+            return ""
+        }
+        used += w
+    }
+    ""
+}
+
+/// The word around column `x`: letters, digits and what stands in paths. From and to, as columns.
+pub fn word_at(s: str, x: u64) -> (u64, u64) {
+    let (from, used, hit) = (0u64, 0u64, false)
+    for c in s.chars() {
+        let w = std.text.char_width(c)
+        if x >= used && x < used + std.num.max(w, 1) { hit = true }
+        let part = c >= 128 || std.text.is_ascii_alnum(c.to_u8()) || c == '/' || c == '-' || c == '+' || c == '\\' || c == '~' || c == '_' || c == '.' || c == ':'
+        if !part { if hit { return if used > from { (from, used) } else { (used, used + w) } }; from = used + w }
+        used += w
+    }
+    if hit { (from, used) } else { (x, x) }
+}
+
+/// What is marked, from its first place to its last.
+fn Mouse.span(m: Mouse) -> (Cell, Cell) { if m.from.row < m.to.row || m.from.row == m.to.row && m.from.col <= m.to.col { (m.from, m.to) } else { (m.to, m.from) } }
+
+/// The columns marked in row `n`. Equal ones: none.
+fn Live.marked_in(l: Live, n: u64) -> (u64, u64) {
+    if !l.mouse.on { return (0, 0) }
+    let (a, b) = l.mouse.span()
+    if n < a.row || n > b.row { return (0, 0) }
+    let (text, kind) = l.chat_row(n)
+    let plain = bare(text)
+    let wide = std.text.str_width(plain.trim_end())
+    // Signs before a message aren't part of it.
+    let edge = if kind == "trail" || kind == "text" { 1u64 } else { MARGIN }
+    let from = if n == a.row { a.col } else { 0 }
+    let to = if n == b.row { b.col } else { wide }
+    if l.mouse.unit == 2 { let w = word_at(plain, from); if n == a.row { from = w.0 }; let v = word_at(plain, to); if n == b.row { to = v.1 } }
+    if l.mouse.unit == 3 { from = 0; to = wide }
+    (std.num.min(std.num.max(from, edge), wide), std.num.max(std.num.min(to, wide), std.num.min(std.num.max(from, edge), wide)))
+}
+
+/// Whether `next` only goes on what `row` began, since it didn't fit `w` columns.
+pub fn goes_on(row: str, next: str, w: u64) -> bool {
+    let (a, b) = (row.trim_end(), next.trim())
+    if a.trim().is_empty() || b.is_empty() || a.trim().contains("   ") || b.contains("   ") { return false }
+    let first = std.text.splitn(b, " ", 2)[0].clone()
+    if first == "•" || first == "│" || first == "☐" || first == "☑" || first == "─" || first.ends_with(".") && (std.text.parse_u64(first.trim_matches(".")) ?? 0) > 0 { return false }
+    std.text.str_width(a) + 1 + std.text.str_width(first) > w
+}
+
+/// The marked text, rows that were broken to fit in one again.
+pub fn Live.marked_text(l: Live) -> str {
+    if !l.mouse.on { return "" }
+    let (a, b) = l.mouse.span()
+    let out = ""
+    let before = ""
+    for n in a.row..std.num.min(b.row, a.row + 20000) + 1 {
+        let (from, to) = l.marked_in(n)
+        let row = bare(l.chat_row(n).0)
+        let text = columns_of(row, from, to).trim_end()
+        if n > a.row { if goes_on(before, row, std.num.max(l.full.wide, 24) - 4) { out.push(" "); text = text.trim_start() } else { out.push("\n") } }
+        out.push(text)
+        before = row
+    }
+    out.trim_matches("\n")
+}
+
+// ---- its buttons
+
+/// Whether something stands over the chat, so its rows can't be reached.
+fn Live.is_covered(l: Live) -> bool { !l.full.page.is_empty() || l.finding || !l.menu.is_empty() || !l.asks.is_empty() }
+
+/// The mouse did something. True when that's all there is to it.
+fn Live.mouse_key(mut l: Live, k: Key) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if k.vk < CLICK || k.vk > RIGHT { return false }
+    if !l.full.on || l.looks_in() { return k.vk != CLICK }
+    let (x, y) = (k.x.to_u64(), k.y.to_u64())
+    let view = l.full.view
+    let at = Cell { row: l.full.top + std.num.min(y, std.num.max(view, 1) - 1), col: x }
+    match k.vk {
+        RIGHT => {
+            if l.mouse.on { l.mouse.copies.push(l.marked_text()); l.mouse.on = false }
+            else if l.picked() is .Some((a, b)) { l.mouse.copies.push(l.text[a..b].clone()); l.mouse.pin = .None }
+            else if l.asks.is_empty() || l.asks == "✎" { l.mouse.paste = true }
+        }
+        RELEASE => {
+            let hold = std.mem.replace(mut l.mouse.hold, .None)
+            // Pressed and let go in one place: it was a click.
+            if hold is .Text && l.mouse.unit == 1 && l.mouse.from.row == l.mouse.to.row && l.mouse.from.col == l.mouse.to.col {
+                l.mouse.on = false
+                let to = link_at(l.chat_row(at.row).0, x)
+                if to.starts_with("http://") || to.starts_with("https://") { l.mouse.opens.push(to) }
+            }
+        }
+        DRAG => match l.mouse.hold {
+            .Bar => l.bar_to(y)
+            .Box => { let to = l.box_place(x, y); if to is .Some(n) { l.at = n } }
+            .Text => {
+                // At the edge the chat goes on under it.
+                if y == 0 { l.full.up += 1 } else if y >= view { l.full.up -= std.num.min(l.full.up, 1) }
+                l.mouse.to = Cell { row: at.row, col: if x > l.mouse.from.col || at.row > l.mouse.from.row { x + 1 } else { x } }
+            }
+            _ => {}
+        }
+        _ => {
+            l.mouse.on = false
+            let quick = l.mouse.clicked > 0 && l.now - std.num.min(l.mouse.clicked, l.now) < AGAIN_NS && l.mouse.spot.row == at.row && (l.mouse.spot.col == x || l.mouse.spot.col + 1 == x || l.mouse.spot.col == x + 1)
+            l.mouse.unit = if quick { l.mouse.unit % 3 + 1 } else { 1 }
+            l.mouse.clicked = l.now
+            l.mouse.spot = at
+            if x + 1 >= l.full.wide && y < view && l.full.most > 0 { l.mouse.hold = .Bar; l.bar_to(y); return true }
+            if l.box_place(x, y) is .Some(n) {
+                l.at = n
+                l.mouse.pin = .Some(if l.mouse.unit > 1 { 0 } else { n })
+                if l.mouse.unit > 1 { l.at = l.text.len() }
+                l.mouse.hold = .Box
+                return true
+            }
+            if y >= view || l.is_covered() { return false }
+            l.mouse.hold = .Text
+            l.mouse.on = true
+            l.mouse.from = at
+            l.mouse.to = at
+            // The first click may still open a thought.
+            return l.mouse.unit > 1
+        }
+    }
+    true
+}
+
+/// The scroll bar's row `y` is the place the chat goes to.
+fn Live.bar_to(mut l: Live, y: u64) {
+    let last = std.num.max(l.full.view, 2) - 1
+    l.full.up = l.full.most - std.num.min(l.full.most, std.num.min(y, last) * l.full.most / last)
+}
+
+// ---- in the box
+
+/// The byte of the typed text at a place in the window, if that's in the box.
+fn Live.box_place(l: Live, x: u64, y: u64) -> Option<u64> {
+    if l.mouse.box_y == 0 || y < l.mouse.box_y || !l.menu.is_empty() || l.finding || !l.full.page.is_empty() || !l.asks.is_empty() && l.asks != "✎" { return .None }
+    let room = std.num.max(l.box_width(), 12) - 4
+    let (rows, r, _) = lay_out(l.text, l.at, 0, room)
+    let from = if r + 1 > TYPE_ROWS { r + 1 - TYPE_ROWS } else { 0 }
+    let row = y - l.mouse.box_y + from
+    if row >= rows.len() || row >= from + TYPE_ROWS { return .None }
+    .Some(l.outside(byte_at(l.text, room, row, x - std.num.min(x, l.mouse.box_x))))
+}
+
+/// The byte that stands at a row and column of `lay_out`.
+pub fn byte_at(text: str, width: u64, row: u64, col: u64) -> u64 {
+    let (r, c, i) = (0u64, 0u64, 0u64)
+    for ch in text.chars() {
+        let to = after(text, i)
+        if ch == '\n' { if r == row { return i }; r += 1; c = 0; i = to; continue }
+        let w = std.text.char_width(ch)
+        if c + w > width { if r == row { return i }; r += 1; c = 0 }
+        if r == row && col < c + w { return i }
+        c += w
+        i = to
+    }
+    text.len()
+}
+
+/// What is marked in the box, as bytes. None when it's nothing.
+fn Live.picked(l: Live) -> Option<(u64, u64)> {
+    let .Some(pin) = l.mouse.pin else { return .None }
+    if pin == l.at || pin > l.text.len() || !l.text.is_char_boundary(pin) { return .None }
+    .Some((std.num.min(pin, l.at), std.num.max(pin, l.at)))
+}
+
+/// Takes out what is marked in the box. False when nothing is.
+fn Live.drop_picked(mut l: Live) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some((a, b)) = l.picked() else { l.mouse.pin = .None; return false }
+    l.mouse.pin = .None
+    l.cut_out(a, b)
+    true
+}
+
+/// The rows of the box with what is marked in another color.
+fn Live.lit_rows(l: Live, rows: Vec<str>, room: u64) -> Vec<str> {
+    let .Some((a, b)) = l.picked() else { return rows.clone() }
+    let (_, r1, c1) = lay_out(l.text, a, 0, room)
+    let (_, r2, c2) = lay_out(l.text, b, 0, room)
+    let back = color_code(l.ui.own_hue(MENU_PICKED_BG), 48)
+    [if i < r1 || i > r2 { rows[i].clone() } else { lit_row(rows[i], if i == r1 { c1 } else { 0 }, if i == r2 { c2 } else { 1_000_000 }, back) } for i in 0..rows.len()]
+}
+
+/// Ctrl+C with something marked copies it, in the chat or the box. False when nothing is.
+fn Live.copy_marked(mut l: Live) -> bool {
+    let text = if l.mouse.on { l.marked_text() } else if l.picked() is .Some((a, b)) { l.text[a..b].clone() } else { return false }
+    l.mouse.on = false
+    l.mouse.pin = .None
+    if text.is_empty() { return false }
+    for (sign, whole) in l.pastes { text = text.replace(sign, whole) }
+    l.mouse.copies.push(text)
+    true
+}
+
+// ---- what needs other programs
+
+/// Puts text on the clipboard: the one of the PC the user sits at, also over SSH.
+fn Agent.to_clipboard(a: Agent, text: str, watch: std.sys.SignalWatcher) needs { std.sys.Stdio, ConsoleInput, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    if (std.sys.Env.var_non_empty("SSH_CONNECTION") ?? "").is_empty() { let _ = powershell("Set-Clipboard -Value ([Console]::In.ReadToEnd())", [], text, 20, watch)?; return }
+    a.live.send_code("\u{1b}]52;c;${std.enc.base64_str(text, .Standard)}\u{7}")
+}
+
+/// What the mouse asked for: copies, addresses in the browser, and the clipboard into the box.
+fn Agent.mouse_wants(mut a: Agent, watch: std.sys.SignalWatcher) needs { std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    for text in std.mem.replace(mut a.live.mouse.copies, []) {
+        if text.is_empty() { continue }
+        let told = try { a.to_clipboard(text, watch)?; "copied ${thousands([1u8 for _ in text.chars()].len())} characters" } catch { Failed { msg } => "couldn't copy: ${one_line(msg, 100)}" }
+        a.live.note(told)
+    }
+    for url in std.mem.replace(mut a.live.mouse.opens, []) {
+        // Only what is a web address from its first letter to its last goes to another program.
+        if address_end(url, 0) != url.len() { continue }
+        let cmd = std.sys.command(system32("rundll32.exe"))
+        cmd.args = ["url.dll,FileProtocolHandler", url.clone()]
+        let ran = (try run_child(cmd, "", 10, watch) { _ => }) is .Ok(_)
+        a.live.note(if ran { "opened $url" } else { "couldn't open $url" })
+    }
+    if std.mem.replace(mut a.live.mouse.paste, false) { a.paste_picture(watch) }
+}
+
+/// /mouse [on|off]: whether the interface that takes the window takes the mouse too.
+fn Agent.set_mouse(mut a: Agent, rest: str) needs { std.sys.Fs, std.sys.Stdio, ConsoleInput } fails { Failed } {
+    let on = match rest { "" | "toggle" => a.cfg.mouse == "off", "on" | "all" | "wheel" | "buttons" => true, "off" => false, _ => fail Failed { msg: "use /mouse on or /mouse off" } }
+    let mode = if on { "" } else { "off" }
+    change_config(a.home) { mut c => c.mouse = mode.clone() }?
+    a.cfg.mouse = mode.clone()
+    a.live.mouse = Mouse { mode }
+    if a.live.full.on { hear_wheel(on) }
+    a.ui.tell("${a.ui.dim(if on { "mouse: on" } else { "mouse: off. Marking, right click and links belong to the terminal" })}\n")
+}

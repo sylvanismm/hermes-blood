@@ -1,0 +1,110 @@
+/// Reads a command the way it was meant: in capitals, by its beginning, or with a typo.
+namespace hermes
+
+/// Commands that work but aren't in the list, so only their whole name counts.
+const QUIET_COMMANDS: [str; 24] = ["auth", "import", "send", "pets", "webhook", "checkpoints", "hooks", "plugins", "prompt-size", "dump", "uninstall", "completion", "reload", "speak", "image-model", "voice-model", "video-model", "speech-model", "gateway", "a2a", "doctor", "setup", "acp", "serve"]
+
+fn Agent.command_names(a: Agent) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["/${c.1}" for c in COMMANDS]
+    for x in ALIASES { if !out.contains(x.0) { out.push(x.0.clone()) } }
+    for (name, _) in a.more_commands() { out.push("/$name") }
+    out
+}
+
+/// The commands `name` may be the beginning of. One alone is meant, and among several the only shortest.
+pub fn begins(name: str, known: Vec<str>) -> Vec<str> {
+    let hits = [k.clone() for k in known if k.starts_with(name)]
+    hits.sort_by({ x, y => if x.len() == y.len() { x.cmp(y) } else { x.len().cmp(y.len()) } })
+    if hits.len() > 1 && hits[1].len() > hits[0].len() { [hits[0].clone()] } else { hits }
+}
+
+/// How many characters both have in the same order.
+fn in_common(a: str, b: str) -> u64 {
+    let row = [0u64 for _ in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let corner: u64 = 0
+        for k in 0..b.len() {
+            let old = row[k + 1]
+            row[k + 1] = if a.byte(i) == b.byte(k) { corner + 1 } else { std.num.max(row[k], old) }
+            corner = old
+        }
+    }
+    row[b.len()]
+}
+
+/// The one that looks most like a mistyped `name`, or "".
+pub fn nearest(name: str, known: Vec<str>) -> str {
+    let (best, how) = ("", 0u64)
+    for k in known {
+        // The slash is no likeness. From 70 of 100 on it's probably what was meant.
+        let like = 200 * (in_common(name, k) - 1) / std.num.max(name.len() + k.len() - 2, 1)
+        if like >= 70 && like > how { best = k.clone(); how = like }
+    }
+    best
+}
+
+/// The line with its command by its whole name. What can't be told stays as it is.
+pub fn Agent.whole_command(a: Agent, line: str) -> str needs { std.sys.Fs } {
+    let end = std.text.skip_bytes(line, 0) { b => b > 32 }
+    let (typed, rest) = (line[0..end].clone(), line[end..].clone())
+    let known = a.command_names()
+    if known.contains(typed) { return line.clone() }
+    let name = std.text.ascii_lower_str(typed).replace("_", "-")
+    if known.contains(name) || QUIET_COMMANDS.any({ q => name[1..] == q }) { return "$name$rest" }
+    let hits = begins(name, known)
+    if name.len() > 1 && hits.len() == 1 { "${hits[0]}$rest" } else { line.clone() }
+}
+
+/// What to say about a command there isn't: (what, what may have been meant).
+fn Agent.unknown_command(a: Agent, name: str) -> (str, str) needs { std.sys.Fs } {
+    let known = a.command_names()
+    let hits = begins(name, known)
+    if name.len() > 1 && hits.len() > 1 { hits.truncate(6); return ("Ambiguous command: $name. Nothing was sent.", "Did you mean: ${std.text.join(hits, ", ")}?") }
+    let near = nearest(name, known)
+    ("Unknown command $name. Nothing was sent.", if near.is_empty() { "" } else { "Did you mean $near?" })
+}
+
+/// Asks before the chat gives way. True to go on.
+fn Agent.sure(mut a: Agent, what: str, about: str, watch: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, ConsoleInput } {
+    if !a.live.on || !a.cfg.confirm_chat || a.msgs.is_empty() { return true }
+    a.live.asking = what.clone()
+    let n = a.live.approve(about, "", [], [('y', "Yes"), ('a', "Always, don't ask again"), ('n', "Cancel")], watch) ?? 2
+    a.live.asking = ""
+    if n == 1 { a.cfg.confirm_chat = false; change_config(a.home) { mut c => c.confirm_chat = false } ?? () }
+    if n > 1 { a.ui.tell("${a.ui.dim("cancelled, nothing changed")}\n") }
+    n < 2
+}
+
+/// `rest` without the words that mean "don't ask", and whether they were there.
+pub fn without_yes(rest: str) -> (str, bool) {
+    let words = [w.clone() for w in std.text.split_whitespace(rest) if w != "now" && w != "--yes" && w != "-y"]
+    if words.len() == std.text.split_whitespace(rest).len() { (rest.trim(), false) } else { (std.text.join(words, " "), true) }
+}
+
+/// /new [TITLE] and /clear: another chat. The old one is kept.
+fn Agent.new_chat(mut a: Agent, rest: str, clears: bool, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    let (title, yes) = without_yes(rest)
+    if !yes && !a.sure(if clears { "Clear the chat?" } else { "Start a new chat?" }, "This one stays saved; /resume opens it again.", watch) { return }
+    let old = a.id.clone()
+    let had = a.saved > 0
+    a.msgs = []
+    a.saved = 0
+    a.tokens = 0
+    a.todos = []
+    a.live.plan = []
+    a.live.stats = Stats {}
+    a.web_ok = []
+    a.unsent = ""
+    a.goal = ""
+    a.gate = ""
+    a.seen = Map.new()
+    a.forget_shell()
+    a.id = fresh_id(a.home)
+    a.edits = []
+    a.system = system_prompt(a.home, a.cwd, a.rich)?
+    a.add_project()
+    if !title.is_empty() { set_title(a.home, a.id, title)? }
+    if a.live.full.on { a.live.full.blocks = []; a.live.full.up = 0; a.show_banner() } else if clears { say(if a.ui.color { "\u{1b}[2J\u{1b}[3J\u{1b}[H" } else { "\n" }); if a.ui.color { a.show_banner() } }
+    a.ui.tell("${a.ui.dim(clean("new session${if title.is_empty() { "" } else { ": $title" }}${if had { ". The one before: /resume $old" } else { "" }}"))}\n")
+}

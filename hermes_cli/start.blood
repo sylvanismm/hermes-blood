@@ -1,0 +1,51 @@
+/// What `hermes-blood` can be started with, in any order.
+namespace hermes
+
+pub struct Start {
+    pub question: str = ""
+    /// Answers once and leaves, also in a terminal.
+    pub once: bool = false
+    pub resume: str = ""
+    pub last: bool = false
+    pub model: str = ""
+    pub provider: str = ""
+    pub effort: str = ""
+    pub yolo: bool = false
+    pub skills: Vec<str> = []
+    pub image: str = ""
+}
+
+/// The options in `args`. None when something else is among them.
+pub fn start_options(args: Vec<str>) -> Option<Start> fails { Failed } {
+    let out = Start {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        match name {
+            "--oneshot" | "-Q" | "--quiet" => { out.once = true; continue }
+            "-c" | "--continue" => { out.last = true; continue }
+            "--yolo" => { out.yolo = true; continue }
+            _ => {}
+        }
+        if !["-q", "--query", "--resume", "-r", "-m", "--model", "--provider", "--reasoning", "-s", "--skills", "--image"].any({ n => n == name }) { return .None }
+        if i == args.len() || args[i].trim().is_empty() { fail Failed { msg: "$name needs something after it" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "-q" | "--query" => out.question = value
+            "--resume" | "-r" => out.resume = value
+            "-m" | "--model" => out.model = value
+            "--provider" => out.provider = value
+            "--reasoning" => {
+                if value != "default" && !EFFORTS.any({ e => e == value }) { fail Failed { msg: "--reasoning takes default, ${std.text.join([e.clone() for e in EFFORTS], ", ")}" } }
+                out.effort = value
+            }
+            "--image" => out.image = value
+            _ => for s in value.split(",") { if !s.trim().is_empty() { out.skills.push(s.trim()) } }
+        }
+    }
+    if out.last && !out.resume.is_empty() { fail Failed { msg: "use --resume or -c, not both" } }
+    if out.once && out.question.is_empty() && out.image.is_empty() { fail Failed { msg: "--oneshot needs a question: -q TEXT" } }
+    .Some(out)
+}

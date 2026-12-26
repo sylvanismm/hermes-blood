@@ -1,7 +1,7 @@
 namespace hermes
 
 test "clean drops escapes, reveal marks them" {
-    assert clean("a\u{1b}[2Jb\r\n\tc é 你") == "a[2Jb\n\tc é 你"
+    assert clean("a\u{1b}[2Jb\r\n\tc é 你") == "ab\n\tc é 你"
     assert reveal("rm\u{202e}x") == "rm\u{fffd}x"
 }
 

@@ -18,11 +18,11 @@ hermes-blood sandbox [docker [IMAGE] [--mount]|ssh USER@HOST|modal|daytona|verce
 hermes-blood memory [show|pending|approve N|reject N|approval on|off|reset]
 hermes-blood bundles [list|show NAME|create NAME SKILL...|delete NAME]
 hermes-blood curator [status|run|pause|resume|pin NAME|unpin NAME|archive NAME|restore NAME|list-archived]
-hermes-blood journey [delete ID]      hermes-blood blueprint [NAME SLOT=VALUE...]      hermes-blood suggestions [accept N|dismiss N]
-hermes-blood worktree [list|new NAME|prune [--dry-run]]      hermes-blood checkpoints [status|clear]
+hermes-blood journey [edit|delete ID]    hermes-blood blueprint [NAME SLOT=VALUE...]      hermes-blood suggestions [accept N|dismiss N]
+hermes-blood worktree [list|new|restore NAME|prune [--dry-run]]      hermes-blood checkpoints [status|clear]
 hermes-blood status      hermes-blood usage      hermes-blood insights [DAYS]      hermes-blood prompt-size      hermes-blood dump      hermes-blood logs [N]
 hermes-blood pause [REASON]      hermes-blood resume      hermes-blood verify [--run]      hermes-blood security
-hermes-blood send TEXT       to your chat app      hermes-blood webhook      hermes-blood serve      hermes-blood acp      hermes-blood kanban
+hermes-blood send TEXT       to your chat app      hermes-blood webhook      hermes-blood serve      hermes-blood acp      hermes-blood board
 hermes-blood a2a [list|add NAME ADDRESS|ask NAME MESSAGE|remove NAME]      other agents, on this PC or elsewhere
 hermes-blood vault [list|add HOST|remove N]      hermes-blood gateway [set APP|home APP|run [APP]|off [APP]]
 hermes-blood skin [NAME]      hermes-blood pets [list|install NAME|select|show|off|scale N|remove NAME|doctor]
@@ -48,7 +48,7 @@ pub fn manage(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWat
         "approvals" => approvals_command(ui, home, cwd, rest)?
         "bundles" => bundles_command(ui, home, rest)?
         "curator" => curator_command(ui, home, rest)?
-        "journey" => journey_command(ui, home, rest)?
+        "journey" => journey_command(ui, home, rest, watch)?
         "blueprint" => blueprint_command(ui, home, cwd, rest)?
         "suggestions" => suggestions_command(ui, home, cwd, rest)?
         "worktree" => worktree_command(ui, cwd, rest, watch)?
@@ -59,19 +59,19 @@ pub fn manage(ui: Ui, home: str, cwd: str, w: Vec<str>, watch: std.sys.SignalWat
         "logs" => logs_command(ui, home, rest)?
         "skin" => skin_command(ui, home, rest)?
         "pets" => pets_command(ui, home, rest, watch)?
-        "kanban" => kanban_command(ui, home, cwd, rest, watch)?
+        "board" | "kanban" => kanban_command(ui, home, cwd, rest, watch)?
         "sandbox" => sandbox_command(ui, home, cwd, rest, watch)?
         "webhook" => webhook_command(ui, home, cwd, rest)?
         "checkpoints" => checkpoints_command(ui, home, rest)?
         "tools" => tools_command(ui, home, rest)?
-        "model" => model_command(ui, home, rest)?
+        "model" => model_command(ui, home, rest, watch)?
         "mcp" => mcp_command(ui, home, rest)?
         "hooks" => hooks_command(ui, home, cwd, rest, watch)?
         "memory" => memory_command(ui, home, rest, watch)?
         "plugins" => plugins_command(ui, home, cwd, rest, watch)?
         "status" => status_command(ui, home, watch)?
         "insights" | "usage" => show_insights(ui, home, if rest.is_empty() { 0 } else { std.text.parse_u64(rest[0]) ?? 0 })
-        "prompt-size" => { let p = system_prompt(home, cwd)?; ui.tell("about ${thousands(p.len() / 4)} tokens: memory ${thousands(((memory_block(home, "memory")?).len() + (memory_block(home, "user")?).len()) / 4)}, skills ${thousands(skills_index(home).len() / 4)}\n") }
+        "prompt-size" => { let p = system_prompt(home, cwd, ui.color)?; ui.tell("about ${thousands(p.len() / 4)} tokens: memory ${thousands(((memory_block(home, "memory")?).len() + (memory_block(home, "user")?).len()) / 4)}, skills ${thousands(skills_index(home).len() / 4)}\n") }
         "dump" => dump_command(ui, home, watch)?
         "update" => update_command(ui, watch)?
         "uninstall" => uninstall_command(ui, home, rest, watch)?
@@ -163,7 +163,7 @@ fn config_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher)
             // "5", "true" and lists mean themselves; anything else is text.
             let new = std.json.Value.parse(text) ?? std.json.Value.Str { value: text.clone() }
             let known = std.json.Value.parse(std.json.encode(full_config())) ?? .Null
-            if known.get_view(w[1].split(".")[0]) is .None { fail Failed { msg: "there's no setting '${w[1].split(".")[0]}'. README.md lists them" } }
+            if known.get_view(w[1].split(".")[0]) is .None { fail Failed { msg: "there's no setting '${w[1].split(".")[0]}'. docs/guide.md lists them" } }
             try { save_config_value(home, with_value(v, w[1].split("."), .Some(new)))? } catch { e => {
                 // A model called 4 is text all the same.
                 save_config_value(home, with_value(v, w[1].split("."), .Some(std.json.Value.Str { value: text }))) ?? fail e
@@ -214,7 +214,7 @@ fn pin_path(home: str, id: str) -> str { path_join(sessions_dir(home), "$id.pin"
 
 fn drop_session(home: str, id: str) needs { std.sys.Fs } fails { Failed } {
     try { std.sys.Fs.remove(session_path(home, id))? } catch { e => fail Failed { msg: io_text(e) } }
-    for p in [title_path(home, id), goal_path(home, id), pin_path(home, id), checkpoint_path(home, id)] { std.sys.Fs.remove(p) ?? () }
+    for p in [title_path(home, id), goal_path(home, id), stand_path(home, id), pin_path(home, id), checkpoint_path(home, id)] { std.sys.Fs.remove(p) ?? () }
 }
 
 /// The sessions nobody wrote in for `days` days, but not the pinned ones.
@@ -489,10 +489,13 @@ fn models_command(ui: Ui, home: str, w: Vec<str>, watch: std.sys.SignalWatcher) 
     let .Some(p) = find_provider(load_providers(home, mut cfg)?, cfg.provider) else { fail Failed { msg: "not set up yet. Run: hermes-blood setup" } }
     let word = if w.is_empty() { "" } else { std.text.ascii_lower_str(w[0]) }
     let n: u64 = 0
-    for m in list_models(p.base_url, p.active_key(), watch)? {
+    let list = list_models(p.base_url, p.active_key(), watch)?
+    let known = if sizes_itself(p.base_url) { Map.new() } else { catalog(home, watch) { false } }
+    for m in list {
+        let size = if m.1 > 0 { m.1 } else { size_in(known, m.0) ?? 0 }
         if !std.text.ascii_lower_str(m.0).contains(word) { continue }
         n += 1
-        ui.tell("${clean(m.0)}${if m.1 > 0 { ui.dim("  ${thousands(m.1)} tokens") } else { "" }}\n")
+        ui.tell("${clean(m.0)}${if size > 0 { ui.dim("  ${thousands(size)} tokens") } else { "" }}\n")
     }
     ui.tell("${ui.dim("$n models at ${clean(p.name)}")}\n")
 }
@@ -649,7 +652,7 @@ const COMPLETION: str = r#"
 # hermes-blood completion | Out-String | Invoke-Expression     (add that line to $PROFILE)
 Register-ArgumentCompleter -Native -CommandName hermes-blood -ScriptBlock {
     param($word)
-    'setup','doctor','browser','cron','gateway','skills','config','sessions','profile','backup','import','model','models','auth','fallback','lanes','moa','tools','toolsets','mcp','hooks','approvals','memory','bundles','curator','journey','blueprint','suggestions','worktree','checkpoints','status','usage','insights','prompt-size','dump','logs','pause','resume','verify','security','send','webhook','sandbox','a2a','serve','acp','vault','kanban','skin','completion','update','uninstall','version' | Where-Object { $_ -like "$word*" }
+    'setup','doctor','browser','cron','gateway','skills','config','sessions','profile','backup','import','model','models','auth','fallback','lanes','moa','tools','toolsets','mcp','hooks','approvals','memory','bundles','curator','journey','blueprint','suggestions','worktree','checkpoints','status','usage','insights','prompt-size','dump','logs','pause','resume','verify','security','send','webhook','sandbox','a2a','serve','acp','vault','board','skin','completion','pets','plugins','update','uninstall','version' | Where-Object { $_ -like "$word*" }
 }
 "#
 
@@ -671,7 +674,7 @@ pub fn Agent.reload_settings(mut a: Agent) needs { std.sys.Fs } fails { Failed }
     a.plugins = load_plugins(a.home)
     a.cfg = with_plugin_hooks(now, a.home)
     a.set_far(a.cfg.clone())
-    a.ui = skinned(a.ui, a.cfg.skin)
+    a.ui = skin_from(a.ui, a.home, a.cfg.skin)
     a.live.ui = a.ui
     a.tokens = 0
 }

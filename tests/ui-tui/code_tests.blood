@@ -1,0 +1,25 @@
+namespace hermes
+
+test "formulas are written with the characters a terminal has" {
+    assert math_text("x^2 + \\alpha_1 \\leq \\frac{a+b}{2}") == "x² + α₁ ≤ (a+b)/2"
+    assert math_text("\\sqrt{x} \\times \\sqrt[3]{a b} e^{i\\pi}") == "√x × ³√(a b) e^iπ"
+    assert math_text("\\mathbb{R}^n \\text{ if } n \\in \\{1, 2\\}") == "ℝⁿ  if  n ∈ {1, 2}"
+    assert math_text("\\frac{") == "/" && math_text("\\") == ""
+    let ui = Ui { color: true }
+    assert bare(ui.inline("", "Then $$x^2$$ and \\(\\pi r\\) hold.")) == "Then x² and π r hold."
+    // Money, variables of a shell and paths are none.
+    for s in ["It costs $$5 or $$6.", "$$HOME/$$USER and $$A_B/$$C", "C:\\_work\\*.txt"] { assert bare(ui.inline("", s)) == s }
+    assert bare(ui.inline("", "snake\\_case \\*not bold\\* ***both***<br/>x")) == "snake_case *not bold* both x"
+}
+
+test "code keeps its text, whatever its remarks and texts do" {
+    let ui = Ui { color: true }
+    let rows = ui.markdown("````md\n```\ninside\n```\n````\nafter\n~~~python\nx = \"\"\"a\nif b\n\"\"\" # c\n~~~\n$$$$\nx_1\n$$$$", 40)
+    assert [bare(r) for r in rows] == ["  ─ md", "  ```", "  inside", "  ```", "after", "  ─ python", "  x = \"\"\"a", "  if b", "  \"\"\" # c", "  x₁"]
+    // The word inside the long text isn't a word of the language.
+    assert !rows[7].contains(color_code(ui.hue(BANNER_BORDER), 38))
+    let c = Code { fence: "```", lang: "js" }
+    assert ui.code_line(mut c, "a /* b").contains(ui.ink(BANNER_DIM, "/*")) && ui.code_line(mut c, "if */ if").contains(ui.ink(BANNER_BORDER, "if")) && c.ends.is_empty()
+    let r = Code { fence: "```", lang: "rust" }
+    for s in ["fn a<'a>(x: &'a str)", "let s = \"// no\"; // yes", "a -- b"] { assert bare(ui.code_line(mut r, s)) == s }
+}

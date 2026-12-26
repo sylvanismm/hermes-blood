@@ -7,8 +7,8 @@ test "the plan shows what is done, now and next, and goes when all is done" {
     let ui = Ui { color: true }
     let plan: Vec<Todo> = [step("completed", "Build"), step("cancelled", "Skip"), step("in_progress", "Export"), step("pending", "Verify")]
     let rows = [bare(r) for r in plan_rows(ui, plan, false, false, 80)]
-    assert std.text.join(rows, "|") == "  Plan  1/4  Ctrl+T folds|  ✓ Build|  – Skip|  ● Export|  ○ Verify"
-    assert bare(plan_rows(ui, plan, true, true, 80)[0]) == "  Plan  1/4  ● Export"
+    assert std.text.join(rows, "|") == "  Todos  1/4  Ctrl+T folds|  ✓ Build|  – Skip|  ● Export|  ○ Verify"
+    assert bare(plan_rows(ui, plan, true, true, 80)[0]) == "  Todos  1/4  ● Export"
     let long: Vec<Todo> = [step(if i < 15 { "completed" } else { "pending" }, "step $i") for i in 0..20]
     let part = [bare(r) for r in plan_rows(ui, long, true, false, 80)]
     assert part.len() == 8 && part[0].contains("13 more") && part.any({ r => r.contains("step 15") })
@@ -16,27 +16,70 @@ test "the plan shows what is done, now and next, and goes when all is done" {
     assert plan_rows(ui, done, false, false, 80).is_empty() && plan_rows(ui, done, true, false, 80).len() == 3 && plan_rows(ui, [], true, false, 80).is_empty()
 }
 
+test "/todos shows every row, also when all is done, and /agents tells work from its own words" {
+    let ui = Ui { color: true }
+    let long: Vec<Todo> = [step("completed", "step $i") for i in 0..20]
+    let text = bare(plan_text(ui, long))
+    assert text.starts_with("  20 of 20 done\n  ✓ step 0\n") && text.ends_with("  ✓ step 19\n") && plan_text(ui, []).contains("no task list now")
+    for s in ["review the API and the tests", "listing", "x"] { assert is_agents_task(s) }
+    for s in ["", " ", "list", "stop", "stop job1", "stop job1 job2", "tail job1"] { assert !is_agents_task(s) }
+}
+
 test "agents have a row each; the chosen one shows its log and ends after two x" {
-    let l = Live { on: true, ui: Ui { color: true }, busy: true, crew: [Mate { id: "1", title: "Docs", took: 14, doing: "Read a.txt", log: ["one", "two"] }, Mate { id: "2", title: "Flag", mark: "✗", took: 8, doing: "no such flag" }] }
-    let rows = [bare(r) for r in l.side_rows(80, 20)]
-    assert rows.len() == 3 && rows[0].starts_with("  Agents  1 running · 1 failed") && rows[1].starts_with("  ● Docs") && rows[1].contains("14s") && rows[1].ends_with("Read a.txt") && rows[2].ends_with("no such flag")
-    assert !l.crew_key(key(38, 0)) && l.crew_key(key(40, 0)) && l.crew_at == 1
-    assert l.crew_key(key(13, 13)) && [bare(r) for r in l.side_rows(80, 20)][3] == "    │ two"
-    assert l.crew_key(key(88, 'x')) && l.ends.is_empty() && l.crew_key(key(40, 0)) && l.crew_key(key(88, 'x')) && l.ends.is_empty() && l.crew_key(key(88, 'x')) && l.ends == ["2"]
-    // Any other key is for the line.
-    assert !l.crew_key(key(72, 'h')) && l.crew_at == 0 && l.crew.len() == 2
-    l.busy = false
-    l.crew_at = 1
-    assert l.crew_key(key(27, 27)) && l.crew.is_empty()
+    provide { std.sys.MemFs } {
+        let l = Live { on: true, ui: Ui { color: true }, busy: true, crew: [Mate { id: "1", title: "Docs", took: 14, doing: "Read a.txt", log: [Said { text: "one" }, Said { text: "two" }] }, Mate { id: "2", title: "Flag", mark: "✗", took: 8, doing: "no such flag" }] }
+        let rows = [bare(r) for r in l.side_rows(80, 20)]
+        assert rows.len() == 3 && rows[0].starts_with("  Agents  1 running · 1 failed") && rows[1].starts_with("  ● Docs") && rows[1].contains("14s") && rows[1].ends_with("Read a.txt") && rows[2].ends_with("no such flag")
+        assert !l.crew_key(key(38, 0)) && l.crew_key(key(40, 0)) && l.crew_at == 1
+        // Enter or a click gives it the window, Esc takes it back.
+        assert l.crew_key(key(13, 13)) && l.looks_in()
+        let page = [bare(r) for r in l.agent_rows(80, 20)]
+        assert page.len() == 20 && page[1] == "  ● Docs" && page[2].contains("Agent 1 of 2 · running · 14s") && page[4] == "    one" && page[5] == "    two" && page[19].contains("Esc closes")
+        l.agent_key(key(39, 0))
+        assert bare(l.agent_rows(80, 20)[2]).contains("failed · 8s · no such flag")
+        l.agent_key(key(27, 27))
+        assert !l.looks_in() && l.crew_at == 0
+        l.crew_y = 7
+        l.crew_click(6)
+        l.crew_click(9)
+        assert !l.looks_in()
+        l.crew_click(8)
+        assert l.looks_in() && l.crew_at == 2
+        l.crew[1].log = [Said { text: "line $i" } for i in 0..50]
+        assert bare(l.agent_rows(80, 20)[17]).ends_with("line 49")
+        l.agent_key(key(36, 0))
+        assert bare(l.agent_rows(80, 20)[4]).ends_with("line 0")
+        l.agent_key(key(27, 27))
+        l.crew_at = 1
+        assert l.crew_key(key(88, 'x')) && l.ends.is_empty() && l.crew_key(key(40, 0)) && l.crew_key(key(88, 'x')) && l.ends.is_empty() && l.crew_key(key(88, 'x')) && l.ends == ["2"]
+        // Any other key is for the line.
+        assert !l.crew_key(key(72, 'h')) && l.crew_at == 0 && l.crew.len() == 2
+        l.busy = false
+        l.crew_at = 1
+        assert l.crew_key(key(27, 27)) && l.crew.is_empty()
+        // A word for it, typed in its window; the marks are what names the file.
+        l.home = "/h"
+        l.busy = true
+        l.crew = [Mate { id: "1", title: "Docs", ear: ":ab12:" }, Mate { id: "2", title: "Tests", mark: "○" }]
+        l.crew_at = 1
+        assert l.crew_key(key(80, 'p')) && l.holds && bare(l.side_rows(80, 20)[0]).contains("new ones wait")
+        assert l.crew_key(key(13, 13)) && bare(l.agent_rows(80, 20)[19]).contains("s tells it something")
+        for c in "sgo é".chars() { l.agent_key(key(0, c)) }
+        l.agent_key(key(8, 8))
+        assert bare(l.agent_rows(80, 20)[19]).contains("Tell it: go ▏")
+        l.agent_key(key(13, 13))
+        assert std.sys.Fs.read_text("/h/steer/ab12.txt")?.trim() == "go" && bare(l.agent_rows(80, 20)[19]).contains("sent;")
+        assert end_of("abcdef", 3) == "def" && end_of("ab", 3) == "ab"
+    }
 }
 
 test "a list is narrowed by every word, and the picked row stays in view" {
     let list = [Choice { text: "Export the PDF $i", note: "$i messages", head: if i < 5 { "Today" } else { "Yesterday" } } for i in 0..30]
     assert choices_for(list, "pdf 7 EXPORT") == [7u64, 17, 27] && choices_for(list, "yesterday").len() == 25 && choices_for(list, "zz").is_empty()
     let rows = [bare(r) for r in choice_rows(Ui { color: true }, "Resume", list, choices_for(list, ""), 20, 70, 10)]
-    assert rows.len() == 12 && rows[0] == "  Resume  30" && rows.any({ r => r.starts_with("  ❯ Export the PDF 20") && r.ends_with("20 messages") }) && rows[10].contains("PDF 21")
+    assert rows.len() == 12 && rows[0] == "  Resume  30" && rows.any({ r => r.starts_with("┃ Export the PDF 20") && r.trim_end().ends_with("20 messages") }) && rows[1] == "┃ Yesterday" && rows[10].contains("PDF 21")
     let first = [bare(r) for r in choice_rows(Ui { color: true }, "Resume", list, choices_for(list, ""), 0, 70, 10)]
-    assert first[1] == "  Today" && first[2].starts_with("  ❯ Export the PDF 0")
+    assert first[1] == "┃ Today" && first[2].starts_with("┃ Export the PDF 0")
     assert bare(choice_rows(Ui { color: true }, "Model", list, [], 0, 70, 10)[1]).contains("nothing matches")
     assert ago(5) == "just now" && ago(7300) == "2 h ago" && ago(90000) == "1 day ago" && ago(864000) == "10 days ago"
 }

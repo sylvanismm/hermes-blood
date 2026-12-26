@@ -87,6 +87,13 @@ test "context sizes from model lists" {
     assert read_models("[{\"id\":\"t\",\"context_length\":8192}]")?.len() == 1 && read_models("{\"data\":null}")?.is_empty()
 }
 
+test "the catalog finds a model under another spelling, but not another version" {
+    let known = read_catalog(r#"{"openai/gpt-5.6-sol":{"limit":{"context":1050000},"modalities":{"output":["text"]}},"x/glm-5":{"limit":{"context":200000}},"openai/gpt-image-2":{"limit":{"context":0},"modalities":{"output":["image"]}},"y/none":{"limit":{}}}"#)
+    assert known.len() == 3 && size_in(known, "GPT-5.6-Sol") == .Some(1050000) && size_in(known, "openai/gpt-5-6-sol-1214:free") == .Some(1050000) && size_in(known, "gpt-5.6-sol-uncensored") == .Some(1050000)
+    assert size_in(known, "glm-5.9") == .None && size_in(known, "glm") == .None && size_in(known, "gpt-7-sol") == .None && size_in(known, "") == .None
+    assert size_in(known, "gpt-image-2-flare") == .Some(0) && read_catalog("<html>").is_empty() && read_catalog("[1]").is_empty()
+}
+
 test "running out of credit isn't a passing failure" {
     assert is_no_credit("{\"error\":{\"code\":\"insufficient_quota\"}}") && is_no_credit("Your credit balance is too low") && !is_no_credit("rate limit reached, try again in 2s")
 }

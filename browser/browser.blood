@@ -486,8 +486,7 @@ pub fn Agent.browse(mut a: Agent, args: BrowserArgs, watch: std.sys.SignalWatche
     if x.action == "close" { a.stop_browser(); return "Closed." }
     if x.action == "open" {
         if !x.url.contains("://") && (std.sys.Fs.exists(full_path(x.url, a.cwd)) ?? false) {
-            // Only these four mean something else in an address.
-            x.url = "file:///${full_path(x.url, a.cwd).replace("\\", "/").replace("%", "%25").replace("#", "%23").replace("?", "%3F").replace(" ", "%20")}"
+            x.url = file_url(full_path(x.url, a.cwd))
         }
         a.check_page(x.url, watch)?
         // One that crashed or was closed is replaced.

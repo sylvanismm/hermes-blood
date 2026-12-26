@@ -1,0 +1,101 @@
+/// What a command has to show, such as /status or /help: a sheet that stands on the box until something is typed.
+namespace hermes
+
+/// The views the arrows to the side go between.
+const TABS: [str; 4] = ["Status", "Context", "Usage", "Config"]
+/// Commands that only show something when they come alone. None of them asks anything or draws by itself.
+const VIEWS: [str; 23] = [
+    "/status", "/context", "/usage", "/config", "/help", "/tools", "/toolsets", "/cron", "/memory", "/insights", "/todos", "/queue", "/board", "/rollback", "/logs", "/fallback", "/lanes",
+    "/bundles", "/personality", "/profile", "/suggestions", "/curator", "/blueprint"
+]
+
+fn is_view(line: str) -> bool { let name = plain_name(line.trim()); VIEWS.any({ v => v == name }) }
+
+/// Rows of names and what they say, the second part in line. Those that say nothing are left out.
+pub fn Ui.pairs(u: Ui, list: Vec<(str, str)>) -> str {
+    let wide: u64 = 0
+    for (k, v) in list { if !v.is_empty() { wide = std.num.max(wide, std.text.str_width(clean(k))) } }
+    // What is too long for its row goes on under itself, unless a program reads it.
+    let room = if u.color { std.num.max(u.width, wide + 30) - wide - 10 } else { 1_000_000 }
+    std.text.join(["${u.dim(fit(clean(k), wide))}  ${std.text.join(fold_row(clean(v), room), "\n${" ".repeat(wide + 2)}")}\n" for (k, v) in list if !v.is_empty()], "")
+}
+
+/// Stands `text` on the box. False when it's so short that the chat can hold it.
+pub fn Live.open_sheet(mut l: Live, name: str, text: str) -> bool {
+    let rows = trim_rows(text.split("\n"))
+    if rows.len() <= 2 && seen_width(text.replace("\n", "")) <= 180 { return false }
+    l.full.page = rows
+    l.full.name = name.clone()
+    l.full.at = 0
+    // What is read at length gets the whole window.
+    l.full.whole = name == "Diff" || name == "History"
+    true
+}
+
+fn Live.has_sheet(l: Live) -> bool { !l.full.page.is_empty() && !l.full.whole }
+
+/// The sheet in at most `most` rows, to stand right above the box.
+fn Live.sheet_box(mut l: Live, w: u64, most: u64) -> Vec<str> {
+    if !l.has_sheet() || !l.asks.is_empty() || most < 2 || w < 24 { return [] }
+    let ui = l.ui
+    let all: Vec<str> = []
+    for r in l.full.page { for f in fold_row(r, w - 3) { all.push(f.clone()) } }
+    // The title, the keys, and the blank rows around both take five.
+    l.full.high = std.num.min(std.num.max(most * 3 / 5, 8), std.num.max(most, 6) - 5)
+    l.full.at = std.num.min(l.full.at, all.len() - std.num.min(all.len(), l.full.high))
+    let to = std.num.min(l.full.at + l.full.high, all.len())
+    let bar = ui.ink(RULE, BAR)
+    let picked = "$BOLD${color_code(ui.own_hue(MENU_PICKED_BG), 48)}${color_code(ui.own_hue(BANNER_TEXT), 38)}"
+    let tabbed = TABS.any({ t => t == l.full.name })
+    let title = if tabbed { std.text.join([if t == l.full.name { ui.paint(picked, " $t ") } else { ui.ink(BAR_DIM, " $t ") } for t in TABS], " ") } else { " ${ui.strong(BAR_STRONG, l.full.name)}" }
+    let out: Vec<str> = ["", "$bar $title", bar.clone()]
+    for i in l.full.at..to { out.push("$bar${all[i]}") }
+    out.push(bar.clone())
+    out.push("$bar  ${ui.ink(BAR_DIM, "${if tabbed { "←→ other views · " } else { "" }}${if all.len() > l.full.high { "↑↓ scroll · ${l.full.at + 1}–$to of ${all.len()} · " } else { "" }}Esc closes")}")
+    [cut_row(out[i], w) for i in out.len() - std.num.min(out.len(), most)..out.len()]
+}
+
+/// A key while a sheet stands there. None: it's for the line, and the sheet is gone.
+fn Live.sheet_key(mut l: Live, k: Key) -> Option<Act> {
+    let empty = l.text.is_empty()
+    let tab = TABS.find_index({ t => t == l.full.name })
+    let page = l.full.high
+    if k.vk == 38 || k.vk == WHEEL_UP { l.full.at -= std.num.min(l.full.at, 1) }
+    else if k.vk == 40 || k.vk == WHEEL_DOWN { l.full.at += 1 }
+    else if k.vk == 33 { l.full.at -= std.num.min(l.full.at, page) }
+    else if k.vk == 34 { l.full.at += page }
+    else if k.vk == 36 { l.full.at = 0 }
+    else if k.vk == 35 { l.full.at = 1_000_000 }
+    else if empty && (k.vk == 37 || k.vk == 39 || k.vk == 9) { if tab is .Some(i) { return .Some(.Send { s: "/${std.text.ascii_lower_str(TABS[(i + if k.vk == 37 { TABS.len - 1 } else { 1 }) % TABS.len])}" }) } }
+    else {
+        l.full.page = []
+        if k.vk != 27 && !(k.vk == 13 && empty) { return .None }
+    }
+    .Some(.None)
+}
+
+/// The command as it was typed, in the chat.
+fn Agent.echo_command(mut a: Agent, line: str) needs { ConsoleInput, std.sys.Stdio } {
+    if a.live.full.on { a.live.add_block(Part { kind: "slash", text: line.clone() }) } else if a.live.on { a.live.owed = false; say("\n${a.ui.ink(BANNER_DIM, "· ${clean(one_line(line, 300))}")}\n") }
+}
+
+/// Runs a command that only shows something, and stands that on the box. A few words go into the chat, as from any other.
+fn Agent.show_view(mut a: Agent, line: str, watch: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random, ConsoleInput, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Failed } {
+    // In a window of its own all output is caught anyway.
+    let shown = ConsoleInput.get_std_handle(-11)
+    let file: u64 = 0
+    if a.live.full.on { a.live.absorb() } else {
+        file = catch_file(a.home)
+        if file == NO_FILE { a.echo_command(line); let _ = a.command(line, watch)?; return }
+        let _ = ConsoleInput.set_std_handle(-11, file)
+        say(CAUGHT)
+    }
+    let done = try a.command(line, watch)
+    let text = caught(true) ?? ""
+    if file != 0 { let _ = ConsoleInput.set_std_handle(-11, shown); let _ = ConsoleInput.close(file) }
+    if done is .Ok(_) && a.live.open_sheet(capital(plain_name(line.trim())[1..].clone()), text) { return }
+    a.echo_command(line)
+    say(text)
+    if done is .Err(e) { fail Failed { msg: e.msg } }
+}
